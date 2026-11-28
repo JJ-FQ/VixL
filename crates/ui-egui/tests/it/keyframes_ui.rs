@@ -498,8 +498,9 @@ fn scale_interps(d: &Driver, clip: &Clip) -> Vec<Interpolation> {
     d.parameter(clip, "motion", "scale").keyframes.iter().map(|k| k.interp).collect()
 }
 
-/// VixL: with keyframes selected in Effect Controls, K sets them to Ease In and L to Ease Out, one
-/// undo step each; an unselected keyframe is left alone.
+/// VixL: with keyframes selected in Effect Controls, K eases the motion out (a slow end: the keys
+/// ease in) and L eases it in (a slow start: the keys ease out of themselves), one undo step each,
+/// as the menu rows of the same names do; an unselected keyframe is left alone.
 #[test]
 fn k_and_l_ease_the_selected_keyframes_in_effect_controls() {
     let (mut d, clip) = Driver::demo();
@@ -511,10 +512,38 @@ fn k_and_l_ease_the_selected_keyframes_in_effect_controls() {
     d.frames(3);
     assert_eq!(scale_interps(&d, &clip), [Interpolation::EaseIn, Interpolation::EaseIn, Interpolation::Linear]);
     assert_eq!(d.undo_len(), undo + 1);
+    // the keyframe menu calls what K applied Ease Out
+    d.right_click(&key_id(&d, &keys[0]));
+    let row = d.harness.state().auto.elements.iter().find(|e| e.id == "effectControls.keyframeMenu.easeIn").map(|e| e.label.clone());
+    assert_eq!(row.as_deref(), Some("Ease Out"));
+    d.ok("ui.key", json!({"key": "Escape"}));
+    d.frames(2);
     d.ok("ui.key", json!({"key": "L"}));
     d.frames(3);
     assert_eq!(scale_interps(&d, &clip), [Interpolation::EaseOut, Interpolation::EaseOut, Interpolation::Linear]);
     assert_eq!(d.undo_len(), undo + 2);
+}
+
+/// VixL: with keyframes selected in Effect Controls, Backspace and Delete clear them, one undo step
+/// each, and leave the clip and its effects alone.
+#[test]
+fn backspace_and_delete_clear_the_selected_keyframes() {
+    for key in ["Backspace", "Delete"] {
+        let (mut d, clip) = Driver::demo();
+        let keys = lane_keys(&mut d, &clip, &[("scale", 0.5), ("scale", 1.5), ("scale", 2.5)]);
+        select_keys(&mut d, &keys[..2]);
+        let clips = d.harness.state().session.active_sequence().unwrap().video_tracks[0].items.len();
+        let effects = d.harness.state().session.active_sequence().unwrap().find_item(ClipId(clip.id)).unwrap().1.effects.len();
+        let undo = d.undo_len();
+        d.ok("ui.key", json!({"key": key}));
+        d.frames(3);
+        assert_eq!(scale_interps(&d, &clip).len(), 1, "{key}: both selected keyframes cleared");
+        assert_eq!(d.undo_len(), undo + 1, "{key}: as one undo step");
+        let sequence = d.harness.state().session.active_sequence().unwrap();
+        assert_eq!(sequence.video_tracks[0].items.len(), clips, "{key}: the clip stays");
+        assert_eq!(sequence.find_item(ClipId(clip.id)).unwrap().1.effects.len(), effects, "{key}: its effects stay");
+        assert!(d.harness.state().ui.keyframe_selection.is_empty());
+    }
 }
 
 /// VixL: with keyframes selected, a right-click anywhere in Effect Controls that isn't on a
@@ -530,7 +559,7 @@ fn right_click_in_effect_controls_opens_the_menu_of_the_selected_keyframes() {
     let empty = json!({"id": "effectControls.lane", "fx": 0.97, "fy": 0.97, "button": "right"});
     d.ok("ui.click", empty.clone());
     d.frames(3);
-    d.click("effectControls.keyframeMenu.easeOut");
+    d.click("effectControls.keyframeMenu.easeOut"); // the row labelled Ease In (a slow start)
     assert_eq!(scale_interps(&d, &clip), [Interpolation::EaseOut, Interpolation::EaseOut, Interpolation::Linear]);
     assert_eq!(d.undo_len(), undo + 1);
     d.ok("ui.click", empty);
@@ -834,15 +863,17 @@ fn keyframe_menu_has_premieres_rows_and_checks_the_current_interpolation() {
     let (diamond, time) = three_keyframes_first_easing_in(&mut d, &clip);
     d.right_click(&diamond);
     d.shot("keyframe-menu");
-    let expected = ["clear", "linear", "bezier", "autoBezier", "continuousBezier", "hold", "easeIn", "easeOut"];
+    // VixL: Ease In (a slow start, `easeOut`) is listed before Ease Out (`easeIn`)
+    let expected = ["clear", "linear", "bezier", "autoBezier", "continuousBezier", "hold", "easeOut", "easeIn"];
     let mut shown: Vec<(f64, &str)> = expected.iter().filter_map(|k| Some((d.find(&format!("effectControls.keyframeMenu.{k}"))?[1], *k))).collect();
     shown.sort_by(|a, b| a.0.total_cmp(&b.0));
     assert_eq!(shown.iter().map(|r| r.1).collect::<Vec<_>>(), expected, "the rows top to bottom");
     assert!(d.harness.query_by_label_contains("Temporal Interpolation").is_none(), "Premiere's menu has no heading");
 
+    // VixL: the keyframe's stored `easeIn` (a slow end into it) is the row VixL labels Ease Out
     let eased = |label: &str| match label {
         "Clear" => None,
-        "Ease In" => Some(Toggled::True),
+        "Ease Out" => Some(Toggled::True),
         _ => Some(Toggled::False),
     };
     for (label, toggled) in row_checks(&mut d) {

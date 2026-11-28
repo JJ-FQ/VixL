@@ -21,7 +21,7 @@
 //! | `textPanel.*` | Text panel transcript: word / line / segment navigation and selection, Delete, Ripple Delete, Show Program Transcript | (Text) |
 //! | `mixer.showHideTracks` / `mixer.meterInputOnly` | Audio Track Mixer: Show/Hide Tracks / Meter Input(s) Only | Cmd+Alt+T / Ctrl+Shift+I (Audio Track Mixer) |
 //! | `graphics.beginTextEditing` | Begin Text Editing for a Graphic Layer | Cmd+Alt+' |
-//! | `keyframes.easeIn` / `keyframes.easeOut` | Keyframe Ease In / Ease Out (VixL) | K / L (Effect Controls) |
+//! | `keyframes.easeIn` / `keyframes.easeOut` | Keyframe Ease In / Ease Out (VixL) | L / K (Effect Controls) |
 //! | `help.filmcraftHelp` | Help (Premiere Help…) | F1 |
 //! | `app.quit` | Quit | Cmd+Q |
 
@@ -137,7 +137,7 @@ pub const COMMANDS: &[UiCommand] = &[
     uic!("help.filmcraftHelp", "FilmCraft Help…", ["Help"], Some("F1")),
     uic!("app.quit", "Quit VixL", [], Some("Cmd+Q")),
     // VixL: the keyframe menu's Ease In / Ease Out for the keys selected in Effect Controls, so
-    // they can have keys of their own (K and L in Effect Controls by default: `FILMCRAFT_PANEL`)
+    // they can have keys of their own (L and K in Effect Controls by default: `FILMCRAFT_PANEL`)
     uic!("keyframes.easeIn", "Keyframe Ease In", [], None),
     uic!("keyframes.easeOut", "Keyframe Ease Out", [], None),
 ];
@@ -263,12 +263,14 @@ pub fn route(app: &mut FilmcraftApp, ctx: &egui::Context, id: &str, params: &Val
 }
 
 /// VixL: Keyframe Ease In / Ease Out: the keyframe menu's rows of the same name, applied to every
-/// keyframe selected in Effect Controls in one undo step.
+/// keyframe selected in Effect Controls in one undo step. VixL names them for the motion, as most
+/// editors' easing presets do: Ease In starts the motion slowly (the keyframe's `easeOut`, easing
+/// out of it) and Ease Out ends it slowly (`easeIn`, easing into the next keyframe).
 fn ease_selected_keyframes(app: &mut FilmcraftApp, ease_in: bool) -> Result<Value, String> {
     if app.ui.keyframe_selection.is_empty() {
         return Err(tl!("Select keyframes in Effect Controls first").into());
     }
-    let interpolation = if ease_in { "easeIn" } else { "easeOut" };
+    let interpolation = if ease_in { "easeOut" } else { "easeIn" };
     app.session
         .execute("effects.setInterpolation", json!({"keyframes": app.ui.keyframe_selection, "interpolation": interpolation}))
         .map_err(|e| e.to_string())?;

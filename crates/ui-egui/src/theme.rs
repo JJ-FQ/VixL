@@ -253,8 +253,8 @@ impl Tokens {
         };
         match kind {
             ThemeKind::Dark => dark,
-            ThemeKind::Purple => tinted(dark, [0x18, 0x16, 0x1d], Tint::PURPLE),
-            ThemeKind::Blue => tinted(dark, [0x15, 0x19, 0x1f], Tint::BLUE),
+            ThemeKind::Purple => tinted(dark, [0x1b, 0x16, 0x25], Tint::PURPLE),
+            ThemeKind::Blue => tinted(dark, [0x13, 0x1a, 0x25], Tint::BLUE),
             ThemeKind::Medium => Tokens {
                 app_bg: Color32::from_rgb(20, 20, 20),
                 header_bg: Color32::from_rgb(0x32, 0x32, 0x32),
@@ -404,26 +404,27 @@ impl Tokens {
     }
 }
 
-/// VixL: the cast of a tinted dark theme, added to the grey of each surface (in 8-bit steps per
-/// channel, at the darkest surfaces; lighter greys get a little less, so text stays neutral).
+/// VixL: the cast of a tinted dark theme, added to each grey (in 8-bit steps per channel on the
+/// dark surfaces; light greys such as text get about a third of it, so they stay readable).
 #[derive(Clone, Copy)]
 struct Tint([i16; 3]);
 
 impl Tint {
-    const PURPLE: Tint = Tint([2, -2, 6]);
-    const BLUE: Tint = Tint([-3, 1, 6]);
+    const PURPLE: Tint = Tint([5, -3, 13]);
+    const BLUE: Tint = Tint([-4, 2, 13]);
 
-    /// `grey` with the cast, fading out as the grey brightens past mid-dark.
+    /// `c` with the cast: in full up to a mid-dark grey, fading to about a third at white.
     fn on(self, c: Color32) -> Color32 {
-        let fade = 1.0 - (f32::from(c.r().max(c.g()).max(c.b())) / 160.0).clamp(0.0, 1.0);
+        let l = f32::from(c.r().max(c.g()).max(c.b()));
+        let fade = 1.0 - ((l - 64.0) / 191.0).clamp(0.0, 1.0) * 0.7;
         let shift = |v: u8, d: i16| (f32::from(v) + f32::from(d) * fade).round().clamp(0.0, 255.0) as u8;
         Color32::from_rgba_unmultiplied(shift(c.r(), self.0[0]), shift(c.g(), self.0[1]), shift(c.b(), self.0[2]), c.a())
     }
 }
 
 /// VixL: a dark theme from `dark` (Darkest): the panel surfaces `panel` (a little darker than
-/// Darkest's #1d1d1d), the app background, fields and wells darker still, and the cast `tint`
-/// on every surface grey. Accents, text, meters and media colours stay as in Darkest.
+/// Darkest's #1d1d1d), the app background, fields and wells darker still, and the cast `tint` on
+/// every grey, text and icons included. Accents, meters and media colours stay as in Darkest.
 fn tinted(dark: Tokens, panel: [u8; 3], tint: Tint) -> Tokens {
     let panel = Color32::from_rgb(panel[0], panel[1], panel[2]);
     let s = |c: Color32| tint.on(c);
@@ -434,6 +435,13 @@ fn tinted(dark: Tokens, panel: [u8; 3], tint: Tint) -> Tokens {
         header_bg: panel,
         panel_bg: panel,
         tab_bg: panel,
+        tab_text: s(dark.tab_text),
+        tab_text_active: s(dark.tab_text_active),
+        text: s(dark.text),
+        text_dim: s(dark.text_dim),
+        text_faint: s(dark.text_faint),
+        icon: s(dark.icon),
+        icon_active: s(dark.icon_active),
         hover: d(dark.hover),
         pressed: s(dark.pressed),
         field_bg: d(dark.field_bg),
@@ -444,6 +452,7 @@ fn tinted(dark: Tokens, panel: [u8; 3], tint: Tint) -> Tokens {
         pill_active_bg: s(dark.pill_active_bg),
         control_surface: d(dark.control_surface),
         control_well: d(dark.control_well),
+        control_border: s(dark.control_border),
         control_handle_bg: d(dark.control_handle_bg),
         plot_bg: d(dark.plot_bg),
         plot_grid: d(dark.plot_grid),
@@ -464,10 +473,67 @@ fn tinted(dark: Tokens, panel: [u8; 3], tint: Tint) -> Tokens {
         tl_track_bg_alt: panel,
         tl_header_bg: panel,
         tl_ruler_bg: panel,
+        tl_ruler_tick: s(dark.tl_ruler_tick),
+        tl_ruler_text: s(dark.tl_ruler_text),
         in_out_shade: s(dark.in_out_shade),
         monitor_bg: panel,
         ..dark
     }
+}
+
+/// VixL: craft-ui's own chrome around the panels (the dock's tab strips, frames and the gaps
+/// between them, floating windows) in the colours of `t`, so it matches the panels in every theme:
+/// the suite's default theme with those surfaces, lines and states pinned, and for a tinted theme
+/// its neutral seed tinted too, so the greys craft-ui derives carry the same cast. Kept while `t`
+/// is unchanged.
+pub fn chrome_theme(t: &Tokens) -> Option<std::sync::Arc<craft_theme::ThemeDef>> {
+    use craft_theme::{ColorToken as C, Rgba};
+    use std::sync::{Arc, Mutex};
+    static LAST: Mutex<Option<(Vec<u8>, Arc<craft_theme::ThemeDef>)>> = Mutex::new(None);
+    let rgba = |c: Color32| Rgba([c.r(), c.g(), c.b(), 255]);
+    let pins = [
+        (C::SurfaceCanvas, t.app_bg),
+        (C::SurfaceBackground, t.panel_bg),
+        (C::SurfacePanel, t.panel_bg),
+        (C::SurfaceChrome, t.header_bg),
+        (C::SurfaceSunken, t.field_bg),
+        (C::LineDivider, t.separator),
+        (C::LineBorder, t.separator),
+        (C::StateHover, t.hover),
+        (C::StatePressed, t.pressed),
+        (C::StateSelected, t.row_selected),
+    ];
+    let neutral = match t.kind {
+        ThemeKind::Purple => Some(Tint::PURPLE),
+        ThemeKind::Blue => Some(Tint::BLUE),
+        _ => None,
+    }
+    .map(|tint| tint.on(Color32::from_rgb(0x53, 0x53, 0x53)));
+    let mut key: Vec<u8> = pins.iter().flat_map(|(_, c)| c.to_array()).collect();
+    key.push(u8::from(t.kind == ThemeKind::Light));
+    key.extend(neutral.map_or([0; 4], |c| c.to_array()));
+    let mut last = LAST.lock().ok()?;
+    if let Some((k, def)) = last.as_ref()
+        && *k == key
+    {
+        return Some(Arc::clone(def));
+    }
+    let mut def = craft_theme::builtins().iter().find(|d| d.id.as_str() == craft_theme::SUITE_DEFAULT)?.clone();
+    let hash = key.iter().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x0000_0100_0000_01b3));
+    def.id = craft_theme::ThemeId::parse(&format!("vixl.chrome-{hash:016x}")).ok()?;
+    def.name = "VixL".into();
+    let mode_pins = if t.kind == ThemeKind::Light { &mut def.pins.light } else { &mut def.pins.dark };
+    for (token, color) in pins {
+        mode_pins.colors.insert(token, rgba(color));
+        mode_pins.refs.remove(&token);
+    }
+    if let Some(n) = neutral {
+        def.seeds.neutral = rgba(n);
+        def.mode_seeds.dark.neutral = None;
+    }
+    let def = Arc::new(def);
+    *last = Some((key, Arc::clone(&def)));
+    Some(def)
 }
 
 /// Menu text: Premiere's menus are the system's, larger and brighter than panel text, one item
@@ -651,6 +717,40 @@ mod tests {
             assert_eq!(t.keyframe_plot_grid, Color32::from_gray(0x2a));
             assert_eq!(t.keyframe_plot_axis, Color32::from_gray(0x33));
             assert_eq!(t.keyframe_handle, Color32::from_gray(0xd0));
+        }
+    }
+
+    /// VixL: craft-ui's chrome (tab strips, frames, the gaps between panels) resolves to the
+    /// shown theme's panel colours, in every theme, and a different theme gives a different one.
+    #[test]
+    fn the_chrome_around_the_panels_takes_the_themes_colours() {
+        use craft_theme::{Appearance, ColorToken, Contrast, Mode, Rgba};
+        let rgba = |c: Color32| Rgba([c.r(), c.g(), c.b(), 255]);
+        for kind in [ThemeKind::Purple, ThemeKind::Blue, ThemeKind::Dark, ThemeKind::Medium, ThemeKind::Light] {
+            let t = Tokens::for_kind(kind);
+            let def = chrome_theme(&t).expect("the suite default theme is built in");
+            let mode = if kind == ThemeKind::Light { Mode::Light } else { Mode::Dark };
+            let appearance = Appearance { mode, contrast: Contrast::Standard, size: Default::default(), text_size: Default::default(), reduced_motion: false };
+            let colors = craft_theme::resolve(&def, appearance, None).tokens.color;
+            assert_eq!(colors.get(ColorToken::SurfaceBackground), rgba(t.panel_bg), "{kind:?} tab strips");
+            assert_eq!(colors.get(ColorToken::SurfacePanel), rgba(t.panel_bg), "{kind:?} frames");
+            assert_eq!(colors.get(ColorToken::LineDivider), rgba(t.separator), "{kind:?} dividers");
+        }
+        let purple = chrome_theme(&Tokens::for_kind(ThemeKind::Purple)).map(|d| d.id.clone());
+        let blue = chrome_theme(&Tokens::for_kind(ThemeKind::Blue)).map(|d| d.id.clone());
+        assert_ne!(purple, blue);
+    }
+
+    /// VixL: the tinted themes are visibly purple and blue: their panels lean toward blue (and
+    /// red, for purple) by more than a step or two, and are darker than Darkest's.
+    #[test]
+    fn the_tinted_themes_have_a_visible_cast() {
+        let grey = Tokens::for_kind(ThemeKind::Dark).panel_bg;
+        for (kind, red_over_green) in [(ThemeKind::Purple, true), (ThemeKind::Blue, false)] {
+            let p = Tokens::for_kind(kind).panel_bg;
+            assert!(i16::from(p.b()) - i16::from(p.g()) >= 8, "{kind:?} {p:?}");
+            assert_eq!(p.r() > p.g(), red_over_green, "{kind:?} {p:?}");
+            assert!(p.r().max(p.g()).max(p.b()) <= grey.r() + 8 && p.r().min(p.g()) < grey.r(), "{kind:?} is about as dark as Darkest: {p:?}");
         }
     }
 

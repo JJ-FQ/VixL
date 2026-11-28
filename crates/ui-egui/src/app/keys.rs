@@ -164,6 +164,11 @@ impl FilmcraftApp {
             // nothing, so a repeated Backspace cannot fall through to `edit.clear` and delete the
             // timeline clip. A transition shown in the panel is the exception: `edit.clear` removes
             // it, as it does from the Timeline, and Ripple Delete is consumed.
+            // VixL: with keyframes selected there, Clear removes them (one undo step) instead
+            if self.ui.focused == PanelKind::EffectControls && id == "edit.clear" && !self.ui.keyframe_selection.is_empty() {
+                crate::panels::effect_controls::clear_selected_keyframes(self);
+                continue;
+            }
             if self.ui.focused == PanelKind::EffectControls && matches!(id.as_str(), "edit.clear" | "edit.rippleDelete") {
                 // the clips the panel shows: the selected video clip and its linked audio clip, so a
                 // selection on any row the panel displays is removable

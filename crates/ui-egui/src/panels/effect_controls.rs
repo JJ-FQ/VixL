@@ -1072,7 +1072,10 @@ fn keyframe_menu(
             (tl!("Continuous Bezier"), "continuousBezier", Interpolation::ContinuousBezier),
             (tl!("Hold"), "hold", Interpolation::Hold),
         ][..],
-        &[(tl!("Ease In"), "easeIn", Interpolation::EaseIn), (tl!("Ease Out"), "easeOut", Interpolation::EaseOut)],
+        // VixL: named for the motion, as the K / L keys are: Ease In starts it slowly (the
+        // keyframe eases out), Ease Out ends it slowly (the next keyframe eases in). The rows'
+        // automation ids keep the stored values' names.
+        &[(tl!("Ease In"), "easeOut", Interpolation::EaseOut), (tl!("Ease Out"), "easeIn", Interpolation::EaseIn)],
     ] {
         ui.separator();
         for &(label, key, interpolation) in group {
@@ -1405,6 +1408,13 @@ pub(crate) fn row_fill(r: Rect) -> Rect {
 /// with no value change — so a Scale scrub that pauses between percents is still one undo (#887). A
 /// change that brings its own `merge` key (a Program monitor handle changing several parameters)
 /// keeps it.
+/// VixL: delete the keyframes selected in Effect Controls as one undo step (Clear: Backspace or
+/// Delete, with keyframes selected).
+pub(crate) fn clear_selected_keyframes(app: &mut FilmcraftApp) {
+    let keys = json!({"keyframes": app.ui.keyframe_selection});
+    clear_keyframes(app, &keys);
+}
+
 /// VixL: delete every keyframe in `p["keyframes"]` as one undo step, and drop them from the
 /// selection.
 fn clear_keyframes(app: &mut FilmcraftApp, p: &Value) {
