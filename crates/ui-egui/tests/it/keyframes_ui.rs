@@ -498,9 +498,8 @@ fn scale_interps(d: &Driver, clip: &Clip) -> Vec<Interpolation> {
     d.parameter(clip, "motion", "scale").keyframes.iter().map(|k| k.interp).collect()
 }
 
-/// VixL: with keyframes selected in Effect Controls, K eases the motion out (a slow end: the keys
-/// ease in) and L eases it in (a slow start: the keys ease out of themselves), one undo step each,
-/// as the menu rows of the same names do; an unselected keyframe is left alone.
+/// VixL: with keyframes selected in Effect Controls, K sets them to Ease Out and L to Ease In, one
+/// undo step each, as the menu rows of the same names do; an unselected keyframe is left alone.
 #[test]
 fn k_and_l_ease_the_selected_keyframes_in_effect_controls() {
     let (mut d, clip) = Driver::demo();
@@ -510,17 +509,17 @@ fn k_and_l_ease_the_selected_keyframes_in_effect_controls() {
     let undo = d.undo_len();
     d.ok("ui.key", json!({"key": "K"}));
     d.frames(3);
-    assert_eq!(scale_interps(&d, &clip), [Interpolation::EaseIn, Interpolation::EaseIn, Interpolation::Linear]);
+    assert_eq!(scale_interps(&d, &clip), [Interpolation::EaseOut, Interpolation::EaseOut, Interpolation::Linear]);
     assert_eq!(d.undo_len(), undo + 1);
     // the keyframe menu calls what K applied Ease Out
     d.right_click(&key_id(&d, &keys[0]));
-    let row = d.harness.state().auto.elements.iter().find(|e| e.id == "effectControls.keyframeMenu.easeIn").map(|e| e.label.clone());
+    let row = d.harness.state().auto.elements.iter().find(|e| e.id == "effectControls.keyframeMenu.easeOut").map(|e| e.label.clone());
     assert_eq!(row.as_deref(), Some("Ease Out"));
     d.ok("ui.key", json!({"key": "Escape"}));
     d.frames(2);
     d.ok("ui.key", json!({"key": "L"}));
     d.frames(3);
-    assert_eq!(scale_interps(&d, &clip), [Interpolation::EaseOut, Interpolation::EaseOut, Interpolation::Linear]);
+    assert_eq!(scale_interps(&d, &clip), [Interpolation::EaseIn, Interpolation::EaseIn, Interpolation::Linear]);
     assert_eq!(d.undo_len(), undo + 2);
 }
 
@@ -559,7 +558,7 @@ fn right_click_in_effect_controls_opens_the_menu_of_the_selected_keyframes() {
     let empty = json!({"id": "effectControls.lane", "fx": 0.97, "fy": 0.97, "button": "right"});
     d.ok("ui.click", empty.clone());
     d.frames(3);
-    d.click("effectControls.keyframeMenu.easeOut"); // the row labelled Ease In (a slow start)
+    d.click("effectControls.keyframeMenu.easeOut");
     assert_eq!(scale_interps(&d, &clip), [Interpolation::EaseOut, Interpolation::EaseOut, Interpolation::Linear]);
     assert_eq!(d.undo_len(), undo + 1);
     d.ok("ui.click", empty);
@@ -863,17 +862,15 @@ fn keyframe_menu_has_premieres_rows_and_checks_the_current_interpolation() {
     let (diamond, time) = three_keyframes_first_easing_in(&mut d, &clip);
     d.right_click(&diamond);
     d.shot("keyframe-menu");
-    // VixL: Ease In (a slow start, `easeOut`) is listed before Ease Out (`easeIn`)
-    let expected = ["clear", "linear", "bezier", "autoBezier", "continuousBezier", "hold", "easeOut", "easeIn"];
+    let expected = ["clear", "linear", "bezier", "autoBezier", "continuousBezier", "hold", "easeIn", "easeOut"];
     let mut shown: Vec<(f64, &str)> = expected.iter().filter_map(|k| Some((d.find(&format!("effectControls.keyframeMenu.{k}"))?[1], *k))).collect();
     shown.sort_by(|a, b| a.0.total_cmp(&b.0));
     assert_eq!(shown.iter().map(|r| r.1).collect::<Vec<_>>(), expected, "the rows top to bottom");
     assert!(d.harness.query_by_label_contains("Temporal Interpolation").is_none(), "Premiere's menu has no heading");
 
-    // VixL: the keyframe's stored `easeIn` (a slow end into it) is the row VixL labels Ease Out
     let eased = |label: &str| match label {
         "Clear" => None,
-        "Ease Out" => Some(Toggled::True),
+        "Ease In" => Some(Toggled::True),
         _ => Some(Toggled::False),
     };
     for (label, toggled) in row_checks(&mut d) {

@@ -1072,10 +1072,7 @@ fn keyframe_menu(
             (tl!("Continuous Bezier"), "continuousBezier", Interpolation::ContinuousBezier),
             (tl!("Hold"), "hold", Interpolation::Hold),
         ][..],
-        // VixL: named for the motion, as the K / L keys are: Ease In starts it slowly (the
-        // keyframe eases out), Ease Out ends it slowly (the next keyframe eases in). The rows'
-        // automation ids keep the stored values' names.
-        &[(tl!("Ease In"), "easeOut", Interpolation::EaseOut), (tl!("Ease Out"), "easeIn", Interpolation::EaseIn)],
+        &[(tl!("Ease In"), "easeIn", Interpolation::EaseIn), (tl!("Ease Out"), "easeOut", Interpolation::EaseOut)],
     ] {
         ui.separator();
         for &(label, key, interpolation) in group {
