@@ -1,0 +1,7 @@
+asset:        vixl-macos-512.png
+title:        VixL app icon, macOS 512 px
+author:       JJ-FQ (VixL owner)
+source:       the VixL owner's logo, supplied by them on 2026-11-28; white background made transparent (colour-to-alpha against white) and resized with Pillow (Lanczos) by Claude (agent)
+license:      LicenseRef-VixL-Logo (the VixL owner's mark, used in VixL with their permission; not covered by the code licences)
+added:        2026-11-28 by Claude (agent) for JJ-FQ
+notes:        The logo inside a 14 % margin, the size of other Dock icons; the runtime Dock icon on macOS.

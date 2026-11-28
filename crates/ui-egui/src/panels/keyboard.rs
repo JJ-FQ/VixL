@@ -21,6 +21,7 @@
 //! | `textPanel.*` | Text panel transcript: word / line / segment navigation and selection, Delete, Ripple Delete, Show Program Transcript | (Text) |
 //! | `mixer.showHideTracks` / `mixer.meterInputOnly` | Audio Track Mixer: Show/Hide Tracks / Meter Input(s) Only | Cmd+Alt+T / Ctrl+Shift+I (Audio Track Mixer) |
 //! | `graphics.beginTextEditing` | Begin Text Editing for a Graphic Layer | Cmd+Alt+' |
+//! | `keyframes.easeIn` / `keyframes.easeOut` | Keyframe Ease In / Ease Out (VixL) | K / L (Effect Controls) |
 //! | `help.filmcraftHelp` | Help (Premiere Help…) | F1 |
 //! | `app.quit` | Quit | Cmd+Q |
 
@@ -134,15 +135,21 @@ pub const COMMANDS: &[UiCommand] = &[
     uic!("mixer.meterInputOnly", "Meter Input(s) Only", [], None),
     uic!("graphics.beginTextEditing", "Begin Text Editing for a Graphic Layer", [], Some("Cmd+Alt+'")),
     uic!("help.filmcraftHelp", "FilmCraft Help…", ["Help"], Some("F1")),
-    uic!("app.quit", "Quit FilmCraft", [], Some("Cmd+Q")),
+    uic!("app.quit", "Quit VixL", [], Some("Cmd+Q")),
+    // VixL: the keyframe menu's Ease In / Ease Out for the keys selected in Effect Controls, so
+    // they can have keys of their own (K and L in Effect Controls by default: `FILMCRAFT_PANEL`)
+    uic!("keyframes.easeIn", "Keyframe Ease In", [], None),
+    uic!("keyframes.easeOut", "Keyframe Ease Out", [], None),
 ];
 
 /// FilmCraft's documentation (Help ▸ FilmCraft Help…, F1).
 pub const HELP_URL: &str = "https://github.com/storytold/filmcraft/tree/main/docs";
 
 const HEIGHT_STEP: f32 = 12.0;
-const MIN_TRACK_H: f32 = 24.0;
-const MAX_TRACK_H: f32 = 240.0;
+/// The shortest and tallest a Timeline track gets, by key, by dragging a header edge or the
+/// vertical zoom scroll bars' handles. VixL lets tracks shrink lower than FilmCraft's 24.
+pub(crate) const MIN_TRACK_H: f32 = 16.0;
+pub(crate) const MAX_TRACK_H: f32 = 240.0;
 
 /// Run a keyboard UI command; None when `id` is not one of them.
 pub fn route(app: &mut FilmcraftApp, ctx: &egui::Context, id: &str, params: &Value) -> Option<Result<Value, String>> {
@@ -233,6 +240,7 @@ pub fn route(app: &mut FilmcraftApp, ctx: &egui::Context, id: &str, params: &Val
         "mixer.showHideTracks" => Ok(crate::panels::mixer::open_show_hide_tracks(app, ctx)),
         "mixer.meterInputOnly" => crate::panels::mixer::set_meter_input_only(app, params),
         "graphics.beginTextEditing" => begin_text_editing(app),
+        "keyframes.easeIn" | "keyframes.easeOut" => ease_selected_keyframes(app, id == "keyframes.easeIn"),
         "help.filmcraftHelp" => {
             crate::links::open(app, ctx, HELP_URL);
             Ok(json!({"url": HELP_URL}))
@@ -252,6 +260,19 @@ pub fn route(app: &mut FilmcraftApp, ctx: &egui::Context, id: &str, params: &Val
         app.ui.status = e.clone();
     }
     Some(r)
+}
+
+/// VixL: Keyframe Ease In / Ease Out: the keyframe menu's rows of the same name, applied to every
+/// keyframe selected in Effect Controls in one undo step.
+fn ease_selected_keyframes(app: &mut FilmcraftApp, ease_in: bool) -> Result<Value, String> {
+    if app.ui.keyframe_selection.is_empty() {
+        return Err(tl!("Select keyframes in Effect Controls first").into());
+    }
+    let interpolation = if ease_in { "easeIn" } else { "easeOut" };
+    app.session
+        .execute("effects.setInterpolation", json!({"keyframes": app.ui.keyframe_selection, "interpolation": interpolation}))
+        .map_err(|e| e.to_string())?;
+    Ok(json!({"keyframes": app.ui.keyframe_selection.len(), "interpolation": interpolation}))
 }
 
 // ------------------------------------------------------------------ frames and panels

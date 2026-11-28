@@ -13,7 +13,7 @@ mod build_channel;
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
-    println!("cargo:rerun-if-changed=../../assets/app-icon/filmcraft.ico");
+    println!("cargo:rerun-if-changed=../../assets/app-icon/vixl.ico");
     println!("cargo:rerun-if-changed=../../assets/app-icon/filmcraft-nightly.ico");
     println!("cargo:rerun-if-env-changed=FILMCRAFT_REQUIRE_WINRES");
     println!("cargo:rerun-if-env-changed=FILMCRAFT_BUILD_CHANNEL");

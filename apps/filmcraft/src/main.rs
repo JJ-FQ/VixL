@@ -62,12 +62,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 fn app_icon() -> egui::IconData {
     #[cfg(target_os = "macos")]
     let (stable, nightly): (&[u8], &[u8]) =
-        (include_bytes!("../../../assets/app-icon/filmcraft-macos-512.png"), include_bytes!("../../../assets/app-icon/filmcraft-nightly-macos-512.png"));
+        (include_bytes!("../../../assets/app-icon/vixl-macos-512.png"), include_bytes!("../../../assets/app-icon/filmcraft-nightly-macos-512.png"));
     #[cfg(not(target_os = "macos"))]
-    let (stable, nightly): (&[u8], &[u8]) = (
-        include_bytes!("../../../assets/app-icon/hicolor/256x256/apps/ai.storyteller.filmcraft.png"),
-        include_bytes!("../../../assets/app-icon/filmcraft-nightly.png"),
-    );
+    let (stable, nightly): (&[u8], &[u8]) =
+        (include_bytes!("../../../assets/app-icon/vixl-256.png"), include_bytes!("../../../assets/app-icon/filmcraft-nightly.png"));
     let png = if build_flavor::COMPILED == build_flavor::BuildFlavor::NightlyV1 { nightly } else { stable };
     eframe::icon_data::from_png_bytes(png).unwrap_or_default()
 }
@@ -564,6 +562,8 @@ fn app_creator(
             }
         }
         let mut app = FilmcraftApp::new(session);
+        // VixL: UI Scale's Auto is a fifth smaller than the system's scale
+        app.auto_ui_zoom = filmcraft_ui_egui::COMPACT_UI_ZOOM;
         app.set_startup_update_check(session_notice.is_none());
         // VixL: never check for or install official FilmCraft releases, which would replace this
         // build. New versions come from VixL's own builds.

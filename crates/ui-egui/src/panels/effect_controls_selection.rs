@@ -213,6 +213,14 @@ impl Interaction {
         rect
     }
 
+    /// VixL: the interpolation every selected keyframe drawn this pass shares, if they share one
+    /// (none drawn, or a mix, gives `None`).
+    pub(crate) fn shared_interpolation(&self, selected: &[KeyframeRef]) -> Option<Interpolation> {
+        let mut interps = self.points.iter().filter(|p| selected.contains(&p.key)).map(|p| p.interp);
+        let first = interps.next()?;
+        interps.all(|i| i == first).then_some(first)
+    }
+
     pub(crate) fn finish(mut self, app: &mut FilmcraftApp, ui: &egui::Ui) {
         if let Some(Gesture::Marquee { origin, end, base }) = &self.state.gesture {
             let rect = Rect::from_two_pos(*origin, *end).intersect(self.area);

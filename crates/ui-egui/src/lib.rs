@@ -6,6 +6,11 @@
 
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable))]
 
+/// VixL: the interface zoom of UI Scale's Auto in the VixL app (see
+/// [`FilmcraftApp::auto_ui_zoom`]): panels, controls and text a fifth smaller than the system's
+/// scale makes them.
+pub const COMPACT_UI_ZOOM: f32 = 0.8;
+
 /// FilmCraft as craft-update knows it, with its 128 px icon and accent colour: the update
 /// prompt shows both, and an AppImage's menu entry gets the icon.
 #[cfg(not(target_arch = "wasm32"))]
@@ -422,6 +427,10 @@ pub struct FilmcraftApp {
     applied_prefs: Option<filmcraft_engine::autosave::Preferences>,
     /// Settings ▸ Appearance ▸ UI Scale last applied, with the system scale it was applied for.
     applied_ui_scale: Option<(Option<f32>, f32)>,
+    /// VixL: the interface zoom UI Scale's Auto gives, relative to the system's scale: 1 is the
+    /// system's own; the VixL app sets [`COMPACT_UI_ZOOM`] so panels and their text are a fifth
+    /// smaller. View ▸ Reset Interface Zoom returns to it too.
+    pub auto_ui_zoom: f32,
     workspace_restored: bool,
     /// Window ▸ Workspaces: saved layouts ([`dock::WORKSPACES_FILE`] in the data directory).
     pub workspaces: dock::WorkspacePrefs,

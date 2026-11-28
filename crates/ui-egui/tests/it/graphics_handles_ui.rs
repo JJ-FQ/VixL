@@ -1944,6 +1944,26 @@ fn double_click_and_select_all_select_the_text_being_edited() {
     assert_eq!(d.harness.state().session.state.selection, selection, "and leaves the timeline selection alone");
 }
 
+/// VixL: a double-click on a text layer of several words edits it with the word under the pointer
+/// selected; a triple-click then selects all of its text.
+#[test]
+fn double_click_selects_a_word_and_triple_click_all_the_text() {
+    const TEXT: &str = "Big Title Here";
+    let mut d = Driver::new();
+    let clip = d.exec("graphics.newText", json!({"text": TEXT, "position": [600, 500], "size": 120}))["clip"].as_u64().unwrap();
+    let pre = d.select(clip);
+    let (a, b) = (d.handle(&pre, 0), d.handle(&pre, 2));
+    let (x, y) = ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0);
+    let selected = |d: &Driver| d.harness.state().ui.gfx_edit.as_ref().map(|e| (e.anchor.min(e.caret), e.anchor.max(e.caret)));
+    d.ok("ui.click", json!({"x": x, "y": y, "count": 2}));
+    d.frames(4);
+    let (start, end) = selected(&d).expect("the double-click edits the text");
+    assert!(["Big", "Title", "Here"].contains(&&TEXT[start..end]), "one word selected, not {:?}", &TEXT[start..end]);
+    d.ok("ui.click", json!({"x": x, "y": y, "count": 3}));
+    d.frames(4);
+    assert_eq!(selected(&d), Some((0, TEXT.len())), "a triple-click selects all of the text");
+}
+
 /// #1953: while a graphic's text is edited, the native macOS menu's Copy and Cut (the menu bar
 /// takes ⌘C and ⌘X first) copy the selected text, not the graphic clip, and Paste asks the window
 /// for the clipboard text instead of pasting clips.

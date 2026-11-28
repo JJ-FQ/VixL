@@ -24,6 +24,9 @@ const MIN_LIST_W: f32 = 260.0;
 const MIN_LANE_W: f32 = 60.0;
 /// Keyframe lane header: the time ruler (beside the Source / Sequence pills) and the clip's bar.
 const RULER_H: f32 = 24.0;
+/// VixL: the keyframe menu's Clear on a selection of keyframes (`{"keyframes":[…]}`), run by
+/// [`run`] as one undo step; not an engine command.
+const CLEAR_KEYFRAMES: &str = "vixl.clearKeyframes";
 const CLIP_BAR_H: f32 = 18.0;
 /// Distance between the keyframe navigator's buttons (◀ ◆ ▶).
 const NAV_STEP: f32 = 16.0;
@@ -212,6 +215,9 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
         crate::dock::placeholder(ui, rect, &t, tl!("(no clip selected)"));
         return;
     };
+    // VixL: under everything else in the panel, so a right-click that no keyframe, row or menu
+    // answers can open the keyframe menu for the selected keyframes (`selection_menu`)
+    let panel_bg = ui.interact(rect, egui::Id::unique(("ec-panel-bg", clip.0)), Sense::click());
     drop_effect(app, ui, rect, &clips);
     // Keep the immutable project snapshot alive while UI commands mutate the session.
     // Cloning a sequence here copies every clip and effect on every redraw.
@@ -437,8 +443,23 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     // footer timecode
     let tc = filmcraft_time::format_time(ph, seq.settings.frame_rate, seq.settings.drop_frame, filmcraft_time::TimeDisplay::Timecode, 48000);
     ui.painter().text(pos2(rect.min.x + 10.0, rect.max.y - 13.0), Align2::LEFT_CENTER, tc, Tokens::mono(13.0), t.timecode);
+    selection_menu(app, ui, &panel_bg, rect, &keys, &mut actions);
     keys.finish(app, ui);
     run(app, ui.ctx(), actions);
+}
+
+/// VixL: a right-click anywhere in Effect Controls that nothing else answers (a keyframe, an
+/// effect's header, another menu) opens the keyframe menu for the selected keyframes, as if the
+/// first of them had been right-clicked. Its interpolation rows are checked only when every
+/// selected keyframe shares one.
+fn selection_menu(app: &mut FilmcraftApp, ui: &egui::Ui, bg: &egui::Response, rect: Rect, keys: &Interaction, actions: &mut Vec<(String, Value)>) {
+    let Some(first) = app.ui.keyframe_selection.first().cloned() else { return };
+    let here = ui.input(|i| i.pointer.button_clicked(egui::PointerButton::Secondary) && i.pointer.interact_pos().is_some_and(|p| rect.contains(p)));
+    let open = here && !egui::Popup::is_any_open(ui.ctx());
+    let current = keys.shared_interpolation(&app.ui.keyframe_selection);
+    egui::Popup::context_menu(bg).open_memory(open.then_some(egui::SetOpenCommand::Bool(true))).show(|ui| {
+        keyframe_menu(app, ui, first, current, actions);
+    });
 }
 
 /// The thin line under a row, across the names, the values and the keyframe lane, so a row can be
@@ -784,7 +805,7 @@ pub(crate) fn param_row(
                 actions.push(("playhead.set".into(), json!({"time": tl.0})));
             }
             resp.context_menu(|ui| {
-                keyframe_menu(app, ui, KeyframeRef { clip: clip.0, effect: idx, param: pd.id.to_string(), mask, time: k.time }, k.interp, actions);
+                keyframe_menu(app, ui, KeyframeRef { clip: clip.0, effect: idx, param: pd.id.to_string(), mask, time: k.time }, Some(k.interp), actions);
             });
         }
     }
@@ -1019,7 +1040,7 @@ fn keyframe_menu(
     app: &mut FilmcraftApp,
     ui: &mut egui::Ui,
     target: KeyframeRef,
-    current: filmcraft_project::Interpolation,
+    current: Option<filmcraft_project::Interpolation>,
     actions: &mut Vec<(String, Value)>,
 ) {
     use filmcraft_project::Interpolation;
@@ -1028,11 +1049,17 @@ fn keyframe_menu(
         params["mask"] = json!(mask);
     }
     // A selected keyframe stands for the whole selection, as when dragging it (#1916).
-    let interpolated = if app.ui.keyframe_selection.contains(&target) { json!({"keyframes": app.ui.keyframe_selection}) } else { params.clone() };
+    let selected = app.ui.keyframe_selection.contains(&target);
+    let interpolated = if selected { json!({"keyframes": app.ui.keyframe_selection}) } else { params.clone() };
     let response = crate::menus::checked_entry(ui, tl!("Clear"), true, None);
     app.auto.add("effectControls.keyframeMenu.clear", response.rect, "Clear");
     if response.clicked() {
-        actions.push(("effects.deleteKeyframe".into(), params.clone()));
+        // VixL: Clear on a selected keyframe clears the whole selection, as one undo step
+        if selected && app.ui.keyframe_selection.len() > 1 {
+            actions.push((CLEAR_KEYFRAMES.into(), json!({"keyframes": app.ui.keyframe_selection})));
+        } else {
+            actions.push(("effects.deleteKeyframe".into(), params.clone()));
+        }
         ui.close();
     }
     for group in [
@@ -1047,7 +1074,7 @@ fn keyframe_menu(
     ] {
         ui.separator();
         for &(label, key, interpolation) in group {
-            let response = crate::menus::checked_entry(ui, label, true, Some(current == interpolation));
+            let response = crate::menus::checked_entry(ui, label, true, Some(current == Some(interpolation)));
             app.auto.add(&format!("effectControls.keyframeMenu.{key}"), response.rect, label);
             if response.clicked() {
                 let mut params = interpolated.clone();
@@ -1376,12 +1403,36 @@ pub(crate) fn row_fill(r: Rect) -> Rect {
 /// with no value change — so a Scale scrub that pauses between percents is still one undo (#887). A
 /// change that brings its own `merge` key (a Program monitor handle changing several parameters)
 /// keeps it.
+/// VixL: delete every keyframe in `p["keyframes"]` as one undo step, and drop them from the
+/// selection.
+fn clear_keyframes(app: &mut FilmcraftApp, p: &Value) {
+    let keys: Vec<KeyframeRef> = serde_json::from_value(p["keyframes"].clone()).unwrap_or_default();
+    let result = app.session.edit_group(tl!("Clear Keyframes"), |s| {
+        for k in &keys {
+            let mut q = json!({"clip": k.clip, "effect": k.effect, "param": k.param, "mediaTime": k.time.0});
+            if let Some(mask) = k.mask {
+                q["mask"] = json!(mask);
+            }
+            s.execute("effects.deleteKeyframe", q)?;
+        }
+        Ok(())
+    });
+    match result {
+        Ok(()) => app.ui.keyframe_selection.retain(|k| !keys.contains(k)),
+        Err(e) => app.ui.status = e.to_string(),
+    }
+}
+
 pub(crate) fn run(app: &mut FilmcraftApp, ctx: &egui::Context, actions: Vec<(String, Value)>) {
     let (down, press) = ctx.input(|i| (i.pointer.any_down(), i.pointer.press_start_time()));
     let key = egui::Id::unique("effect-controls-drag-step");
     let begun = ctx.data(|d| d.get_temp::<Option<f64>>(key)).flatten();
     let mut wrote = false;
     for (cmd, mut p) in actions {
+        if cmd == CLEAR_KEYFRAMES {
+            clear_keyframes(app, &p);
+            continue;
+        }
         if cmd == "effects.setParam" && down {
             if p.get("merge").is_none() {
                 p["merge"] = json!(true);
@@ -1640,7 +1691,7 @@ fn draw_graph_keyframes(
             let r = Rect::from_center_size(c, vec2(10.0, 10.0));
             let resp = ui.interact(r.expand(2.0), id, Sense::click_and_drag());
             resp.context_menu(|ui| {
-                keyframe_menu(app, ui, KeyframeRef { clip: clip.0, effect: idx, param: pd.id.to_string(), mask, time: k.time }, k.interp, actions);
+                keyframe_menu(app, ui, KeyframeRef { clip: clip.0, effect: idx, param: pd.id.to_string(), mask, time: k.time }, Some(k.interp), actions);
             });
             let auto_id = match (comps.len(), ci) {
                 (1, _) => format!("effectControls.{}.graph.keyframe.{}", pd.id, k.time.0),

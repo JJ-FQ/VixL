@@ -54,7 +54,7 @@ pub use layout::{Layout, Row, max_scroll, min_pps, scroll_to_reveal, timeline_ex
 pub(crate) use menus::{CLIP_MENU, EDIT_POINT_TYPES};
 use ruler::draw_top;
 pub use ruler::ruler_steps;
-use scrollbars::{vertical_scrollbar, zoom_scrollbar};
+use scrollbars::{track_zoom_scrollbar, zoom_scrollbar};
 pub use snap::{hit_json, locate};
 pub(super) use snap::{snap, snap_caption};
 pub(crate) use waveforms::request_peaks;
@@ -457,24 +457,10 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
         seq.duration().seconds(),
         &t,
     );
-    vertical_scrollbar(
-        ui,
-        Rect::from_min_max(pos2(content.max.x, video_area.min.y), pos2(rect.max.x, video_area.max.y)),
-        &mut app.ui.timeline.v_scroll,
-        max_vs,
-        true,
-        &t,
-        "vs",
-    );
-    vertical_scrollbar(
-        ui,
-        Rect::from_min_max(pos2(content.max.x, audio_area.min.y), pos2(rect.max.x, audio_area.max.y)),
-        &mut app.ui.timeline.a_scroll,
-        max_as,
-        false,
-        &t,
-        "as",
-    );
+    // VixL: the vertical scroll bars zoom the track heights from their ends, as the one under the
+    // Timeline zooms time
+    track_zoom_scrollbar(app, ui, Rect::from_min_max(pos2(content.max.x, video_area.min.y), pos2(rect.max.x, video_area.max.y)), true, max_vs, &t);
+    track_zoom_scrollbar(app, ui, Rect::from_min_max(pos2(content.max.x, audio_area.min.y), pos2(rect.max.x, audio_area.max.y)), false, max_as, &t);
 
     // ---- interaction
     interact(app, ui, seq, &layout, rect);

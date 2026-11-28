@@ -32,7 +32,8 @@ impl FilmcraftApp {
     /// Settings ▸ Appearance ▸ UI Scale: a fixed scale makes a point that many physical pixels,
     /// whatever scale the system reports. It is applied only when the setting or the system scale
     /// changes, so Ctrl+- / Ctrl++ still zoom the interface for the session; going back to Auto
-    /// restores the system's scale.
+    /// restores the system's scale, times [`FilmcraftApp::auto_ui_zoom`] (VixL: Auto also starts
+    /// at that zoom).
     fn apply_ui_scale(&mut self, ctx: &egui::Context) {
         let want = self.session.prefs.appearance.ui_scale_factor();
         let native = ctx.native_pixels_per_point().filter(|v| v.is_finite() && *v > 0.0).unwrap_or(1.0);
@@ -42,7 +43,7 @@ impl FilmcraftApp {
         let prev = self.applied_ui_scale.replace((want, native));
         match want {
             Some(scale) => ctx.set_zoom_factor(scale / native),
-            None if prev.is_some_and(|(p, _)| p.is_some()) => ctx.set_zoom_factor(1.0),
+            None if prev.is_none_or(|(p, _)| p.is_some()) => ctx.set_zoom_factor(self.auto_ui_zoom),
             None => {}
         }
     }
@@ -52,7 +53,7 @@ impl FilmcraftApp {
     /// Returns the zoom factor set (egui reports it from the next pass on).
     pub(crate) fn reset_ui_zoom(&mut self, ctx: &egui::Context) -> f32 {
         let native = ctx.native_pixels_per_point().filter(|v| v.is_finite() && *v > 0.0).unwrap_or(1.0);
-        let zoom = self.session.prefs.appearance.ui_scale_factor().map_or(1.0, |scale| scale / native);
+        let zoom = self.session.prefs.appearance.ui_scale_factor().map_or(self.auto_ui_zoom, |scale| scale / native);
         ctx.set_zoom_factor(zoom);
         zoom
     }

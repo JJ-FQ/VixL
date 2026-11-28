@@ -464,18 +464,20 @@ fn about(app: &mut FilmcraftApp, ui: &mut egui::Ui) {
 /// About ▸ About: version, licence and the ArtCraft community links. Joining the Discord is the
 /// first, accented button.
 ///
-/// Automation ids: `about.discord`, `about.website`, `about.appPage`, `about.github`,
+/// Automation ids: `about.website`, `about.appPage`, `about.github`,
 /// `about.reportIssue`.
 fn about_tab(app: &mut FilmcraftApp, ui: &mut egui::Ui) {
     use crate::icons::{self, Icon};
     use crate::links;
     let t = app.tokens;
     ui.set_width(380.0);
-    // ArtCraft wordmark (first-party trademark, docs/brand/).
-    let (r, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 30.0), egui::Sense::hover());
-    crate::brand::paint_wordmark(ui, egui::pos2(r.min.x, r.center().y), 20.0, app.ui.dark);
+    // VixL: the VixL logo with the app's name beside it
+    let (r, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 48.0), egui::Sense::hover());
+    let logo = crate::brand::paint_vixl_logo(ui, egui::pos2(r.min.x, r.center().y), 48.0);
+    let name_x = logo.map_or(r.min.x, |l| l.max.x + 10.0);
+    let name = egui::RichText::new(crate::os_window::name()).font(crate::theme::Tokens::semibold(24.0)).color(t.text);
+    ui.put(egui::Rect::from_min_max(egui::pos2(name_x, r.min.y), r.max), egui::Label::new(name).halign(egui::Align::Min));
     ui.add_space(6.0);
-    ui.heading(crate::os_window::name());
     ui.label(tlf!("Version {version}", version = crate::os_window::display_version()));
     ui.label(tl!("A personal build of FilmCraft, the clean-room, pure-Rust non-linear video editor from the ArtCraft family."));
     ui.add_space(10.0);
@@ -506,8 +508,6 @@ fn about_tab(app: &mut FilmcraftApp, ui: &mut egui::Ui) {
             links::open(app, ui.ctx(), url);
         }
     };
-    link(ui, "discord", Icon::Chat, tl!("Join the ArtCraft Discord"), links::DISCORD, true);
-    ui.add_space(6.0);
     link(ui, "website", Icon::Globe, "getartcraft.com", links::WEBSITE, false);
     link(ui, "appPage", Icon::Globe, tl!("FilmCraft on getartcraft.com"), links::APP_PAGE, false);
     link(ui, "github", Icon::Code, tl!("Source code on GitHub"), links::GITHUB, false);

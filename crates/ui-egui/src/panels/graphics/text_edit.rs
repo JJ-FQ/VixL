@@ -622,6 +622,32 @@ pub(super) fn apply_surrounding_deletion(text: &mut String, ed: &mut GfxEdit, be
     ed.anchor = shift(ed.anchor);
 }
 
+/// VixL: the word around byte offset `i` of `s`, as (start, end): letters, digits, `_` and
+/// apostrophes. At a word's end the word before counts; on spaces or punctuation, that run of the
+/// same kind of character.
+pub(super) fn word_at(s: &str, i: usize) -> (usize, usize) {
+    let i = char_boundary_floor(s, i.min(s.len()));
+    let class = |c: char| {
+        if c.is_alphanumeric() || matches!(c, '_' | '\'' | '\u{2019}') {
+            0
+        } else if c.is_whitespace() {
+            1
+        } else {
+            2
+        }
+    };
+    let (before, after) = (s[..i].chars().next_back(), s[i..].chars().next());
+    let kind = match (before, after) {
+        (Some(b), Some(a)) if class(b) == 0 && class(a) != 0 => 0,
+        (_, Some(a)) => class(a),
+        (Some(b), None) => class(b),
+        (None, None) => return (i, i),
+    };
+    let start = s[..i].char_indices().rev().take_while(|(_, c)| class(*c) == kind).last().map_or(i, |(j, _)| j);
+    let end = s[i..].char_indices().find(|(_, c)| class(*c) != kind).map_or(s.len(), |(j, _)| i + j);
+    (start, end)
+}
+
 /// Largest char boundary not after `i`.
 pub(super) fn char_boundary_floor(s: &str, mut i: usize) -> usize {
     i = i.min(s.len());
@@ -697,4 +723,28 @@ fn word_right(s: &str, i: usize) -> usize {
         it.next();
     }
     it.peek().map_or(s.len(), |(b, _)| i + b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::word_at;
+
+    /// VixL: a double-click selects the word it lands in, whichever side of a letter it lands on.
+    #[test]
+    fn double_click_selects_the_word_under_the_pointer() {
+        let s = "Hello wörld, it's me";
+        let word = |i: usize| {
+            let (a, b) = word_at(s, i);
+            &s[a..b]
+        };
+        assert_eq!(word(0), "Hello");
+        assert_eq!(word(3), "Hello");
+        assert_eq!(word(5), "Hello", "at a word's end");
+        assert_eq!(word(6), "wörld");
+        assert_eq!(word(s.find('r').unwrap_or(0)), "wörld", "past a multi-byte letter");
+        assert_eq!(word(s.find("it").unwrap_or(0) + 2), "it's", "an apostrophe stays in the word");
+        assert_eq!(word(s.len()), "me");
+        assert_eq!(word_at("", 0), (0, 0));
+        assert_eq!(word_at("a  b", 2), (1, 3), "between words: the spaces");
+    }
 }

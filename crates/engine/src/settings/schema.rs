@@ -126,12 +126,12 @@ const BIN_OPEN: &[(&str, &str)] = &[("openInPlace", "Open in place"), ("openNewT
 
 const PROJECT_OPEN: &[(&str, &str)] = &[("openNewTab", "Open new tab"), ("openNewWindow", "Open in new window")];
 
-const THEMES: &[(&str, &str)] = &[("darkest", "Darkest"), ("dark", "Dark"), ("light", "Light")];
+const THEMES: &[(&str, &str)] = &[("purple", "Dark Purple"), ("blue", "Dark Blue"), ("darkest", "Darkest"), ("dark", "Dark"), ("light", "Light")];
 
 pub const APPEARANCE_MODES: &[(&str, &str)] = &[("auto", "Sync with system"), ("dark", "Dark"), ("light", "Light")];
 
 pub const UI_SCALES: &[(&str, &str)] = &[
-    ("auto", "Auto (system)"),
+    ("auto", "Auto (system, compact)"),
     ("75", "75%"),
     ("100", "100%"),
     ("125", "125%"),
@@ -142,7 +142,8 @@ pub const UI_SCALES: &[(&str, &str)] = &[
     ("300", "300%"),
 ];
 
-pub const DARK_THEMES: &[(&str, &str)] = &[("darkest", "Darkest"), ("dark", "Dark")];
+/// VixL adds Dark Purple (its default) and Dark Blue to FilmCraft's Darkest and Dark.
+pub const DARK_THEMES: &[(&str, &str)] = &[("purple", "Dark Purple"), ("blue", "Dark Blue"), ("darkest", "Darkest"), ("dark", "Dark")];
 
 pub const LIGHT_THEMES: &[(&str, &str)] = &[("light", "Light")];
 

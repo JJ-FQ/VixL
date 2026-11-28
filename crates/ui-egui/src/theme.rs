@@ -10,12 +10,16 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ThemeKind {
-    /// Premiere-style darkest (default).
-    #[default]
+    /// Neutral dark grey ("Darkest").
     Dark,
     /// Slightly lighter grey panels (Premiere's brightness slider mid position).
     Medium,
     Light,
+    /// VixL: a little darker than Darkest, with a faint purple cast (VixL's default).
+    #[default]
+    Purple,
+    /// VixL: a little darker than Darkest, with a faint blue cast.
+    Blue,
 }
 
 impl ThemeKind {
@@ -25,12 +29,16 @@ impl ThemeKind {
             ThemeKind::Dark => "darkest",
             ThemeKind::Medium => "dark",
             ThemeKind::Light => "light",
+            ThemeKind::Purple => "purple",
+            ThemeKind::Blue => "blue",
         }
     }
     pub fn from_pref(s: &str) -> ThemeKind {
         match s {
             "dark" => ThemeKind::Medium,
             "light" => ThemeKind::Light,
+            "purple" => ThemeKind::Purple,
+            "blue" => ThemeKind::Blue,
             _ => ThemeKind::Dark,
         }
     }
@@ -39,6 +47,8 @@ impl ThemeKind {
             "dark" | "darkest" => Some(ThemeKind::Dark),
             "medium" | "grey" | "gray" => Some(ThemeKind::Medium),
             "light" => Some(ThemeKind::Light),
+            "purple" | "darkpurple" => Some(ThemeKind::Purple),
+            "blue" | "darkblue" => Some(ThemeKind::Blue),
             _ => None,
         }
     }
@@ -243,6 +253,8 @@ impl Tokens {
         };
         match kind {
             ThemeKind::Dark => dark,
+            ThemeKind::Purple => tinted(dark, [0x18, 0x16, 0x1d], Tint::PURPLE),
+            ThemeKind::Blue => tinted(dark, [0x15, 0x19, 0x1f], Tint::BLUE),
             ThemeKind::Medium => Tokens {
                 app_bg: Color32::from_rgb(20, 20, 20),
                 header_bg: Color32::from_rgb(0x32, 0x32, 0x32),
@@ -389,6 +401,72 @@ impl Tokens {
     /// Premiere (Premiere's reads 10 px tall and 76 px wide for 00:00:16:05 at 1x).
     pub fn timecode() -> FontId {
         FontId::new(16.0, FontFamily::Proportional)
+    }
+}
+
+/// VixL: the cast of a tinted dark theme, added to the grey of each surface (in 8-bit steps per
+/// channel, at the darkest surfaces; lighter greys get a little less, so text stays neutral).
+#[derive(Clone, Copy)]
+struct Tint([i16; 3]);
+
+impl Tint {
+    const PURPLE: Tint = Tint([2, -2, 6]);
+    const BLUE: Tint = Tint([-3, 1, 6]);
+
+    /// `grey` with the cast, fading out as the grey brightens past mid-dark.
+    fn on(self, c: Color32) -> Color32 {
+        let fade = 1.0 - (f32::from(c.r().max(c.g()).max(c.b())) / 160.0).clamp(0.0, 1.0);
+        let shift = |v: u8, d: i16| (f32::from(v) + f32::from(d) * fade).round().clamp(0.0, 255.0) as u8;
+        Color32::from_rgba_unmultiplied(shift(c.r(), self.0[0]), shift(c.g(), self.0[1]), shift(c.b(), self.0[2]), c.a())
+    }
+}
+
+/// VixL: a dark theme from `dark` (Darkest): the panel surfaces `panel` (a little darker than
+/// Darkest's #1d1d1d), the app background, fields and wells darker still, and the cast `tint`
+/// on every surface grey. Accents, text, meters and media colours stay as in Darkest.
+fn tinted(dark: Tokens, panel: [u8; 3], tint: Tint) -> Tokens {
+    let panel = Color32::from_rgb(panel[0], panel[1], panel[2]);
+    let s = |c: Color32| tint.on(c);
+    // a surface a little darker than Darkest's: 4 steps down on the darkest greys
+    let d = |c: Color32| tint.on(Color32::from_rgb(c.r().saturating_sub(4), c.g().saturating_sub(4), c.b().saturating_sub(4)));
+    Tokens {
+        app_bg: tint.on(Color32::from_rgb(0x06, 0x06, 0x06)),
+        header_bg: panel,
+        panel_bg: panel,
+        tab_bg: panel,
+        hover: d(dark.hover),
+        pressed: s(dark.pressed),
+        field_bg: d(dark.field_bg),
+        field_border: d(dark.field_border),
+        separator: d(dark.separator),
+        row_alt: d(dark.row_alt),
+        row_selected: s(dark.row_selected),
+        pill_active_bg: s(dark.pill_active_bg),
+        control_surface: d(dark.control_surface),
+        control_well: d(dark.control_well),
+        control_handle_bg: d(dark.control_handle_bg),
+        plot_bg: d(dark.plot_bg),
+        plot_grid: d(dark.plot_grid),
+        plot_axis: s(dark.plot_axis),
+        meter_readout_bg: d(dark.meter_readout_bg),
+        meter_clip_off: d(dark.meter_clip_off),
+        keyframe_plot_bg: d(dark.keyframe_plot_bg),
+        keyframe_plot_grid: d(dark.keyframe_plot_grid),
+        keyframe_plot_axis: s(dark.keyframe_plot_axis),
+        button_hover: d(dark.button_hover),
+        button_border: s(dark.button_border),
+        scroll_thumb: s(dark.scroll_thumb),
+        scroll_thumb_hover: s(dark.scroll_thumb_hover),
+        vertical_scroll_thumb: s(dark.vertical_scroll_thumb),
+        disabled_clip_bg: d(dark.disabled_clip_bg),
+        tl_bg: panel,
+        tl_track_bg: panel,
+        tl_track_bg_alt: panel,
+        tl_header_bg: panel,
+        tl_ruler_bg: panel,
+        in_out_shade: s(dark.in_out_shade),
+        monitor_bg: panel,
+        ..dark
     }
 }
 

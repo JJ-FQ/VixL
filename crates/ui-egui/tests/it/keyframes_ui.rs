@@ -494,6 +494,53 @@ fn keyframe_menu_interpolation_applies_to_every_selected_keyframe() {
     assert_eq!(interps, [Interpolation::Linear, Interpolation::Linear, Interpolation::Linear, Interpolation::Hold]);
 }
 
+fn scale_interps(d: &Driver, clip: &Clip) -> Vec<Interpolation> {
+    d.parameter(clip, "motion", "scale").keyframes.iter().map(|k| k.interp).collect()
+}
+
+/// VixL: with keyframes selected in Effect Controls, K sets them to Ease In and L to Ease Out, one
+/// undo step each; an unselected keyframe is left alone.
+#[test]
+fn k_and_l_ease_the_selected_keyframes_in_effect_controls() {
+    let (mut d, clip) = Driver::demo();
+    let keys = lane_keys(&mut d, &clip, &[("scale", 0.5), ("scale", 1.5), ("scale", 2.5)]);
+    select_keys(&mut d, &keys[..2]);
+    assert_eq!(d.harness.state().ui.focused, filmcraft_ui_egui::dock::PanelKind::EffectControls, "clicking a keyframe focuses Effect Controls");
+    let undo = d.undo_len();
+    d.ok("ui.key", json!({"key": "K"}));
+    d.frames(3);
+    assert_eq!(scale_interps(&d, &clip), [Interpolation::EaseIn, Interpolation::EaseIn, Interpolation::Linear]);
+    assert_eq!(d.undo_len(), undo + 1);
+    d.ok("ui.key", json!({"key": "L"}));
+    d.frames(3);
+    assert_eq!(scale_interps(&d, &clip), [Interpolation::EaseOut, Interpolation::EaseOut, Interpolation::Linear]);
+    assert_eq!(d.undo_len(), undo + 2);
+}
+
+/// VixL: with keyframes selected, a right-click anywhere in Effect Controls that isn't on a
+/// keyframe opens the keyframe menu for the selection: its interpolation applies to every
+/// selected keyframe, and Clear removes all of them as one undo step.
+#[test]
+fn right_click_in_effect_controls_opens_the_menu_of_the_selected_keyframes() {
+    let (mut d, clip) = Driver::demo();
+    let keys = lane_keys(&mut d, &clip, &[("scale", 0.5), ("scale", 1.5), ("scale", 2.5)]);
+    select_keys(&mut d, &keys[..2]);
+    let undo = d.undo_len();
+    // the empty bottom-right corner of the keyframe lane, away from every keyframe
+    let empty = json!({"id": "effectControls.lane", "fx": 0.97, "fy": 0.97, "button": "right"});
+    d.ok("ui.click", empty.clone());
+    d.frames(3);
+    d.click("effectControls.keyframeMenu.easeOut");
+    assert_eq!(scale_interps(&d, &clip), [Interpolation::EaseOut, Interpolation::EaseOut, Interpolation::Linear]);
+    assert_eq!(d.undo_len(), undo + 1);
+    d.ok("ui.click", empty);
+    d.frames(3);
+    d.click("effectControls.keyframeMenu.clear");
+    assert_eq!(scale_interps(&d, &clip), [Interpolation::Linear], "both selected keyframes cleared");
+    assert_eq!(d.undo_len(), undo + 2, "as one undo step");
+    assert!(d.harness.state().ui.keyframe_selection.is_empty());
+}
+
 #[test]
 fn shift_snaps_the_group_to_other_rows_at_different_lane_widths() {
     for (width, theme) in [(280.0, "dark"), (480.0, "light")] {

@@ -1,15 +1,88 @@
 //! The Tools panel. The buttons run along the panel's longer side and wrap onto further lines when
-//! it is too short to hold them. Grouped tools show a small flyout triangle; right-click, a long
-//! press or pressing and dragging opens the group to pick another tool.
+//! it is too short to hold them; VixL widens the panel for those lines instead of hiding the
+//! buttons that don't fit. Grouped tools show a small flyout triangle; right-click, a long press
+//! or pressing and dragging opens the group to pick another tool.
 
+use craft_behavior::dock::{Action, Node, SplitSize};
+use craft_behavior::flow::Axis;
 use egui::{Rect, Sense, pos2, vec2};
 
 use crate::FilmcraftApp;
+use crate::dock::PanelKind;
 use crate::icons;
 use crate::state::Tool;
 
-const SIZE: f32 = 32.0;
-const GAP: f32 = 4.0;
+/// VixL: smaller than FilmCraft's 32 / 4, so two lines fit the default Tools width.
+const SIZE: f32 = 26.0;
+const GAP: f32 = 3.0;
+
+/// VixL: how many points the panel lacks across its button lines to show all `n` buttons, if
+/// any. Never so much that the panel would turn on its side.
+fn missing_room(rect: Rect, n: usize) -> Option<f32> {
+    let step = SIZE + GAP;
+    let horizontal = rect.width() > rect.height();
+    let (along, across) = if horizontal { (rect.width(), rect.height()) } else { (rect.height(), rect.width()) };
+    let per_line = ((along / step).floor() as usize).max(1);
+    let need = (n.div_ceil(per_line) as f32 * step + GAP).min(along);
+    (need > across + 0.5).then_some(need - across)
+}
+
+/// The path from `node` to the tab group holding `panel` (false = first child), if it is there.
+fn path_to(node: &Node<PanelKind>, panel: PanelKind, path: &mut Vec<bool>) -> bool {
+    match node {
+        Node::Tabs { panels, .. } => panels.contains(&panel),
+        Node::Split { first, second, .. } => {
+            for (side, child) in [(false, first), (true, second)] {
+                path.push(side);
+                if path_to(child, panel, path) {
+                    return true;
+                }
+                path.pop();
+            }
+            false
+        }
+        // stacks and side docks: not grown
+        _ => false,
+    }
+}
+
+/// VixL: the nearest fixed-size split that sizes the Tools frame across its button lines (wide,
+/// or tall when `horizontal`), as in every built-in workspace, and its size `extra` points larger.
+/// None when Tools is sized by a proportional split or isn't docked.
+fn grown_split(root: &Node<PanelKind>, horizontal: bool, extra: f32) -> Option<(Vec<bool>, SplitSize)> {
+    let mut path = Vec::new();
+    if !path_to(root, PanelKind::Tools, &mut path) {
+        return None;
+    }
+    let axis = if horizontal { Axis::Y } else { Axis::X };
+    let (mut node, mut found) = (root, None);
+    for (depth, &side) in path.iter().enumerate() {
+        let Node::Split { axis: a, size, first, second, .. } = node else { break };
+        match (*a == axis, size, side) {
+            (true, SplitSize::FixedFirst(w), false) => found = Some((depth, SplitSize::FixedFirst((w + extra).ceil()))),
+            (true, SplitSize::FixedSecond(w), true) => found = Some((depth, SplitSize::FixedSecond((w + extra).ceil()))),
+            _ => {}
+        }
+        node = if side { second } else { first };
+    }
+    found.map(|(depth, size)| (path[..depth].to_vec(), size))
+}
+
+/// VixL: make the Tools frame `extra` points wider (taller when it lies across), through
+/// [`grown_split`]. The same request isn't repeated every frame when the layout can't give the
+/// room.
+fn grow(app: &mut FilmcraftApp, ctx: &egui::Context, horizontal: bool, extra: f32) {
+    let Some((path, size)) = app.ui.dock.root.as_ref().and_then(|root| grown_split(root, horizontal, extra)) else { return };
+    let request = format!("{path:?} {size:?}");
+    let asked = egui::Id::unique("tools-grow-request");
+    if ctx.data(|d| d.get_temp::<String>(asked)).as_deref() == Some(request.as_str()) {
+        return;
+    }
+    ctx.data_mut(|d| d.insert_temp(asked, request));
+    if let Err(e) = app.apply_dock(Action::resize_split(path, size)) {
+        log::warn!("could not widen the Tools panel: {e}");
+    }
+}
 
 /// Where the `i`th of `n` buttons goes: in a line along the longer side of `rect`, wrapping onto
 /// further lines as the panel's length needs, the lines centred across it. `None` when the panel
@@ -62,6 +135,9 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     }
     let groups = Tool::groups();
     let count = groups.len();
+    if let Some(extra) = missing_room(rect, count) {
+        grow(app, ui.ctx(), rect.width() > rect.height(), extra);
+    }
     for (i, group) in groups.into_iter().enumerate() {
         let Some(at) = button_pos(rect, i, count) else { break };
         let current = if group.contains(&app.ui.tool) { app.ui.tool } else { group[0] };
@@ -79,17 +155,17 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
         }
         let active = group.contains(&app.ui.tool);
         if active {
-            ui.painter().rect_filled(Rect::from_center_size(r.center(), vec2(26.0, 26.0)), 4.0, t.accent);
+            ui.painter().rect_filled(Rect::from_center_size(r.center(), vec2(SIZE - 6.0, SIZE - 6.0)), 4.0, t.accent);
         } else if resp.hovered() {
             ui.painter().rect_filled(r, 4.0, t.hover);
         }
-        icons::paint(ui.painter(), Rect::from_center_size(r.center(), vec2(17.0, 17.0)), current.icon(), if active { egui::Color32::WHITE } else { t.icon });
+        icons::paint(ui.painter(), Rect::from_center_size(r.center(), vec2(15.0, 15.0)), current.icon(), if active { egui::Color32::WHITE } else { t.icon });
         if resp.has_focus() {
             ui.painter().rect_stroke(r.shrink(2.0), 4.0, egui::Stroke::new(1.5, t.focus), egui::StrokeKind::Inside);
         }
         if group.len() > 1 {
-            let c = r.right_bottom() - vec2(3.0, 3.0);
-            ui.painter().add(egui::Shape::convex_polygon(vec![c, c - vec2(5.0, 0.0), c - vec2(0.0, 5.0)], t.text_dim, egui::Stroke::NONE));
+            let c = r.right_bottom() - vec2(2.0, 2.0);
+            ui.painter().add(egui::Shape::convex_polygon(vec![c, c - vec2(4.0, 0.0), c - vec2(0.0, 4.0)], t.text_dim, egui::Stroke::NONE));
         }
         let held = ui.data(|d| d.get_temp::<egui::Id>(held_id)) == Some(resp.id);
         if resp.clicked() && !held {
@@ -194,12 +270,13 @@ mod tests {
 
     #[test]
     fn a_tall_panel_is_one_column_and_a_wide_one_is_one_row() {
+        let (middle, second) = ((42.0 - SIZE) / 2.0, GAP + SIZE + GAP);
         let column = positions(42.0, 700.0);
-        assert!(column.iter().all(|p| p.is_some_and(|p| p.x == 5.0)), "centred across a 42 wide panel: {column:?}");
-        assert_eq!(column[1].map(|p| p.y), Some(40.0));
+        assert!(column.iter().all(|p| p.is_some_and(|p| p.x == middle)), "centred across a 42 wide panel: {column:?}");
+        assert_eq!(column[1].map(|p| p.y), Some(second));
         let row = positions(700.0, 42.0);
-        assert!(row.iter().all(|p| p.is_some_and(|p| p.y == 5.0)), "{row:?}");
-        assert_eq!(row[1].map(|p| p.x), Some(40.0));
+        assert!(row.iter().all(|p| p.is_some_and(|p| p.y == middle)), "{row:?}");
+        assert_eq!(row[1].map(|p| p.x), Some(second));
     }
 
     #[test]
@@ -217,7 +294,7 @@ mod tests {
 
     #[test]
     fn a_narrow_panel_holds_a_second_column_when_the_buttons_fit_across_it() {
-        // 68 wide by 150 tall: two columns of 32 with a 4 gap fit, four buttons to a column
+        // 68 wide by 150 tall: two columns of buttons and their gaps fit
         let rect = Rect::from_min_size(egui::Pos2::ZERO, vec2(68.0, 150.0));
         let all: Vec<_> = (0..8).filter_map(|i| button_pos(rect, i, 8)).collect();
         assert_eq!(all.len(), 8);
@@ -227,6 +304,33 @@ mod tests {
         let distinct: std::collections::HashSet<_> = all.iter().map(|p| (p.x as i32, p.y as i32)).collect();
         assert_eq!(distinct.len(), 8, "no two buttons overlap");
         assert_eq!(all.iter().map(|p| p.x as i32).collect::<std::collections::BTreeSet<_>>().len(), 2);
+    }
+
+    /// VixL: a panel too short for its buttons in the lines its width holds asks for the room of
+    /// another line, after which every button has a place.
+    #[test]
+    fn a_panel_too_short_for_its_buttons_asks_for_room_for_more_lines() {
+        assert_eq!(missing_room(Rect::from_min_size(egui::Pos2::ZERO, vec2(60.0, 700.0)), 12), None);
+        let short = Rect::from_min_size(egui::Pos2::ZERO, vec2(60.0, 120.0));
+        assert!((0..12).any(|i| button_pos(short, i, 12).is_none()), "some buttons don't fit");
+        let extra = missing_room(short, 12).expect("the short panel lacks room");
+        let wider = Rect::from_min_size(egui::Pos2::ZERO, vec2(60.0 + extra, 120.0));
+        assert!((0..12).all(|i| button_pos(wider, i, 12).is_some()), "all fit {wider:?}");
+        assert_eq!(missing_room(wider, 12), None);
+    }
+
+    /// VixL: in a built-in workspace the Tools frame widens through its fixed-width split.
+    #[test]
+    fn the_tools_frame_of_a_built_in_workspace_widens() {
+        let root = crate::dock::workspace("Editing").root.expect("the Editing workspace has panels");
+        let (path, now) = grown_split(&root, false, 0.0).expect("Tools has a fixed width");
+        let (wider_path, wider) = grown_split(&root, false, 30.0).expect("and can widen");
+        assert_eq!(path, wider_path);
+        let width = |s: SplitSize| match s {
+            SplitSize::FixedFirst(w) | SplitSize::FixedSecond(w) => w,
+            _ => f32::NAN,
+        };
+        assert!(width(wider) >= width(now) + 30.0, "{now:?} → {wider:?}");
     }
 
     #[test]

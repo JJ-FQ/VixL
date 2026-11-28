@@ -115,23 +115,103 @@ pub(super) fn zoom_scrollbar(app: &mut FilmcraftApp, ui: &mut egui::Ui, bar: Rec
     crate::widgets::zoom_thumb_cursor(ui, &resp, thumb, matches!(app.tl.drag, Some(Drag::ZoomBar { mode: 1 | 2, .. })));
 }
 
-pub(super) fn vertical_scrollbar(ui: &mut egui::Ui, bar: Rect, value: &mut f32, max: f32, invert: bool, t: &Tokens, id: &str) {
-    if max <= 0.5 || bar.height() < 20.0 {
+/// VixL: the shortest a track zoom bar's thumb gets: room for its two handles and a middle to grab.
+const MIN_TRACK_THUMB_H: f32 = 30.0;
+
+/// VixL: a grabbed end of a track zoom bar: which end, where it was pressed, and the track height
+/// and thumb length then.
+#[derive(Clone, Copy)]
+struct HeightGrab {
+    top: bool,
+    y: f32,
+    height: f32,
+    thumb: f32,
+}
+
+/// VixL: the vertical scroll bar beside the video or the audio tracks, with a handle at each end of
+/// its thumb like the zoom scroll bar under the Timeline. Dragging the thumb's middle scrolls the
+/// tracks; dragging an end outwards (the thumb growing) makes that section's tracks shorter, and
+/// inwards taller. The bar shows even when every track is in view, so they can still be made
+/// shorter. `max` is how far the section scrolls; the video section scrolls up from its bottom.
+pub(super) fn track_zoom_scrollbar(app: &mut FilmcraftApp, ui: &mut egui::Ui, bar: Rect, video: bool, max: f32, t: &Tokens) {
+    if bar.height() < MIN_TRACK_THUMB_H || !max.is_finite() {
         return;
     }
-    let p = ui.painter();
-    let frac_vis = bar.height() / (bar.height() + max);
-    let h = (bar.height() * frac_vis).max(18.0);
-    let pos = if invert { 1.0 - *value / max } else { *value / max };
-    let y = bar.min.y + (bar.height() - h) * pos;
+    let max = max.max(0.0);
     let track = bar.shrink2(vec2(2.0, 0.0));
-    let thumb = Rect::from_min_size(pos2(track.min.x, y), vec2(track.width(), h));
+    let h = (track.height() * track.height() / (track.height() + max)).clamp(MIN_TRACK_THUMB_H, track.height());
+    let value = if video { app.ui.timeline.v_scroll } else { app.ui.timeline.a_scroll };
+    let along = if max > 0.0 { (value / max).clamp(0.0, 1.0) } else { 0.0 };
+    let along = if video { 1.0 - along } else { along };
+    let thumb = Rect::from_min_size(pos2(track.min.x, track.min.y + (track.height() - h) * along), vec2(track.width(), h));
+    let id = egui::Id::unique(("tl-track-zoom", video));
+    let resp = ui.interact(bar, id, Sense::click_and_drag());
+    let p = ui.painter();
     p.rect_filled(track, track.width() / 2.0, t.separator);
-    let hover = ui.rect_contains_pointer(thumb);
-    p.rect_filled(thumb, thumb.width() / 2.0, if hover { t.scroll_thumb_hover } else { t.scroll_thumb });
-    let resp = ui.interact(bar, egui::Id::unique(("tl-vs", id)), Sense::drag());
-    if resp.dragged() {
-        let d = resp.drag_delta().y / (bar.height() - h).max(1.0) * max;
-        *value = (*value + if invert { -d } else { d }).clamp(0.0, max);
+    let pointer = ui.input(|i| i.pointer.hover_pos());
+    let over_thumb = resp.hovered() && pointer.is_some_and(|q| thumb.contains(q));
+    p.rect_filled(thumb, thumb.width() / 2.0, if over_thumb { t.scroll_thumb_hover } else { t.scroll_thumb });
+    let r = thumb.width() / 2.0;
+    for y in [thumb.min.y + r, thumb.max.y - r] {
+        p.circle_filled(pos2(thumb.center().x, y), 3.5, t.panel_bg);
+        p.circle_stroke(pos2(thumb.center().x, y), 3.5, Stroke::new(1.5, t.icon_active));
+    }
+    let (name, label) = if video { ("timeline.videoZoomBar", "video track zoom bar") } else { ("timeline.audioZoomBar", "audio track zoom bar") };
+    app.auto.add(name, thumb, label);
+    // an end handle reaches a little past its circle into the thumb
+    let end_at = |q: egui::Pos2| -> Option<bool> {
+        if !thumb.expand2(vec2(2.0, 2.0)).contains(q) {
+            None
+        } else if q.y <= thumb.min.y + 2.0 * r + 2.0 {
+            Some(true)
+        } else if q.y >= thumb.max.y - 2.0 * r - 2.0 {
+            Some(false)
+        } else {
+            None
+        }
+    };
+    let height = |app: &FilmcraftApp| if video { app.ui.timeline.video_track_h } else { app.ui.timeline.audio_track_h };
+    let set_height = |app: &mut FilmcraftApp, h: f32| {
+        let h = h.clamp(crate::panels::keyboard::MIN_TRACK_H, crate::panels::keyboard::MAX_TRACK_H);
+        if video {
+            app.ui.timeline.video_track_h = h;
+        } else {
+            app.ui.timeline.audio_track_h = h;
+        }
+    };
+    let grab = ui.data(|d| d.get_temp::<HeightGrab>(id));
+    if resp.drag_started_by(egui::PointerButton::Primary)
+        && let Some(at) = ui.input(|i| i.pointer.press_origin())
+        && let Some(top) = end_at(at)
+    {
+        let g = HeightGrab { top, y: at.y, height: height(app), thumb: h };
+        ui.data_mut(|d| d.insert_temp(id, g));
+    }
+    let grab = grab.or_else(|| ui.data(|d| d.get_temp::<HeightGrab>(id)));
+    match grab {
+        Some(g) if crate::framework::escape_pressed(ui.ctx()) => {
+            set_height(app, g.height);
+            ui.data_mut(|d| d.remove::<HeightGrab>(id));
+        }
+        Some(g) if resp.dragged() => {
+            if let Some(q) = resp.interact_pointer_pos() {
+                let outwards = if g.top { g.y - q.y } else { q.y - g.y };
+                set_height(app, g.height * g.thumb / (g.thumb + outwards).max(8.0));
+            }
+        }
+        Some(_) => {}
+        None if resp.dragged() => {
+            let d = resp.drag_delta().y / (track.height() - h).max(1.0) * max;
+            let v = if video { &mut app.ui.timeline.v_scroll } else { &mut app.ui.timeline.a_scroll };
+            *v = (*v + if video { -d } else { d }).clamp(0.0, max);
+        }
+        None => {}
+    }
+    if resp.drag_stopped() {
+        ui.data_mut(|d| d.remove::<HeightGrab>(id));
+    }
+    let on_end = ui.data(|d| d.get_temp::<HeightGrab>(id)).is_some() || (resp.hovered() && pointer.and_then(end_at).is_some());
+    if on_end {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
     }
 }

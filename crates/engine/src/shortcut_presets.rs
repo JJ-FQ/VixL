@@ -22,6 +22,9 @@ pub const FILMCRAFT_PANEL: &[Entry] = &[
     ("script.thumbnailForward", "Shift+Right", "Script"),
     ("edit.clear", "Backspace", "Script"),
     ("edit.clear", "Delete", "Script"),
+    // VixL: Ease In / Ease Out the selected keyframes; elsewhere K and L keep playing
+    ("keyframes.easeIn", "K", "Effect Controls"),
+    ("keyframes.easeOut", "L", "Effect Controls"),
 ];
 
 /// Premiere Pro's default keyboard (macOS) mapped onto FilmCraft commands. FilmCraft Default takes

@@ -4,7 +4,7 @@ use super::handles::{
 };
 use super::ime::{current_graphics_ime_target, draw_preedit, graphics_ime_target, note_graphics_ime_editor, reconcile_gfx_edit};
 use super::layer_identity::{current_layer_text, current_layer_uid, layer_display_name_view};
-use super::text_edit::{char_boundary_floor, text_edit, text_of};
+use super::text_edit::{char_boundary_floor, text_edit, text_of, word_at};
 use super::{
     Affine, ClipId, Color32, FilmcraftApp, GfxEdit, ImeTarget, ItemKind, LayerView, Pos2, Rect, Sense, Stroke, StrokeKind, Tool, Value, Vec2, eval_layer, json,
     layer_indices, pos2, selected_graphic, text_layout, vec2,
@@ -543,9 +543,18 @@ fn click(
                     && let Some((x, y)) = v.to_local(p)
                 {
                     let previous_selection = (ed.caret, ed.anchor);
-                    ed.caret = text_layout(tp).hit(x, y);
-                    if !ui.input(|i| i.modifiers.shift) {
-                        ed.anchor = ed.caret;
+                    let hit = text_layout(tp).hit(x, y);
+                    // VixL: a double-click selects the word under the pointer, a triple-click all
+                    // of the text
+                    if resp.triple_clicked() {
+                        (ed.anchor, ed.caret) = (0, tp.text.len());
+                    } else if resp.double_clicked() {
+                        (ed.anchor, ed.caret) = word_at(&tp.text, hit);
+                    } else {
+                        ed.caret = hit;
+                        if !ui.input(|i| i.modifiers.shift) {
+                            ed.anchor = ed.caret;
+                        }
                     }
                     if previous_selection != (ed.caret, ed.anchor) {
                         app.invalidate_ime_composition();
@@ -568,9 +577,10 @@ fn click(
                 if resp.double_clicked() {
                     if let Some(v) = views.iter().find(|v| v.is_text() && v.hit(p)) {
                         start_edit_at(app, ui, v, p, actions);
-                        // double-click selects all the text so typing replaces it, as in Premiere
+                        // VixL: double-click selects the word under the pointer (a third click
+                        // then selects all of the text)
                         if let (Some(tp), Some(e)) = (text_of(&v.spec), app.ui.gfx_edit.as_mut()) {
-                            (e.anchor, e.caret) = (0, tp.text.len());
+                            (e.anchor, e.caret) = word_at(&tp.text, e.caret);
                         }
                     }
                 } else if let Some(v) = views.iter().find(|v| v.hit(p)) {

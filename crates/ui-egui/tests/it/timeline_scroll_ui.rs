@@ -478,3 +478,43 @@ fn turning_animations_off_zooms_and_scrolls_in_one_step() {
     d.frames(2);
     assert!(animation_time(&mut d) > 0.0);
 }
+
+/// VixL: the vertical scroll bars zoom the track heights from their ends, as the one under the
+/// Timeline zooms time: dragging the video bar's top end up (the thumb growing) makes the video
+/// tracks shorter and down makes them taller, and the audio bar's bottom end does the same for the
+/// audio tracks, each leaving the other section alone. The bars show and zoom even with every
+/// track in view.
+#[test]
+fn the_vertical_scroll_bar_ends_zoom_the_track_heights() {
+    let mut d = Driver::demo();
+    d.frames(3);
+    let heights = |d: &mut Driver| {
+        let v = &d.app().ui.timeline;
+        (v.video_track_h, v.audio_track_h)
+    };
+    let drag = |d: &mut Driver, x: f32, y: f32, dy: f32| {
+        d.ok("ui.drag", json!({"from": {"x": x, "y": y}, "to": {"x": x, "y": y + dy}, "steps": 8}));
+        d.frames(3);
+    };
+    let (video, audio) = heights(&mut d);
+    let thumb = d.rect("timeline.videoZoomBar");
+    let (x, top) = (thumb[0] + thumb[2] / 2.0, thumb[1] + 3.0);
+    drag(&mut d, x, top, -40.0);
+    let (shorter, unchanged) = heights(&mut d);
+    assert!(shorter < video, "outwards shortens the video tracks: {video} → {shorter}");
+    assert_eq!(unchanged, audio, "and leaves the audio tracks alone");
+    let thumb = d.rect("timeline.videoZoomBar");
+    drag(&mut d, x, thumb[1] + 3.0, 60.0);
+    assert!(heights(&mut d).0 > shorter, "inwards makes them taller again");
+    let (video, audio) = heights(&mut d);
+    let thumb = d.rect("timeline.audioZoomBar");
+    let (x, bottom) = (thumb[0] + thumb[2] / 2.0, thumb[1] + thumb[3] - 3.0);
+    drag(&mut d, x, bottom, 40.0);
+    let (unchanged, shorter) = heights(&mut d);
+    assert!(shorter < audio && unchanged == video, "the audio end shortens only the audio tracks: {audio} → {shorter}");
+    // far outwards they stop at the shortest height, not at nothing
+    let thumb = d.rect("timeline.audioZoomBar");
+    drag(&mut d, x, thumb[1] + thumb[3] - 3.0, 2000.0);
+    let lowest = heights(&mut d).1;
+    assert!(lowest > 0.0 && lowest < shorter, "{lowest}");
+}

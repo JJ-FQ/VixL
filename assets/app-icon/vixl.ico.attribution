@@ -1,0 +1,7 @@
+asset:        vixl.ico
+title:        VixL app icon, Windows .ico (16-256 px)
+author:       JJ-FQ (VixL owner)
+source:       the VixL owner's logo, supplied by them on 2026-11-28; white background made transparent (colour-to-alpha against white) and resized with Pillow (Lanczos) by Claude (agent)
+license:      LicenseRef-VixL-Logo (the VixL owner's mark, used in VixL with their permission; not covered by the code licences)
+added:        2026-11-28 by Claude (agent) for JJ-FQ
+notes:        PNG entries 16, 20, 24, 32, 40, 48, 64, 96, 128 and 256 px. Embedded in VixL.exe by apps/filmcraft/build.rs.

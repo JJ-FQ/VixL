@@ -119,6 +119,8 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     uic!("voiceover.recordToggle", "Voice-over Record", [], None),
     uic!("voiceover.settingsDialog", "Voice-Over Record Settings…", [], None),
     // ids follow `ThemeKind`, labels follow Settings ▸ Appearance ▸ Color Theme (`darkest`, `dark`, `light`)
+    uic!("view.theme.purple", "Dark Purple", ["View", "Appearance"], None),
+    uic!("view.theme.blue", "Dark Blue", ["View", "Appearance"], None),
     uic!("view.theme.dark", "Darkest", ["View", "Appearance"], None),
     uic!("view.theme.medium", "Dark", ["View", "Appearance"], None),
     uic!("view.theme.light", "Light", ["View", "Appearance"], None),
@@ -160,7 +162,6 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     uic!("mode.import", "Import", [], None),
     uic!("mode.edit", "Edit", [], None),
     uic!("mode.export", "Export", ["File", "Export"], Some("Cmd+M")),
-    uic!("help.discord", "Join the ArtCraft Discord…", ["Help"], None),
     uic!("help.website", "ArtCraft Website", ["Help"], None),
     uic!("help.appPage", "FilmCraft on getartcraft.com", ["Help"], None),
     uic!("help.github", "FilmCraft on GitHub", ["Help"], None),
@@ -1110,6 +1111,10 @@ pub fn menu_items(app: &FilmcraftApp) -> Vec<MenuItem> {
         if let Some(on) = engine_toggle(&app.session, &it.id) {
             it.checked = Some(on);
         }
+        // VixL: Window ▸ <panel> shows a tick while that panel is open (docked or floating)
+        if let Some(panel) = it.id.strip_prefix("window.panel.").and_then(PanelKind::from_name) {
+            it.checked = Some(app.ui.dock.contains(&panel));
+        }
         if it.id.starts_with("view.") {
             it.checked = crate::panels::monitor_view::checked(app, &it.id).or(crate::panels::menu_dialogs::checked(app, &it.id));
             it.enabled &= crate::panels::monitor_view::enabled(app, &it.id);
@@ -1729,6 +1734,20 @@ mod tests {
         let reset = ws.iter().position(|it| it.id == "window.workspace.reset");
         assert!(matches!((editing, reset), (Some(e), Some(r)) if e < r), "workspaces come before the layout commands");
         assert!(items.iter().any(|it| it.id == "file.save" && it.path == ["File"]));
+    }
+
+    /// VixL: Window ▸ <panel> is ticked while the panel is open and unticked (with the tick column
+    /// kept) while it is closed; opening it ticks it.
+    #[test]
+    fn window_menu_ticks_the_open_panels() {
+        let mut app = crate::FilmcraftApp::new(filmcraft_engine::Session::default());
+        let ticked = |app: &crate::FilmcraftApp, p: PanelKind| menu_items(app).into_iter().find(|it| it.id == panel_command_id(p)).and_then(|it| it.checked);
+        assert_eq!(ticked(&app, PanelKind::Timeline), Some(true));
+        let in_menu: Vec<PanelKind> = PanelKind::ALL.into_iter().filter(|p| ticked(&app, *p).is_some()).collect();
+        let closed = in_menu.into_iter().find(|p| !app.ui.dock.contains(p)).expect("the default workspace leaves a Window menu panel closed");
+        assert_eq!(ticked(&app, closed), Some(false));
+        app.show_panel(closed);
+        assert_eq!(ticked(&app, closed), Some(true), "{closed:?} opened");
     }
 
     /// #1500: like a native menu bar, while one menu is open hovering another title opens it.
