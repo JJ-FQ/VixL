@@ -1076,21 +1076,22 @@ mod tests {
         assert_eq!(app.tokens.kind, ThemeKind::Light);
         assert!(!app.ui.dark);
         assert_eq!(ctx.theme(), egui::Theme::Light, "egui's style follows FilmCraft's choice");
+        // (the default dark theme is VixL's Dark Purple)
         system.store(1, Ordering::Relaxed);
         app.apply_prefs(&ctx);
-        assert_eq!(app.tokens.kind, ThemeKind::Dark);
+        assert_eq!(app.tokens.kind, ThemeKind::Purple);
         assert_eq!(ctx.theme(), egui::Theme::Dark);
         system.store(2, Ordering::Relaxed);
         app.apply_prefs(&ctx);
         assert_eq!(app.tokens.kind, ThemeKind::Light);
         system.store(0, Ordering::Relaxed);
         app.apply_prefs(&ctx);
-        assert_eq!(app.tokens.kind, ThemeKind::Dark, "no answer: dark");
+        assert_eq!(app.tokens.kind, ThemeKind::Purple, "no answer: dark");
         // a fixed mode ignores the system
         app.session.execute("prefs.set", json!({"key": "appearance.appearanceMode", "value": "dark"})).unwrap();
         system.store(2, Ordering::Relaxed);
         app.apply_prefs(&ctx);
-        assert_eq!(app.tokens.kind, ThemeKind::Dark);
+        assert_eq!(app.tokens.kind, ThemeKind::Purple);
     }
 
     /// A preference with nothing behind it yet is greyed out, and so is a switch whose parent

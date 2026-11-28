@@ -458,7 +458,7 @@ fn selection_menu(app: &mut FilmcraftApp, ui: &egui::Ui, bg: &egui::Response, re
     let open = here && !egui::Popup::is_any_open(ui.ctx());
     let current = keys.shared_interpolation(&app.ui.keyframe_selection);
     egui::Popup::context_menu(bg).open_memory(open.then_some(egui::SetOpenCommand::Bool(true))).show(|ui| {
-        keyframe_menu(app, ui, first, current, actions);
+        keyframe_menu(app, ui, first, current, true, actions);
     });
 }
 
@@ -805,7 +805,7 @@ pub(crate) fn param_row(
                 actions.push(("playhead.set".into(), json!({"time": tl.0})));
             }
             resp.context_menu(|ui| {
-                keyframe_menu(app, ui, KeyframeRef { clip: clip.0, effect: idx, param: pd.id.to_string(), mask, time: k.time }, Some(k.interp), actions);
+                keyframe_menu(app, ui, KeyframeRef { clip: clip.0, effect: idx, param: pd.id.to_string(), mask, time: k.time }, Some(k.interp), false, actions);
             });
         }
     }
@@ -1041,6 +1041,7 @@ fn keyframe_menu(
     ui: &mut egui::Ui,
     target: KeyframeRef,
     current: Option<filmcraft_project::Interpolation>,
+    whole_selection: bool,
     actions: &mut Vec<(String, Value)>,
 ) {
     use filmcraft_project::Interpolation;
@@ -1054,8 +1055,9 @@ fn keyframe_menu(
     let response = crate::menus::checked_entry(ui, tl!("Clear"), true, None);
     app.auto.add("effectControls.keyframeMenu.clear", response.rect, "Clear");
     if response.clicked() {
-        // VixL: Clear on a selected keyframe clears the whole selection, as one undo step
-        if selected && app.ui.keyframe_selection.len() > 1 {
+        // VixL: the menu opened for the selection (not on a keyframe) clears all of it, as one
+        // undo step; a keyframe's own menu clears only that keyframe (#265)
+        if whole_selection && selected {
             actions.push((CLEAR_KEYFRAMES.into(), json!({"keyframes": app.ui.keyframe_selection})));
         } else {
             actions.push(("effects.deleteKeyframe".into(), params.clone()));
@@ -1691,7 +1693,7 @@ fn draw_graph_keyframes(
             let r = Rect::from_center_size(c, vec2(10.0, 10.0));
             let resp = ui.interact(r.expand(2.0), id, Sense::click_and_drag());
             resp.context_menu(|ui| {
-                keyframe_menu(app, ui, KeyframeRef { clip: clip.0, effect: idx, param: pd.id.to_string(), mask, time: k.time }, Some(k.interp), actions);
+                keyframe_menu(app, ui, KeyframeRef { clip: clip.0, effect: idx, param: pd.id.to_string(), mask, time: k.time }, Some(k.interp), false, actions);
             });
             let auto_id = match (comps.len(), ci) {
                 (1, _) => format!("effectControls.{}.graph.keyframe.{}", pd.id, k.time.0),
