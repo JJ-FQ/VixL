@@ -38,8 +38,8 @@ pub fn show(app: &mut FilmcraftApp, ctx: &egui::Context) {
     let mut open = true;
     match d {
         Dialog::About => {
-            egui::Window::new(tl!("About FilmCraft"))
-                .id(egui::Id::unique("About FilmCraft"))
+            egui::Window::new(tl!("About VixL"))
+                .id(egui::Id::unique("About VixL"))
                 .open(&mut open)
                 .collapsible(false)
                 .resizable(false)
@@ -477,7 +477,7 @@ fn about_tab(app: &mut FilmcraftApp, ui: &mut egui::Ui) {
     ui.add_space(6.0);
     ui.heading(crate::os_window::name());
     ui.label(tlf!("Version {version}", version = crate::os_window::display_version()));
-    ui.label(tl!("A clean-room, pure-Rust non-linear video editor. Part of the ArtCraft family."));
+    ui.label(tl!("A personal build of FilmCraft, the clean-room, pure-Rust non-linear video editor from the ArtCraft family."));
     ui.add_space(10.0);
     let mut link = |ui: &mut egui::Ui, id: &str, icon: Icon, label: &str, url: &str, primary: bool| {
         let size = egui::vec2(ui.available_width(), if primary { 36.0 } else { 28.0 });

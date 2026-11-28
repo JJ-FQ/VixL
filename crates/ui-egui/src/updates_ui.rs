@@ -67,11 +67,19 @@ impl FilmcraftApp {
     }
 }
 
+/// Help ▸ Check for Updates…: a refused check (updates are off in VixL) says why in the status bar
+/// instead of doing nothing.
+pub(crate) fn check_from_menu(app: &mut FilmcraftApp) {
+    if let Err(why) = check(app) {
+        app.ui.status = why;
+    }
+}
+
 pub(crate) fn check(app: &mut FilmcraftApp) -> Result<Value, String> {
     #[cfg(not(target_arch = "wasm32"))]
     {
         if app.updates_rt.disabled {
-            return Err("Updates are managed by ArtCraft Launcher.".into());
+            return Err(tl!("VixL doesn't update itself: new versions come from your VixL builds on GitHub.").into());
         }
         app.updates_rt.check_requested = true;
         app.updates_rt.manual_window_open = true;
@@ -353,13 +361,15 @@ mod tests {
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod nightly_tests {
-    /// A Nightly build is updated by ArtCraft Launcher: the stable updater must not run, and a
-    /// manual check says so instead of offering a release from another channel.
+    /// With updates off (VixL always; a Nightly build because ArtCraft Launcher updates it), the
+    /// official updater must not run, and a manual check is refused instead of queued.
     #[test]
-    fn a_nightly_app_never_asks_the_stable_updater() {
+    fn a_disabled_updater_refuses_a_manual_check() {
         let mut app = crate::FilmcraftApp::new(filmcraft_engine::Session::default());
         app.set_startup_update_check(true);
         app.disable_updates();
-        assert!(super::check(&mut app).unwrap_err().contains("ArtCraft Launcher"));
+        assert!(super::check(&mut app).is_err());
+        assert!(!app.updates_rt.check_requested, "a refused check queues nothing");
+        assert!(!app.updates_rt.startup_check, "turning updates off also stops the check at start");
     }
 }

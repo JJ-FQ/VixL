@@ -71,11 +71,11 @@ mod windows {
     pub fn embed_resources(nightly: bool, version: &str) {
         let mut res = winresource::WindowsResource::new();
         res.set_icon(super::build_channel::windows_icon_path(nightly))
-            .set("ProductName", if nightly { "FilmCraft Nightly" } else { "FilmCraft" })
-            .set("FileDescription", if nightly { "FilmCraft Nightly video editor" } else { "FilmCraft video editor" })
+            .set("ProductName", if nightly { "FilmCraft Nightly" } else { "VixL" })
+            .set("FileDescription", if nightly { "FilmCraft Nightly video editor" } else { "VixL video editor" })
             .set("LegalCopyright", "Copyright (c) the FilmCraft contributors. MIT OR Apache-2.0.")
-            .set("OriginalFilename", "filmcraft.exe")
-            .set("InternalName", "filmcraft");
+            .set("OriginalFilename", if nightly { "filmcraft.exe" } else { "VixL.exe" })
+            .set("InternalName", if nightly { "filmcraft" } else { "vixl" });
         if nightly {
             // The Launcher verifies the PE ProductVersion against the exact feed identity, not FileVersion.
             res.set("ProductVersion", version);

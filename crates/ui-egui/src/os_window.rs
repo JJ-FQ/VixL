@@ -6,7 +6,7 @@
 use std::sync::OnceLock;
 
 /// Matches the `.desktop` file and hicolor icon name, so Wayland docks pick up the icon.
-pub const APP_ID: &str = "ai.storyteller.filmcraft";
+pub const APP_ID: &str = "io.github.jj_fq.vixl";
 
 /// The nightly channel's window/Wayland app id. The package, bundle and Launcher identity is
 /// [`NIGHTLY_PACKAGE_ID`] instead: two different strings, both are needed.
@@ -53,7 +53,7 @@ pub fn app_id() -> &'static str {
 
 pub const fn name_for(identity: LaunchIdentity) -> &'static str {
     match identity {
-        LaunchIdentity::Stable => "FilmCraft",
+        LaunchIdentity::Stable => "VixL",
         LaunchIdentity::NightlyV1 => "FilmCraft Nightly",
     }
 }

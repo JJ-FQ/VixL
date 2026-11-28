@@ -143,7 +143,7 @@ fn prepare_launch() -> Option<Vec<std::ffi::OsString>> {
     // --version`: answered before root validation, process identity, logging or any window.
     if build_flavor::COMPILED == build_flavor::BuildFlavor::NightlyV1 && (build_flavor::version_query(&argv) || launch_profile::version_query(&argv)) {
         use std::io::Write as _;
-        let _ = writeln!(std::io::stdout(), "FilmCraft {}", build_flavor::version(build_flavor::COMPILED, version_text()));
+        let _ = writeln!(std::io::stdout(), "{} {}", filmcraft_ui_egui::os_window::name(), build_flavor::version(build_flavor::COMPILED, version_text()));
         return None;
     }
     // The graphics test child is an internal re-entry of this same program
@@ -293,7 +293,7 @@ fn main() -> eframe::Result {
         log::error!("{msg}");
         filmcraft_ui_egui::crash::record(&msg);
         graphics.abandon();
-        let _ = rfd::MessageDialog::new().set_title("FilmCraft").set_description(&msg).set_level(rfd::MessageLevel::Error).show();
+        let _ = rfd::MessageDialog::new().set_title(filmcraft_ui_egui::os_window::name()).set_description(&msg).set_level(rfd::MessageLevel::Error).show();
         std::process::exit(1);
     }
     // The GPU export renderer creates its own wgpu instance with every backend; after a start
@@ -408,7 +408,7 @@ fn main() -> eframe::Result {
         }
         log::error!("{msg}");
         filmcraft_ui_egui::crash::record(&msg);
-        let _ = rfd::MessageDialog::new().set_title("FilmCraft").set_description(&msg).set_level(rfd::MessageLevel::Error).show();
+        let _ = rfd::MessageDialog::new().set_title(filmcraft_ui_egui::os_window::name()).set_description(&msg).set_level(rfd::MessageLevel::Error).show();
     }
     started
 }
@@ -565,6 +565,9 @@ fn app_creator(
         }
         let mut app = FilmcraftApp::new(session);
         app.set_startup_update_check(session_notice.is_none());
+        // VixL: never check for or install official FilmCraft releases, which would replace this
+        // build. New versions come from VixL's own builds.
+        app.disable_updates();
         if let Some(health) = session_notice {
             // Updated by ArtCraft Launcher, never by the stable updater.
             app.disable_updates();
