@@ -746,3 +746,85 @@ fn a_text_property_change_applies_to_every_selected_text_clip() {
     }
     assert_ne!(text_param(&mut d, clips[2], "font"), Some(filmcraft_project::ParamValue::Text(fam.clone())), "the locked clip keeps its family");
 }
+
+/// VixL: the Properties panel's Font is a field to type in. Typing lists only the families whose
+/// name contains the text (and does not reach the keyboard shortcuts: C stays a letter, not the
+/// Razor tool), a click on one applies it, and Escape keeps the font as it was.
+#[test]
+fn typing_in_the_font_field_lists_the_matching_families() {
+    let mut d = Driver::demo();
+    d.ok("ui.set", json!({"workspace": "Captions and Graphics"}));
+    let clip = d.exec("graphics.newText", json!({"text": "Night Drive"}))["clip"].as_u64().unwrap();
+    d.exec("timeline.select", json!({"clips": [clip]}));
+    d.frames(4);
+    let before = text_param(&mut d, clip, "font");
+    let fams: Vec<String> = filmcraft_text::picker_families().into_iter().map(|(f, _)| f).collect();
+    let fam =
+        fams.iter().find(|f| Some(filmcraft_project::ParamValue::Text((*f).clone())) != before && f.chars().count() >= 3).expect("another family").clone();
+    let typed: String = fam.chars().take(3).collect::<String>().to_lowercase();
+    let options = |d: &mut Driver| -> Vec<String> {
+        d.frames(2);
+        d.ok("ui.elements", json!({"prefix": "graphics.prop.font.option."}))
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|e| e["id"].as_str().map(|s| s.trim_start_matches("graphics.prop.font.option.").to_string()))
+            .collect()
+    };
+    assert!(options(&mut d).is_empty(), "the list shows only while the field has the keyboard");
+
+    d.ok("ui.click", json!({"id": "graphics.prop.font"}));
+    d.frames(3);
+    assert!(options(&mut d).len() > 1 || fams.len() == 1, "focused, the field lists the families");
+    d.ok("ui.key", json!({"key": "C"}));
+    d.frames(2);
+    assert_eq!(d.app().ui.tool, filmcraft_ui_egui::state::Tool::Selection, "a key typed in the field is not a shortcut");
+    d.ok("ui.key", json!({"key": "Cmd+A"}));
+    d.ok("ui.type", json!({"text": typed}));
+    let listed = options(&mut d);
+    assert!(listed.contains(&fam), "{fam} matches {typed:?}: {listed:?}");
+    assert!(listed.iter().all(|f| f.to_lowercase().contains(&typed)), "only matching families: {listed:?}");
+    d.ok("ui.key", json!({"key": "Escape"}));
+    d.frames(3);
+    assert_eq!(text_param(&mut d, clip, "font"), before, "Escape keeps the font");
+    assert!(options(&mut d).is_empty());
+
+    d.ok("ui.click", json!({"id": "graphics.prop.font"}));
+    d.frames(3);
+    d.ok("ui.type", json!({"text": typed}));
+    let option = format!("graphics.prop.font.option.{fam}");
+    options(&mut d);
+    d.ok("ui.click", json!({"id": option}));
+    d.frames(3);
+    assert_eq!(text_param(&mut d, clip, "font"), Some(filmcraft_project::ParamValue::Text(fam.clone())), "a click on a listed family applies it");
+    assert!(options(&mut d).is_empty(), "picking closes the list");
+}
+
+/// VixL: double-clicking a text clip on the Timeline brings up the Text panel's Graphics tab with
+/// the clip's text layer selected and its text selected in the field, ready to type over.
+#[test]
+fn double_clicking_a_text_clip_opens_its_text_in_the_text_panel() {
+    // frames 1/60 s apart, as on a display, so two clicks read as a double-click
+    let mut d = Driver::open(demo_session(), with_shots(builder().with_step_dt(1.0 / 60.0)));
+    let clip = d.exec("graphics.newText", json!({"text": "Night Drive"}))["clip"].as_u64().unwrap();
+    d.exec("edit.deselectAll", json!({}));
+    d.frames(4);
+    let r = d.rect(&format!("timeline.clip.{clip}"));
+    let (x, y) = (r[0] + r[2] / 2.0, r[1] + r[3] / 2.0);
+    d.ok("ui.click", json!({"x": x, "y": y, "count": 2}));
+    d.frames(6);
+    assert_eq!(d.app().ui.text_tab, "Graphics");
+    let s = &d.harness.state().session;
+    assert_eq!(s.state.selection, vec![filmcraft_project::ClipId(clip)]);
+    assert_eq!(s.state.graphic_layers, vec![0]);
+    let field = format!("text.graphics.{clip}.0.text");
+    d.rect(&field);
+    assert!(d.harness.state().session.state.source_item.is_none(), "a graphic has no source to open");
+    // its text has the keyboard: typing replaces it
+    d.ok("ui.type", json!({"text": "Day"}));
+    d.frames(2);
+    d.ok("ui.key", json!({"key": "Escape"}));
+    d.frames(4);
+    let typed = text_param(&mut d, clip, "text");
+    assert!(matches!(&typed, Some(filmcraft_project::ParamValue::Text(t)) if t.starts_with("Day") && !t.contains("Night")), "{typed:?}");
+}

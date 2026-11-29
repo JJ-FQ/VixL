@@ -1337,6 +1337,20 @@ pub(super) fn interact(app: &mut FilmcraftApp, ui: &mut egui::Ui, seq: &Sequence
         app.ui.status = e.to_string();
     }
 
+    // ---- VixL: double-click a graphic clip with text: the Text panel's Graphics tab, with its
+    // text layer selected and its text ready to type over
+    if resp.double_clicked()
+        && tool == Tool::Selection
+        && let Some(p) = resp.interact_pointer_pos()
+        && let Hit::Clip { clip, edge: None, .. } = hit(seq, layout, p)
+        && seq
+            .find_item(clip)
+            .and_then(|(_, it)| app.session.project.item(it.item))
+            .is_some_and(|i| matches!(i.kind, filmcraft_project::ItemKind::Graphic { .. }))
+    {
+        crate::panels::text::reveal_graphic_text(app, &ctx, seq, clip);
+    }
+
     // ---- context menu on clips (right-clicking an unselected clip selects it first); on a clip's
     // edge, the edit point menu instead (right-clicking an unselected edit point selects it first)
     let edit_point_menu_id = egui::Id::unique("timeline.editPointMenu.target");

@@ -75,6 +75,21 @@ impl FilmcraftApp {
         // A focused dock divider or floating-window grip takes the arrow keys to nudge it, but no
         // other key: Space and the other shortcuts keep working (#1482).
         let divider_focused = crate::dock_ui::divider_focused(ctx);
+        // VixL: with keyframes selected in Effect Controls, Delete and Backspace clear them, whatever
+        // the active shortcut set binds those keys to (a set customised before these keys were
+        // added keeps its own bindings)
+        if !text_focused && self.ui.focused == PanelKind::EffectControls && !self.ui.keyframe_selection.is_empty() {
+            let cleared = ctx.input_mut(|i| {
+                let before = i.events.len();
+                i.events.retain(
+                    |e| !matches!(e, egui::Event::Key { key: egui::Key::Delete | egui::Key::Backspace, pressed: true, modifiers, .. } if modifiers.is_none()),
+                );
+                i.events.len() != before
+            });
+            if cleared {
+                crate::panels::effect_controls::clear_selected_keyframes(self);
+            }
+        }
         let fire = ctx.input_mut(|i| self.match_shortcuts(i, text_focused, divider_focused, label_selected));
         self.fire_shortcuts(ctx, fire);
     }

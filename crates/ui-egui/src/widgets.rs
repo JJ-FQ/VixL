@@ -652,6 +652,131 @@ pub fn tabular_label(ui: &mut egui::Ui, text: &str, font: &egui::FontId, color: 
     resp
 }
 
+/// What [`font_search`] did this frame.
+pub struct FontSearch {
+    /// The field.
+    pub response: Response,
+    /// The family picked from the list (a click, or Enter on the highlighted one).
+    pub picked: Option<String>,
+    /// The families listed under the field, with their rows (for automation ids).
+    pub rows: Vec<(String, Rect)>,
+}
+
+/// VixL: a font family field to type in. Focused (clicked, or tabbed to), it selects the family
+/// shown and lists the families under it; typing narrows the list to the families whose name
+/// contains the text, names that start with it first. Up/Down move the highlight, Enter or a click
+/// picks, Escape or leaving the field keeps the font as it was. Typing goes to the field, not to
+/// the keyboard shortcuts, as in any text field.
+pub fn font_search(ui: &mut Ui, id: egui::Id, current: &str, families: &[String], width: f32, t: &Tokens) -> FontSearch {
+    use egui::{Key, Modifiers};
+    let edit_id = id.with("edit");
+    let (buf_id, hi_id, open_id, popup_id, select_id) = (id.with("buf"), id.with("hi"), id.with("open"), id.with("popup"), id.with("select-all"));
+    let was_open = ui.data(|d| d.get_temp::<bool>(open_id)).unwrap_or(false);
+    let focused_before = ui.memory(|m| m.has_focus(edit_id));
+    let mut buf: String = ui.data(|d| d.get_temp(buf_id)).filter(|_| focused_before || was_open).unwrap_or_else(|| current.to_string());
+    let filter = |buf: &str| -> Vec<String> {
+        let q = buf.trim().to_lowercase();
+        if q.is_empty() || buf == current {
+            return families.to_vec();
+        }
+        let mut m: Vec<String> = families.iter().filter(|f| f.to_lowercase().contains(&q)).cloned().collect();
+        // stable: alphabetical within names that start with the text and the rest
+        m.sort_by_key(|f| !f.to_lowercase().starts_with(&q));
+        m
+    };
+    let mut hi: usize = ui.data(|d| d.get_temp(hi_id)).unwrap_or(0);
+    let mut scroll = false;
+    // Up/Down move the highlight, before the field sees them
+    if focused_before {
+        let (down, up) = ui.input_mut(|i| (i.consume_key(Modifiers::NONE, Key::ArrowDown), i.consume_key(Modifiers::NONE, Key::ArrowUp)));
+        if down {
+            hi += 1;
+            scroll = true;
+        }
+        if up {
+            hi = hi.saturating_sub(1);
+            scroll = true;
+        }
+    }
+    let (enter, escape) = ui.input(|i| (i.key_pressed(Key::Enter), i.key_pressed(Key::Escape)));
+    let response =
+        accessible_name(ui.add(egui::TextEdit::singleline(&mut buf).id(edit_id).desired_width(width).font(Tokens::ui(12.0)).hint_text(current)), "Font");
+    if response.gained_focus() {
+        buf = current.to_string();
+        ui.data_mut(|d| d.insert_temp(select_id, true));
+    }
+    let focused = response.has_focus();
+    // select the whole name once the field has the focus (egui collapses a selection made before),
+    // so typing replaces it
+    if focused && ui.data_mut(|d| d.remove_temp::<bool>(select_id)).is_some() {
+        let mut st = egui::text_edit::TextEditState::load(ui.ctx(), edit_id).unwrap_or_default();
+        st.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(buf.chars().count()))));
+        st.store(ui.ctx(), edit_id);
+        ui.ctx().request_repaint();
+    }
+    let matches = filter(&buf);
+    if response.changed() {
+        hi = 0;
+        scroll = true;
+    } else if response.gained_focus() {
+        // highlighted, the list itself opens at the top
+        hi = matches.iter().position(|f| f == current).unwrap_or(0);
+    }
+    hi = hi.min(matches.len().saturating_sub(1));
+    let mut picked = None;
+    if response.lost_focus() && enter && !escape {
+        picked = matches.get(hi).cloned();
+    }
+    // the list stays open while a click on it is under way (the field gives up the focus on the
+    // press, the row is clicked on the release)
+    let last_popup: Option<Rect> = ui.data(|d| d.get_temp(popup_id));
+    let over_popup = last_popup.is_some_and(|r| ui.input(|i| i.pointer.interact_pos().or(i.pointer.hover_pos()).is_some_and(|p| r.contains(p))));
+    let open = picked.is_none() && !escape && (focused || (was_open && over_popup && ui.input(|i| i.pointer.any_down() || i.pointer.any_released())));
+    let mut rows = Vec::new();
+    if open {
+        let area =
+            egui::Area::new(id.with("area")).order(egui::Order::Foreground).fixed_pos(response.rect.left_bottom() + vec2(0.0, 2.0)).show(ui.ctx(), |ui| {
+                egui::Frame::popup(ui.style()).fill(t.field_bg).show(ui, |ui| {
+                    ui.set_width(width.max(180.0));
+                    egui::ScrollArea::vertical().max_height(320.0).id_salt(id.with("scroll")).show(ui, |ui| {
+                        ui.with_layout(egui::Layout::top_down_justified(egui::Align::LEFT), |ui| {
+                            if matches.is_empty() {
+                                ui.label(egui::RichText::new(tl!("No matching fonts")).color(t.text_faint));
+                            }
+                            for (i, f) in matches.iter().enumerate() {
+                                let r = ui.selectable_label(i == hi || (matches.len() == families.len() && f == current && hi == i), f.as_str());
+                                if i == hi && scroll {
+                                    r.scroll_to_me(None);
+                                }
+                                if r.clicked() {
+                                    picked = Some(f.clone());
+                                }
+                                rows.push((f.clone(), r.rect));
+                            }
+                        });
+                    });
+                });
+            });
+        ui.data_mut(|d| d.insert_temp(popup_id, area.response.rect));
+    } else {
+        ui.data_mut(|d| d.remove::<Rect>(popup_id));
+    }
+    if picked.is_some() && focused {
+        ui.memory_mut(|m| m.surrender_focus(edit_id));
+    }
+    let keep = (focused || open) && picked.is_none();
+    ui.data_mut(|d| {
+        d.insert_temp(open_id, keep);
+        d.insert_temp(hi_id, hi);
+        if keep {
+            d.insert_temp(buf_id, buf);
+        } else {
+            d.remove::<String>(buf_id);
+        }
+    });
+    FontSearch { response, picked, rows }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -157,6 +157,21 @@ impl Ctx<'_> {
     fn auto(&mut self, id: &str, r: Rect, label: &str) {
         self.autos.push((format!("graphics.prop.{id}"), r, label.to_string()));
     }
+    /// VixL: the Font row, a field to type the family in with the matching families listed under
+    /// it (`graphics.prop.font`, its list `graphics.prop.font.option.<family>`).
+    fn font_row(&mut self, ui: &mut egui::Ui, family: &str, fams: &[(String, Vec<String>)]) {
+        let (_, mut vui) = self.row(ui, tl!("Font"));
+        let names: Vec<String> = fams.iter().map(|(f, _)| f.clone()).collect();
+        let t = self.t;
+        let r = crate::widgets::font_search(&mut vui, egui::Id::unique(("gfx-font", self.clip.0, self.layer)), family, &names, 162.0, &t);
+        if let Some(f) = r.picked.filter(|f| f != family) {
+            self.set("font", json!(f));
+        }
+        self.auto("font", r.response.rect, "Font");
+        for (f, rect) in &r.rows {
+            self.auto(&format!("font.option.{f}"), *rect, f);
+        }
+    }
     fn row(&self, ui: &mut egui::Ui, label: &str) -> (Rect, egui::Ui) {
         let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::hover());
         ui.painter().text(pos2(r.min.x + 18.0, r.center().y), Align2::LEFT_CENTER, label, Tokens::ui(12.0), self.t.text_dim);
@@ -678,19 +693,7 @@ pub fn properties(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
                 _ => String::new(),
             };
             let fams = filmcraft_text::picker_families();
-            let (_, mut vui) = cx.row(ui, tl!("Font"));
-            let r = crate::legacy_dropdown::Dropdown::from_id_salt(("gfx-font", clip.0, l)).selected_text(&family).width(170.0).height(400.0).show_ui(
-                &mut vui,
-                |ui| {
-                    for (f, _) in &fams {
-                        if ui.selectable_label(*f == family, f).clicked() {
-                            cx.set("font", json!(f));
-                        }
-                    }
-                },
-            );
-            let response = crate::widgets::accessible_name(r.response, "Font");
-            cx.auto("font", response.rect, "Font");
+            cx.font_row(ui, &family, &fams);
             let styles: Vec<String> = fams.iter().find(|(f, _)| f.eq_ignore_ascii_case(&family)).map(|(_, s)| s.clone()).unwrap_or_default();
             let (_, mut vui) = cx.row(ui, tl!("Font Style"));
             let r = crate::legacy_dropdown::Dropdown::from_id_salt(("gfx-style", clip.0, l)).selected_text(&style).width(170.0).show_ui(&mut vui, |ui| {

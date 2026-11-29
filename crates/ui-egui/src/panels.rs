@@ -51,6 +51,7 @@ pub mod timecode;
 pub mod timeline;
 pub mod timeline_automation;
 pub mod timeline_captions;
+pub mod timeline_fades;
 pub mod timeline_hit;
 pub mod timeline_volume;
 pub mod tools;

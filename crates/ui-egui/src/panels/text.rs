@@ -364,6 +364,35 @@ pub fn graphic_texts(seq: &filmcraft_project::Sequence, at: filmcraft_time::Tick
     out.into_iter().map(|(_, g)| g).collect()
 }
 
+fn reveal_id() -> egui::Id {
+    egui::Id::unique("text-gfx-reveal")
+}
+
+/// VixL: double-clicking a graphic clip with text on the Timeline. The Text panel comes up on its
+/// Graphics tab with the clip's text layer selected (the selected one when the clip already has a
+/// text layer selected, otherwise its first), its row scrolled into view and its text selected in
+/// the row's field, ready to type over. False when the clip has no text layer.
+pub fn reveal_graphic_text(app: &mut FilmcraftApp, ctx: &egui::Context, seq: &filmcraft_project::Sequence, clip: filmcraft_project::ClipId) -> bool {
+    let layers: Vec<usize> = graphic_texts(seq, app.session.playhead()).into_iter().filter(|g| g.clip == clip).map(|g| g.layer).collect();
+    let Some(&first) = layers.first() else { return false };
+    let already = app.session.state.selection == [clip];
+    let layer = app.session.state.graphic_layers.iter().copied().find(|l| already && layers.contains(l)).unwrap_or(first);
+    for (cmd, p) in [("timeline.select", json!({"clips": [clip.0]})), ("graphics.selectLayer", json!({"clip": clip.0, "layers": [layer]}))] {
+        if let Err(e) = app.session.execute(cmd, p) {
+            app.ui.status = e.to_string();
+            return false;
+        }
+    }
+    app.show_panel(crate::dock::PanelKind::Text);
+    app.ui.text_tab = "Graphics".into();
+    ctx.data_mut(|d| {
+        // a search that would hide the row is cleared
+        d.remove::<String>(egui::Id::unique("text-gfx-search"));
+        d.insert_temp(reveal_id(), (clip.0, layer));
+    });
+    true
+}
+
 /// The Graphics tab (#1487): the text of every text layer in the sequence, searchable. The
 /// timecode goes to the clip and selects the layer; the text edits in place.
 fn graphics(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
@@ -393,6 +422,13 @@ fn graphics(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     ui.painter().rect_filled(list, 3.0, t.app_bg);
     let sel_clips = app.session.state.selection.clone();
     let sel_layers = app.session.state.graphic_layers.clone();
+    // VixL: the row a double-click on the Timeline asked for (`reveal_graphic_text`)
+    let reveal: Option<(u64, usize)> = ui.data(|d| d.get_temp(reveal_id()));
+    if let Some((c, l)) = reveal
+        && !entries.iter().any(|g| g.clip.0 == c && g.layer == l)
+    {
+        ui.data_mut(|d| d.remove::<(u64, usize)>(reveal_id()));
+    }
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(list.shrink(4.0)).id_salt("graphics-text-list"));
     egui::ScrollArea::vertical().auto_shrink([false, false]).id_salt("graphics-text-scroll").show(&mut child, |ui| {
         ui.set_width(list.width() - 12.0);
@@ -447,6 +483,24 @@ fn graphics(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
                             "Graphic text",
                         );
                         app.auto.add(&format!("text.graphics.{key}.text"), resp.rect, "Graphic text");
+                        if reveal == Some((g.clip.0, g.layer)) {
+                            // focus first, then select the text: egui collapses a selection made
+                            // in a field that does not have the focus yet
+                            if resp.has_focus() {
+                                let te = tkey.with("te");
+                                let mut st = egui::TextEdit::load_state(ui.ctx(), te).unwrap_or_default();
+                                st.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+                                    egui::text::CCursor::new(0),
+                                    egui::text::CCursor::new(buf.chars().count()),
+                                )));
+                                st.store(ui.ctx(), te);
+                                ui.data_mut(|d| d.remove::<(u64, usize)>(reveal_id()));
+                            } else {
+                                resp.scroll_to_me(Some(egui::Align::Center));
+                                resp.request_focus();
+                            }
+                            ui.ctx().request_repaint();
+                        }
                         if resp.has_focus() {
                             ui.data_mut(|d| d.insert_temp(tkey, buf.clone()));
                             if !selected {

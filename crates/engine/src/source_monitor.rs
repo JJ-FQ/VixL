@@ -241,13 +241,15 @@ pub(crate) fn route(s: &mut Session, id: &str, p: &Value) -> Result<Option<Value
 
 /// `source.open {"clip"}` (double-clicking a Timeline clip, as in Premiere): the clip's media
 /// opens in the Source monitor, parked on the frame shown under the playhead when the playhead
-/// is over the clip, otherwise on the clip's first frame.
+/// is over the clip, otherwise on the clip's first frame. VixL: the media's In and Out are set to
+/// the part of it the clip uses (one undo step, only when they change; a subclip keeps its own).
 pub(crate) fn open_clip(s: &mut Session, clip: ClipId) -> Result<Value> {
     let id = "source.open";
     let seq = s.active_sequence().ok_or(EngineError::NoSequence)?;
     let (_, it) = seq.find_item(clip).ok_or_else(|| bad(id, "no such clip in the active sequence"))?;
     let t = s.playhead();
     let time = it.source_time_at(if t >= it.start && t < it.end() { t } else { it.start });
+    let (used_in, used_end, held) = (it.source_in, it.source_out(), it.frame_hold.is_some());
     let item = it.item;
     match s.project.item(item).map(|i| &i.kind) {
         None => return Err(bad(id, "the clip's source is unavailable")),
@@ -255,6 +257,17 @@ pub(crate) fn open_clip(s: &mut Session, clip: ClipId) -> Result<Value> {
         Some(_) => {}
     }
     s.execute(id, json!({"item": item.0}))?;
+    if let Some(view) = source_view(s, item).filter(|v| v.subclip.is_none() && !held && v.end > v.start)
+        && s.project.item(item).is_some_and(|i| matches!(i.kind, ItemKind::Media(_)))
+    {
+        let fd = view.rate.frame_duration();
+        let last = Tick(view.end.0.saturating_sub(fd.0)).max(view.start);
+        let mark_in = view.rate.snap(used_in).clamp(view.start, last);
+        let mark_out = view.rate.snap(Tick(used_end.0.saturating_sub(fd.0))).clamp(mark_in, last);
+        if view.mark_in != Some(mark_in) || view.mark_out != Some(mark_out) {
+            s.execute("project.setMarks", json!({"item": item.0, "in": mark_in.0, "out": mark_out.0}))?;
+        }
+    }
     // source.setPlayhead snaps to the source frame grid and keeps the playhead inside a subclip
     s.execute("source.setPlayhead", json!({"time": time.0}))?;
     Ok(json!({"item": item.0, "time": s.state.source_playhead.0}))
@@ -398,6 +411,18 @@ mod tests {
         s.set_playhead(it.end() + rate.tick_of(1));
         s.execute("source.open", json!({"clip": it.id.0})).unwrap();
         assert_eq!(s.state.source_playhead, view.rate.snap(it.source_in));
+        // VixL: the media's In and Out mark the part of it the clip uses
+        let marked = source_view(&s, it.item).unwrap().selected_range();
+        let fd = view.rate.frame_duration().0;
+        assert!(
+            (marked.start.0 - it.source_in.0).abs() < fd && (marked.end().0 - it.source_out().0).abs() < fd,
+            "{marked:?} vs {:?}..{:?}",
+            it.source_in,
+            it.source_out()
+        );
+        let depth = s.history.undo.len();
+        s.execute("source.open", json!({"clip": it.id.0})).unwrap();
+        assert_eq!(s.history.undo.len(), depth, "opening it again marks nothing new");
         assert!(s.execute("source.open", json!({"clip": u64::MAX})).is_err());
     }
     #[test]

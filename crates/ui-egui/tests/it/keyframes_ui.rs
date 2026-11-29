@@ -524,11 +524,14 @@ fn k_and_l_ease_the_selected_keyframes_in_effect_controls() {
 }
 
 /// VixL: with keyframes selected in Effect Controls, Backspace and Delete clear them, one undo step
-/// each, and leave the clip and its effects alone.
+/// each, and leave the clip and its effects alone, even in a shortcut set that binds neither key to
+/// Clear (one customised before VixL added them).
 #[test]
 fn backspace_and_delete_clear_the_selected_keyframes() {
     for key in ["Backspace", "Delete"] {
         let (mut d, clip) = Driver::demo();
+        let removed = d.harness.state_mut().session.shortcuts.clear("edit.clear", None, None).unwrap_or(0);
+        assert!(removed > 0, "Clear had keys to remove");
         let keys = lane_keys(&mut d, &clip, &[("scale", 0.5), ("scale", 1.5), ("scale", 2.5)]);
         select_keys(&mut d, &keys[..2]);
         let clips = d.harness.state().session.active_sequence().unwrap().video_tracks[0].items.len();

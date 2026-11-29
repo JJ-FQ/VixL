@@ -194,3 +194,46 @@ fn volume_keyframes_on_the_timeline() {
     d.click(&format!("{id}.kf.0.delete"));
     assert_eq!(d.level(pair.audio).1, keys[1..]);
 }
+
+/// VixL: the fade handles at an audio clip's top corners. They show on a selected clip (and under
+/// the pointer), dragging one into the clip fades its audio in or out, and dragging it back to
+/// the corner takes the fade off again.
+#[test]
+fn fade_handles_fade_an_audio_clip_in_and_out() {
+    let (mut d, pair) = Driver::demo(&[]);
+    let fade_in = format!("timeline.clip.{}.fadeIn", pair.audio);
+    let fade_out = format!("timeline.clip.{}.fadeOut", pair.audio);
+    d.exec("edit.deselectAll", json!({}));
+    d.ok("ui.move", json!({"x": 2.0, "y": 2.0}));
+    assert!(d.find(&fade_in).is_none(), "no handles on a clip that is neither selected nor under the pointer");
+    let (x, y) = centre(d.rect(&format!("timeline.clip.{}.volume", pair.audio)));
+    d.ok("ui.click", json!({"x": x, "y": y}));
+    d.frames(3);
+    let fades = |d: &Driver| {
+        let seq = d.harness.state().session.active_sequence().unwrap().clone();
+        let (track, _) = seq.find_item(ClipId(pair.audio)).unwrap();
+        let track = seq.track(track).unwrap();
+        let one_sided = |head| filmcraft_engine::audio_fades::fade(track, ClipId(pair.audio), head).filter(|(_, one)| *one).map(|(t, _)| t.duration);
+        (one_sided(true), one_sided(false))
+    };
+    assert_eq!(fades(&d), (None, None));
+
+    let handle = d.rect(&fade_in);
+    d.drag(centre(handle), (40.0, 0.0));
+    let (head, _) = fades(&d);
+    assert!(head.is_some_and(|t| t.0 > 0), "the drag faded the audio in: {head:?}");
+    let moved = d.rect(&fade_in);
+    assert!(moved[0] > handle[0] + 20.0, "the handle sits at the end of the fade: {handle:?} → {moved:?}");
+    d.shot("audio-fade-in");
+    d.drag(centre(moved), (-200.0, 0.0));
+    assert_eq!(fades(&d).0, None, "dragged back to the corner, the fade comes off");
+    d.exec("edit.undo", json!({}));
+    assert_eq!(fades(&d).0, head, "taking it off was one undo step");
+
+    if let Some(out) = d.find(&fade_out) {
+        d.drag(centre(out), (-40.0, 0.0));
+        let (kept, tail) = fades(&d);
+        assert_eq!(kept, head, "the fade in stays");
+        assert!(tail.is_some_and(|t| t.0 > 0), "the drag faded the audio out: {tail:?}");
+    }
+}
