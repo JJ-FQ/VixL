@@ -3762,3 +3762,16 @@
 	Color Grading Section	Sección de gradación de color
 	Read Video Scopes	Leer medidores de vídeo
 	No matching fonts	Ningún tipo de letra coincide
+	New Group	Nuevo grupo
+	No layers yet	Todavía no hay capas
+	Select keyframes in Effect Controls	Selecciona fotogramas clave en Controles de efectos
+	{n} keyframes selected	{n} fotogramas clave seleccionados
+	Create Preset…	Crear ajuste preestablecido…
+	Save the curves between the selected keyframes of one property as a preset	Guardar como ajuste preestablecido las curvas entre los fotogramas clave seleccionados de una propiedad
+	Each curve turned around in time: a fast start becomes a fast finish	Cada curva invertida en el tiempo: un inicio rápido se convierte en un final rápido
+	Built-in	Integrados
+	My Presets	Mis ajustes preestablecidos
+	Apply to the selected keyframes (two or more of each property)	Aplicar a los fotogramas clave seleccionados (dos o más de cada propiedad)
+	Apply to {n} selected keyframes of each property	Aplicar a {n} fotogramas clave seleccionados de cada propiedad
+	Select keyframes in Effect Controls first	Selecciona primero fotogramas clave en Controles de efectos
+	Keyframe Interpolation	Interpolación de fotogramas clave

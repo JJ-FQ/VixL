@@ -25,7 +25,6 @@ use std::collections::{HashMap, HashSet};
 
 use filmcraft_geom::Vec2;
 use filmcraft_project::effect::{LIGHT_IDS, find_effect_by_name};
-use filmcraft_project::graphic::is_layer_id;
 use filmcraft_project::{EffectInstance, Interpolation, Keyframe, Param, ParamDef, ParamKind, ParamValue, find_effect};
 use filmcraft_time::{TICKS_PER_SECOND, Tick};
 use roxmltree::{Document, Node};
@@ -530,7 +529,7 @@ impl RawParam {
 /// Resolve a Premiere match name or display name to a FilmCraft effect ID.
 fn resolve_effect(match_name: &str, display: &str) -> Option<&'static str> {
     if let Some(id) = explicit_effect(match_name)
-        && let Some(def) = find_effect(id).filter(|d| !is_layer_id(d.id))
+        && let Some(def) = find_effect(id).filter(|d| !filmcraft_project::graphic_stack::is_graphic_part_id(d.id))
     {
         return Some(def.id);
     }
@@ -540,7 +539,7 @@ fn resolve_effect(match_name: &str, display: &str) -> Option<&'static str> {
             continue;
         }
         if let Some(def) = find_effect(candidate).or_else(|| find_effect_by_name(candidate))
-            && !is_layer_id(def.id)
+            && !filmcraft_project::graphic_stack::is_graphic_part_id(def.id)
         {
             return Some(def.id);
         }
@@ -548,7 +547,10 @@ fn resolve_effect(match_name: &str, display: &str) -> Option<&'static str> {
         if key.is_empty() {
             continue;
         }
-        if let Some(def) = filmcraft_project::effect_defs().iter().find(|def| !is_layer_id(def.id) && loose_effect_eq(&key, &normalize_effect_name(def.name))) {
+        if let Some(def) = filmcraft_project::effect_defs()
+            .iter()
+            .find(|def| !filmcraft_project::graphic_stack::is_graphic_part_id(def.id) && loose_effect_eq(&key, &normalize_effect_name(def.name)))
+        {
             return Some(def.id);
         }
     }
@@ -1007,6 +1009,8 @@ fn parse_param(pdef: &ParamDef, effect_id: &str, premiere_id: i32, raw: &RawPara
                         interp: k.interp,
                         in_influence: k.in_influence,
                         out_influence: k.out_influence,
+                        out_rise: None,
+                        in_rise: None,
                     });
                 }
             }
@@ -1024,6 +1028,8 @@ fn parse_param(pdef: &ParamDef, effect_id: &str, premiere_id: i32, raw: &RawPara
                         interp: k.interp,
                         in_influence: k.in_influence,
                         out_influence: k.out_influence,
+                        out_rise: None,
+                        in_rise: None,
                     });
                 }
             }
@@ -1041,6 +1047,8 @@ fn parse_param(pdef: &ParamDef, effect_id: &str, premiere_id: i32, raw: &RawPara
                         interp: k.interp,
                         in_influence: k.in_influence,
                         out_influence: k.out_influence,
+                        out_rise: None,
+                        in_rise: None,
                     });
                 }
             }
@@ -1058,6 +1066,8 @@ fn parse_param(pdef: &ParamDef, effect_id: &str, premiere_id: i32, raw: &RawPara
                         interp: k.interp,
                         in_influence: k.in_influence,
                         out_influence: k.out_influence,
+                        out_rise: None,
+                        in_rise: None,
                     });
                 }
             }

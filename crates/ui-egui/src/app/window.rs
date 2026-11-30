@@ -92,6 +92,10 @@ impl FilmcraftApp {
                     .find(|k| self.ui.dock.contains(k))
                     .unwrap_or(PanelKind::Program),
                 PanelKind::LumetriColor | PanelKind::EssentialGraphics | PanelKind::EssentialSound | PanelKind::Properties => PanelKind::Program,
+                // VixL: with Essential Graphics
+                PanelKind::KeyframeInterpolation => {
+                    [PanelKind::EssentialGraphics, PanelKind::Properties].into_iter().find(|k| self.ui.dock.contains(k)).unwrap_or(PanelKind::Program)
+                }
                 PanelKind::Source
                 | PanelKind::EffectControls
                 | PanelKind::AudioClipMixer

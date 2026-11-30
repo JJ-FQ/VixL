@@ -15,6 +15,7 @@ pub mod essential;
 pub mod find;
 pub mod graphic;
 pub mod graphic_design;
+pub mod graphic_stack;
 pub mod gtemplate;
 pub mod keyframe;
 mod marker_color;

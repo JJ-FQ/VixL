@@ -738,9 +738,18 @@ fn arrange_layer(s: &mut Session, p: &Value, to: Value) -> Result<Value> {
             _ => last,
         };
         let e = it.effects.remove(idx[l]);
+        let uid = e.layer.as_ref().map_or(0, |x| x.uid);
         let mut idx2 = layer_indices(&it.effects);
         let insert_at = if dest >= idx2.len() { idx2.pop().map_or(idx[0], |x| x + 1) } else { idx2[dest] };
         it.effects.insert(insert_at, e);
+        // VixL: a layer stays in its group (Essential Graphics groups), where it lands among the
+        // group's layers
+        let dest = if it.effects.iter().any(filmcraft_project::graphic_stack::is_group) && uid != 0 {
+            filmcraft_project::graphic_stack::normalize(&mut it.effects);
+            layer_indices(&it.effects).iter().position(|i| it.effects[*i].layer.as_ref().is_some_and(|x| x.uid == uid)).unwrap_or(dest)
+        } else {
+            dest
+        };
         st.selection = vec![clip];
         st.graphic_layers = vec![dest];
         Ok(dest)

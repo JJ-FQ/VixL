@@ -123,7 +123,7 @@ impl FxEnv for ItemEnv<'_> {
             if std::ptr::eq(e, upto) {
                 break;
             }
-            if e.def().is_some_and(|d| !d.intrinsic) && !filmcraft_project::graphic::is_layer(e) && !is_temporal(&e.effect) {
+            if e.def().is_some_and(|d| !d.intrinsic) && !filmcraft_project::graphic_stack::is_graphic_part(e) && !is_temporal(&e.effect) {
                 crate::mask::apply_effect(&mut img, e, &cx);
             }
         }

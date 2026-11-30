@@ -297,6 +297,11 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
             for idx in order {
                 let e = &it.effects[idx];
                 let Some(def) = e.def() else { continue };
+                // VixL: a graphic's groups organise its Essential Graphics layer list; they have no
+                // controls here
+                if filmcraft_project::graphic_stack::is_group(e) {
+                    continue;
+                }
                 // the first effect added from the library after the fixed ones gets a line on top
                 // (#2328); drawn on its edge, so no row moves
                 let first_added = if def.intrinsic {
@@ -309,6 +314,11 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
                 let open = !app.ui.collapsed_fx.contains(&key);
                 let selected = app.session.state.selected_effect.as_ref().is_some_and(|s| s.clip == clip && s.index(&it.effects) == Some(idx));
                 let (r, resp) = bui.allocate_exact_size(vec2(body.width(), ROW_H), Sense::click());
+                // VixL: chosen in the Essential Graphics layer list: scrolled to the top
+                if app.ui.gfx_stack.reveal == Some((clip.0, idx)) {
+                    resp.scroll_to_me(Some(egui::Align::TOP));
+                    app.ui.gfx_stack.reveal = None;
+                }
                 if selected {
                     bui.painter().rect_filled(crate::panels::effect_controls::row_fill(r), 0.0, t.row_selected);
                 } else if resp.hovered() {

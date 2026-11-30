@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use filmcraft_geom::{Affine, Vec2};
 use filmcraft_project::graphic::{LayerContent, LayerSpec, LinearGradient, ShapeProps, Stroke, StrokeStyle, TextProps, eval_layer};
 use filmcraft_project::graphic_design::{GraphicMeta, PinNode, remap_time, resolve_pins, roll_offset};
+use filmcraft_project::graphic_stack;
 use filmcraft_project::{EffectInstance, TrackItem};
 use filmcraft_text::raster::{Xform, apply, fill_into, xform_scale};
 use filmcraft_text::{Align, Caps, Layout, Mask, ParagraphStyle, StrokeKind, StyleRun, TextStyle, layout_rich, mask, render};
@@ -652,7 +653,19 @@ pub fn apply_pins(specs: &mut [LayerSpec], canvas: (u32, u32)) {
 /// Evaluated layers of a graphic clip's effect list at clip time `t`, in paint order, with pins
 /// resolved.
 pub fn graphic_specs(effects: &[EffectInstance], t: Tick, canvas: (u32, u32)) -> Vec<LayerSpec> {
-    let mut v: Vec<LayerSpec> = effects.iter().filter(|e| filmcraft_project::graphic::is_layer(e)).filter_map(|e| eval_layer(e, t, canvas)).collect();
+    let parents = graphic_stack::parents(effects);
+    let mut v: Vec<LayerSpec> = effects
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| filmcraft_project::graphic::is_layer(e))
+        .filter_map(|(i, e)| {
+            eval_layer(e, t, canvas).map(|mut s| {
+                // VixL: a hidden group hides what is in it
+                s.enabled &= !graphic_stack::hidden_by_group(effects, &parents, i);
+                s
+            })
+        })
+        .collect();
     apply_pins(&mut v, canvas);
     v
 }
@@ -692,12 +705,15 @@ fn content_bounds(specs: &[LayerSpec]) -> Option<[f64; 4]> {
 /// layers (their `enabled` is false).
 pub fn item_layer_specs(item: &TrackItem, mt: Tick, canvas: (u32, u32)) -> Vec<(usize, LayerSpec)> {
     let (t, u, d) = graphic_time(item, mt);
+    let parents = graphic_stack::parents(&item.effects);
     let mut idx = Vec::new();
     let mut specs = Vec::new();
     for (i, e) in item.effects.iter().enumerate() {
         if filmcraft_project::graphic::is_layer(e)
-            && let Some(s) = eval_layer(e, t, canvas)
+            && let Some(mut s) = eval_layer(e, t, canvas)
         {
+            // VixL: a hidden group hides what is in it
+            s.enabled &= !graphic_stack::hidden_by_group(&item.effects, &parents, i);
             idx.push(i);
             specs.push(s);
         }
@@ -726,6 +742,53 @@ pub fn apply_roll(meta: &GraphicMeta, specs: &mut [LayerSpec], u: Tick, d: Tick,
 pub fn render_graphic(item: &TrackItem, mt: Tick, canvas: (u32, u32), m: &Affine, out: &mut Image) {
     let specs: Vec<LayerSpec> = item_layer_specs(item, mt, canvas).into_iter().map(|(_, s)| s).collect();
     draw_specs(&specs, m, out);
+}
+
+/// VixL: a graphic clip at media time `mt` with its standard effects where they sit in its layer
+/// stack ([`graphic_stack`]): each group, and the top level, is composed back to front on a
+/// `w`×`h` image (`m`: graphic canvas → image pixels), a layer drawn on it, a group composed on its
+/// own first, and an effect applied by `apply` to what has been composed so far. So an effect at
+/// the top level works on everything behind it, one in a group on what is behind it in the group.
+pub fn render_graphic_stack(
+    item: &TrackItem,
+    mt: Tick,
+    canvas: (u32, u32),
+    m: &Affine,
+    (w, h): (usize, usize),
+    apply: &mut dyn FnMut(&mut Image, &EffectInstance),
+) -> Image {
+    struct Stack<'a> {
+        effects: &'a [EffectInstance],
+        parents: Vec<Option<usize>>,
+        specs: HashMap<usize, LayerSpec>,
+        m: &'a Affine,
+        size: (usize, usize),
+    }
+    fn compose(st: &Stack<'_>, group: Option<usize>, depth: usize, apply: &mut dyn FnMut(&mut Image, &EffectInstance)) -> Image {
+        let mut acc = Image::new(st.size.0, st.size.1);
+        for i in graphic_stack::children(st.effects, &st.parents, group) {
+            let e = &st.effects[i];
+            if graphic_stack::is_group(e) {
+                if e.enabled && depth < graphic_stack::MAX_DEPTH {
+                    let inner = compose(st, Some(i), depth + 1, apply);
+                    crate::blend::composite(&mut acc, &inner, 1.0, crate::Blend::Normal);
+                }
+            } else if let Some(spec) = st.specs.get(&i) {
+                draw_specs(std::slice::from_ref(spec), st.m, &mut acc);
+            } else if !filmcraft_project::graphic::is_layer(e) {
+                apply(&mut acc, e);
+            }
+        }
+        acc
+    }
+    let st = Stack {
+        effects: &item.effects,
+        parents: graphic_stack::parents(&item.effects),
+        specs: item_layer_specs(item, mt, canvas).into_iter().collect(),
+        m,
+        size: (w, h),
+    };
+    compose(&st, None, 0, apply)
 }
 
 /// Draw a graphic's layers (an effect list, without clip settings) at time `t` onto `out`.

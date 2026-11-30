@@ -873,6 +873,7 @@ fn build_effects() -> Vec<EffectDef> {
     vfx::extend_core(&mut v);
     v.extend(crate::vtransition::video_transition_defs());
     v.extend(crate::graphic::layer_defs());
+    v.push(crate::graphic_stack::group_def());
     // YUV badge for the colour/intrinsic set
     for e in &mut v {
         if matches!(e.id, "brightness_contrast" | "proc_amp" | "crop" | "gaussian_blur" | "tint" | "lumetri") {

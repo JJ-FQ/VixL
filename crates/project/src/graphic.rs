@@ -44,12 +44,14 @@ pub fn is_layer(e: &EffectInstance) -> bool {
 /// The optional `layer.uid` field means the file schema does not change; a save simply writes the
 /// assigned uid. Returns whether anything changed.
 pub fn ensure_layer_uids(effects: &mut [EffectInstance]) -> bool {
+    // VixL: groups share the layers' uids (entries name their group by it)
+    let part = crate::graphic_stack::is_graphic_part;
     let mut used: std::collections::BTreeSet<u64> =
-        effects.iter().filter(|e| is_layer(e)).filter_map(|e| e.layer.as_ref()).map(|x| x.uid).filter(|uid| *uid != 0).collect();
+        effects.iter().filter(|e| part(e)).filter_map(|e| e.layer.as_ref()).map(|x| x.uid).filter(|uid| *uid != 0).collect();
     let mut seen = std::collections::BTreeSet::new();
     let mut next = 1u64;
     let mut changed = false;
-    for e in effects.iter_mut().filter(|e| is_layer(e)) {
+    for e in effects.iter_mut().filter(|e| part(e)) {
         let uid = e.layer.as_ref().map_or(0, |x| x.uid);
         if uid != 0 && seen.insert(uid) {
             continue;

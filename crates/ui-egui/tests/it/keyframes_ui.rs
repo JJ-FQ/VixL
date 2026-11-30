@@ -907,3 +907,44 @@ fn keyframe_menu_clear_deletes_only_the_clicked_keyframe_of_a_selection() {
     assert_eq!((scale.len(), position), (1, 1), "2 of 3 keyframes remain: {scale:?}");
     assert!(!scale.contains(&time), "the right-clicked Scale keyframe is the one deleted");
 }
+
+/// VixL: the Keyframe Interpolation panel. A click on a curve shapes the segment between the
+/// selected keyframes (keeping their values), Create Preset saves the curves of the selected
+/// keyframes under a name, and that preset shows in the panel and applies to as many keyframes.
+#[test]
+fn the_keyframe_interpolation_panel_applies_and_creates_curve_presets() {
+    let (mut d, clip) = Driver::demo();
+    let keys = lane_keys(&mut d, &clip, &[("scale", 0.5), ("scale", 1.5), ("scale", 2.5)]);
+    select_keys(&mut d, &keys[..2]);
+    d.ok("ui.panel.show", json!({"panel": "KeyframeInterpolation"}));
+    d.frames(3);
+    let before = d.parameter(&clip, "motion", "scale");
+    let undo = d.undo_len();
+    d.ok("ui.click", json!({"id": "keyframePresets.preset.Snap Zoom"}));
+    d.frames(3);
+    let after = d.parameter(&clip, "motion", "scale");
+    assert_eq!(d.undo_len(), undo + 1, "one undo step");
+    assert!(after.keyframes[0].out_rise.is_some() && after.keyframes[1].in_rise.is_some(), "the selected segment took the curve");
+    assert_eq!(after.keyframes[1].out_rise, None, "the segment after it did not");
+    assert_eq!(after.keyframes.iter().map(|k| k.value.clone()).collect::<Vec<_>>(), before.keyframes.iter().map(|k| k.value.clone()).collect::<Vec<_>>());
+    d.shot("keyframe-presets");
+
+    // a preset of these two keyframes' curve, by name
+    d.ok("ui.click", json!({"id": "keyframePresets.create"}));
+    d.frames(3);
+    d.ok("ui.type", json!({"text": "My Snap"}));
+    d.ok("ui.click", json!({"id": "keyframePresets.save"}));
+    d.frames(3);
+    assert!(d.harness.state().session.keyframe_presets.find("My Snap").is_some_and(|p| p.keys() == 2));
+    assert!(d.find("keyframePresets.preset.My Snap").is_some(), "it shows in the panel");
+    // back to linear, then the new preset on the second segment
+    d.exec("effects.setInterpolation", json!({"keyframes": d.harness.state().ui.keyframe_selection, "interpolation": "linear"}));
+    select_keys(&mut d, &keys[1..]);
+    d.ok("ui.panel.show", json!({"panel": "KeyframeInterpolation"}));
+    d.frames(3);
+    d.ok("ui.click", json!({"id": "keyframePresets.preset.My Snap"}));
+    d.frames(3);
+    let again = d.parameter(&clip, "motion", "scale");
+    assert_eq!((again.keyframes[1].out_rise, again.keyframes[2].in_rise), (after.keyframes[0].out_rise, after.keyframes[1].in_rise), "the same curve");
+    d.exec("keyframePresets.delete", json!({"name": "My Snap"}));
+}

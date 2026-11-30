@@ -21,11 +21,13 @@ pub mod demo;
 pub mod doc_path;
 pub mod essential_sound;
 pub mod export_tools;
+pub mod graphic_groups;
 pub mod graphic_templates;
 pub mod graphics;
 pub mod interchange;
 pub mod keyboard;
 mod keyframe_move;
+pub mod keyframe_presets;
 mod marker_edit;
 mod marker_export;
 pub mod masks;
@@ -579,6 +581,8 @@ pub struct Session {
     pub presets: presets::PresetLibrary,
     /// Export presets (built-in + the user's, persisted in the data directory) and favourites.
     pub export_presets: export_tools::ExportPresetLibrary,
+    /// VixL: keyframe curve presets (built-in + the user's, persisted in the data directory).
+    pub keyframe_presets: keyframe_presets::CurveLibrary,
     /// The export queue (session state, not saved with the project).
     pub export_queue: export_tools::ExportQueue,
     /// Exports run a batch at a time by [`Session::pump_jobs`] (hosts without threads: web).
@@ -686,6 +690,7 @@ impl Session {
             scene_jobs: Vec::new(),
             presets: Default::default(),
             export_presets: Default::default(),
+            keyframe_presets: Default::default(),
             export_queue: Default::default(),
             stepped: Vec::new(),
             transcriber: None,
@@ -739,6 +744,7 @@ impl Session {
         self.shortcuts.set_dir(&cfg.data_dir);
         self.presets.set_dir(&cfg.data_dir);
         self.export_presets.set_dir(&cfg.data_dir);
+        self.keyframe_presets.set_dir(&cfg.data_dir);
         self.prefs_path = Some(prefs_path);
         self.apply_media_cache();
         self.persistence = Some(autosave::Persistence::start(&cfg, self.prefs.auto_save.clone())?);

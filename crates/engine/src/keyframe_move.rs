@@ -11,22 +11,22 @@ use serde_json::{Value, json};
 use crate::{Result, Session, commands::bad};
 
 const COMMAND: &str = "effects.moveKeyframes";
-const MAX_KEYS: usize = 4096;
+pub(crate) const MAX_KEYS: usize = 4096;
 
 #[derive(Clone, Deserialize, Serialize, PartialEq, Eq, Hash)]
 #[serde(deny_unknown_fields)]
-struct Key {
-    clip: u64,
-    effect: usize,
-    param: String,
+pub(crate) struct Key {
+    pub(crate) clip: u64,
+    pub(crate) effect: usize,
+    pub(crate) param: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    mask: Option<usize>,
-    time: Tick,
+    pub(crate) mask: Option<usize>,
+    pub(crate) time: Tick,
 }
 
-type Lane = (u64, usize, Option<usize>, String);
+pub(crate) type Lane = (u64, usize, Option<usize>, String);
 
-fn param_mut<'a>(sequence: &'a mut Sequence, lane: &Lane, command: &str) -> Result<&'a mut Param> {
+pub(crate) fn param_mut<'a>(sequence: &'a mut Sequence, lane: &Lane, command: &str) -> Result<&'a mut Param> {
     let (_, it) = sequence.find_item_mut(ClipId(lane.0)).ok_or_else(|| bad(command, "clip does not exist"))?;
     let effect = it.effects.get_mut(lane.1).ok_or_else(|| bad(command, "effect does not exist"))?;
     match lane.2 {
@@ -125,6 +125,8 @@ pub(crate) fn interpolate_many(s: &mut Session, p: &Value) -> Result<Value> {
             let param = param_mut(sequence, &lane, SET)?;
             let k = param.keyframes.iter_mut().find(|k| k.time == key.time).ok_or_else(|| bad(SET, "keyframe does not exist"))?;
             k.interp = kind;
+            // VixL: an interpolation chosen by hand replaces a curve preset's handles
+            k.clear_rise();
         }
         Ok(())
     })?;

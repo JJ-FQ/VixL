@@ -44,6 +44,7 @@ mod ime;
 mod layer_identity;
 mod overlay;
 mod properties;
+mod stack_list;
 mod text_edit;
 
 pub use canvas::visible_layers;

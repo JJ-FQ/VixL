@@ -454,14 +454,16 @@ fn layers_section(
     ui: &mut egui::Ui,
     clip: ClipId,
     it: &TrackItem,
-    sel: Option<usize>,
+    _sel: Option<usize>,
     autos: &mut Vec<(String, Rect, String)>,
     actions: &mut Vec<(String, Value)>,
 ) {
     let t = app.tokens;
-    let idx = layer_indices(&it.effects);
-    // ---- layers (front first)
+    // ---- layers, groups and effects (front first)
     if section(ui, app, "Layers", &t) {
+        // VixL: the row the arrange and delete buttons act on: the one selected layer, or the one
+        // selected group or effect
+        let current = super::stack_list::current_entry(app, clip, it);
         ui.horizontal(|ui| {
             ui.add_space(14.0);
             for (label, key, tip, cmd, p) in [
@@ -479,47 +481,34 @@ fn layers_section(
                     actions.push((cmd.into(), p));
                 }
             }
+            // VixL: a new group, holding the selected rows
+            let r = letter_button(ui, "", tl!("New Group"), false, &t, Tokens::ui(13.0));
+            icons::paint(ui.painter(), Rect::from_center_size(r.rect.center(), vec2(15.0, 15.0)), Icon::Folder, t.text_dim);
+            autos.push(("graphics.newGroup".into(), r.rect, "New Group".into()));
+            if r.clicked() {
+                actions.push(("graphics.group".into(), json!({"clip": clip.0, "entries": super::stack_list::selected_entries(app, clip, it)})));
+                app.ui.gfx_stack.rows = (clip.0, Vec::new());
+            }
             ui.add_space(8.0);
-            if let Some(l) = sel {
+            if let Some(entry) = current {
                 for (label, tip, to) in [("↑", tl!("Bring Forward"), "forward"), ("↓", tl!("Send Backward"), "backward")] {
                     let r = letter_button(ui, label, tip, false, &t, Tokens::ui(13.0));
                     autos.push((format!("graphics.arrange.{to}"), r.rect, tip.into()));
                     if r.clicked() {
-                        actions.push(("graphics.arrangeLayer".into(), json!({"clip": clip.0, "layer": l, "to": to})));
+                        actions.push(("graphics.arrangeEntry".into(), json!({"clip": clip.0, "entry": entry, "to": to})));
+                        app.ui.gfx_stack.rows = (clip.0, Vec::new());
                     }
                 }
                 let (dr, dresp) = ui.allocate_exact_size(vec2(24.0, 22.0), Sense::click());
                 icons::paint(ui.painter(), dr.shrink(4.0), Icon::Trash, if dresp.hovered() { t.text } else { t.text_dim });
                 autos.push(("graphics.deleteLayer".into(), dr, "Delete Layer".into()));
                 if dresp.on_hover_text(tl!("Delete Layer")).clicked() {
-                    actions.push(("graphics.deleteLayer".into(), json!({"clip": clip.0, "layer": l})));
+                    actions.push(("graphics.deleteEntry".into(), json!({"clip": clip.0, "entry": entry})));
+                    app.ui.gfx_stack.rows = (clip.0, Vec::new());
                 }
             }
         });
-        for (li, &ei) in idx.iter().enumerate().rev() {
-            let e = &it.effects[ei];
-            let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::click());
-            let on = sel == Some(li);
-            if on {
-                ui.painter().rect_filled(r, 2.0, Color32::from_rgb(0x2e, 0x3d, 0x55));
-            } else if resp.hovered() {
-                ui.painter().rect_filled(r, 2.0, t.hover);
-            }
-            let kind = if e.effect == graphic::TEXT_LAYER { "T" } else { "◆" };
-            ui.painter().text(pos2(r.min.x + 22.0, r.center().y), Align2::CENTER_CENTER, kind, Tokens::semibold(12.0), t.text_dim);
-            ui.painter().text(pos2(r.min.x + 38.0, r.center().y), Align2::LEFT_CENTER, layer_display_name(e, li), Tokens::ui(12.0), t.text);
-            // visibility
-            let er = Rect::from_center_size(pos2(r.max.x - 14.0, r.center().y), vec2(16.0, 16.0));
-            let eresp = ui.interact(er, egui::Id::unique(("gfx-eye", clip.0, li)), Sense::click());
-            icons::paint(ui.painter(), er.shrink(2.0), if e.enabled { Icon::Eye } else { Icon::EyeOff }, t.text_dim);
-            autos.push((format!("graphics.layers.{li}.visible"), er, "Toggle visibility".into()));
-            autos.push((format!("graphics.layers.{li}"), r, layer_display_name(e, li)));
-            if eresp.clicked() {
-                actions.push(("graphics.set".into(), json!({"clip": clip.0, "layer": li, "props": {"enabled": !e.enabled}})));
-            } else if resp.clicked() {
-                actions.push(("graphics.selectLayer".into(), json!({"clip": clip.0, "layers": [li]})));
-            }
-        }
+        super::stack_list::stack_list(app, ui, clip, it, autos, actions);
     }
 }
 

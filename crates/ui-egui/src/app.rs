@@ -265,8 +265,28 @@ impl FilmcraftApp {
         }
     }
 
+    /// VixL: a layout saved before the Keyframe Interpolation panel existed gets it once, as a tab
+    /// beside Essential Graphics, without changing which tabs are showing. Closed later, it stays
+    /// closed (Window ▸ Keyframe Interpolation brings it back).
+    fn place_keyframe_presets_panel(&mut self) {
+        use crate::dock::LayoutExt as _;
+        self.ui.kf_presets_placed = true;
+        if self.ui.dock.contains(&PanelKind::KeyframeInterpolation) {
+            return;
+        }
+        let Some(near) = [PanelKind::EssentialGraphics, PanelKind::Properties].into_iter().find(|k| self.ui.dock.contains(k)) else { return };
+        let showing: Vec<PanelKind> = PanelKind::ALL.into_iter().filter(|p| self.ui.dock.is_visible(*p)).collect();
+        self.ui.dock.open_near(PanelKind::KeyframeInterpolation, near);
+        for p in showing {
+            let _ = self.ui.dock.apply(craft_behavior::dock::Action::activate(p));
+        }
+    }
+
     /// Background queues and idempotent deadlines that are safe on every logic call.
     fn logic_background(&mut self, ctx: &egui::Context, now: f64) {
+        if !self.ui.kf_presets_placed {
+            self.place_keyframe_presets_panel();
+        }
         self.frames.set_context(ctx);
         self.frames.pump(std::time::Duration::from_millis(if self.playback.playing { 24 } else { 40 }));
         self.session.poll_persistence();

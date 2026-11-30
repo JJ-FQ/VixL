@@ -380,7 +380,7 @@ pub fn simplify_sequence(proj: &filmcraft_project::Project, q: &mut Sequence, o:
         for t in tracks.iter_mut() {
             for it in &mut t.items {
                 let n = it.effects.len();
-                it.effects.retain(|e| e.def().is_none_or(|d| d.intrinsic || filmcraft_project::graphic::is_layer_id(d.id)) || e.essential);
+                it.effects.retain(|e| e.def().is_none_or(|d| d.intrinsic || filmcraft_project::graphic_stack::is_graphic_part_id(d.id)) || e.essential);
                 removed_effects += n - it.effects.len();
             }
             if !video {

@@ -828,3 +828,56 @@ fn double_clicking_a_text_clip_opens_its_text_in_the_text_panel() {
     let typed = text_param(&mut d, clip, "text");
     assert!(matches!(&typed, Some(filmcraft_project::ParamValue::Text(t)) if t.starts_with("Day") && !t.contains("Night")), "{typed:?}");
 }
+
+/// VixL: the Essential Graphics layer list. A graphic's effect is a row above the layers it works
+/// on; clicking it selects it and brings Effect Controls up; New Group groups the selected layers;
+/// dragging the effect onto the group's row puts it in the group.
+#[test]
+fn the_layer_list_shows_effects_and_groups_layers() {
+    let mut d = Driver::open(demo_session(), with_shots(builder().with_step_dt(1.0 / 60.0)));
+    d.ok("ui.set", json!({"workspace": "Captions and Graphics"}));
+    let clip = d.exec("graphics.newText", json!({"text": "ONE"}))["clip"].as_u64().unwrap();
+    d.exec("graphics.newText", json!({"clip": clip, "text": "TWO"}));
+    let blur = d.exec("effects.apply", json!({"clips": [clip], "effect": "gaussian_blur"}))["applied"][0]["index"].as_u64().unwrap() as usize;
+    d.exec("timeline.select", json!({"clips": [clip]}));
+    d.ok("ui.panel.show", json!({"panel": "Text"}));
+    d.ok("ui.panel.show", json!({"panel": "EssentialGraphics"}));
+    d.frames(4);
+    let fx_row = d.rect(&format!("graphics.stack.{blur}"));
+    assert!(fx_row[1] < d.rect("graphics.layers.1")[1], "the effect is listed above the layers it works on");
+
+    d.ok("ui.click", json!({"id": format!("graphics.stack.{blur}")}));
+    d.frames(4);
+    let s = d.harness.state();
+    let selected = s
+        .session
+        .state
+        .selected_effect
+        .clone()
+        .and_then(|e| e.index(&s.session.active_sequence().unwrap().find_item(filmcraft_project::ClipId(clip)).unwrap().1.effects));
+    assert_eq!(selected, Some(blur), "the effect is selected");
+    assert!(filmcraft_ui_egui::dock::LayoutExt::is_visible(&s.ui.dock, filmcraft_ui_egui::dock::PanelKind::EffectControls), "Effect Controls comes up");
+    assert!(filmcraft_ui_egui::dock::LayoutExt::is_visible(&s.ui.dock, filmcraft_ui_egui::dock::PanelKind::EssentialGraphics), "beside the list");
+
+    d.ok("ui.click", json!({"id": "graphics.layers.0"}));
+    d.ok("ui.click", json!({"id": "graphics.layers.1", "modifiers": {"shift": true}}));
+    d.frames(2);
+    assert_eq!(d.harness.state().session.state.graphic_layers.len(), 2);
+    d.ok("ui.click", json!({"id": "graphics.newGroup"}));
+    d.frames(4);
+    let effects = |d: &Driver| d.harness.state().session.active_sequence().unwrap().find_item(filmcraft_project::ClipId(clip)).unwrap().1.effects.clone();
+    let fx = effects(&d);
+    let g = fx.iter().position(filmcraft_project::graphic_stack::is_group).expect("a group");
+    let uid = filmcraft_project::graphic_stack::group_uid(&fx[g]);
+    assert_eq!(fx.iter().filter(|e| filmcraft_project::graphic::is_layer(e) && filmcraft_project::graphic_stack::group_of(e) == uid).count(), 2);
+    d.shot("gfx-layer-group");
+
+    // the effect dragged onto the middle of the group's row goes in it
+    let blur = fx.iter().position(|e| e.effect == "gaussian_blur").unwrap();
+    let (from, to) = (d.rect(&format!("graphics.stack.{blur}")), d.rect(&format!("graphics.stack.{g}")));
+    d.ok("ui.drag", json!({"from": {"x": from[0] + 60.0, "y": from[1] + from[3] / 2.0}, "to": {"x": to[0] + 60.0, "y": to[1] + to[3] / 2.0}}));
+    d.frames(4);
+    let fx = effects(&d);
+    let blur = fx.iter().find(|e| e.effect == "gaussian_blur").unwrap();
+    assert_eq!(filmcraft_project::graphic_stack::group_of(blur), uid, "the effect is in the group");
+}

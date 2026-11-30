@@ -38,7 +38,12 @@ pub fn visible_layers(app: &FilmcraftApp, pic: Rect, frame: (u32, u32)) -> Vec<L
         let mt = it.source_time_at(t);
         let base = screen.then_apply(&filmcraft_render::motion_matrix(seq, it, size, None, mt));
         let idx = layer_indices(&it.effects);
+        let parents = filmcraft_project::graphic_stack::parents(&it.effects);
         for (li, &ei) in idx.iter().enumerate().rev() {
+            // VixL: a layer in a hidden group is hidden too
+            if filmcraft_project::graphic_stack::hidden_by_group(&it.effects, &parents, ei) {
+                continue;
+            }
             if let Some(spec) = eval_layer(&it.effects[ei], mt, size).filter(|s| s.enabled) {
                 let local = layer_local_bounds(&spec);
                 out.push(LayerView { clip: it.id, layer: li, to_screen: base.then_apply(&layer_matrix(&spec)), canvas_to_screen: base, spec, local });

@@ -439,6 +439,23 @@ pub struct KeyframeRef {
     pub time: filmcraft_time::Tick,
 }
 
+/// VixL: the Essential Graphics layer list (`panels::graphics::stack_list`).
+#[derive(Clone, Debug, Default)]
+pub struct GfxStackUi {
+    /// Groups twirled shut: (clip, group uid).
+    pub collapsed: Vec<(u64, u64)>,
+    /// Selected group and effect rows (clip, effect indices); layers are selected in the engine.
+    pub rows: (u64, Vec<usize>),
+    /// A group being renamed: (clip, effect index, the name typed so far).
+    pub rename: Option<(u64, usize, String)>,
+    /// Effect Controls should scroll to and open this effect: (clip, effect index).
+    pub reveal: Option<(u64, usize)>,
+    /// A row being dragged: (clip, effect index).
+    pub drag: Option<(u64, usize)>,
+    /// The Create Preset dialog of the Keyframe Interpolation panel: the name typed so far.
+    pub new_preset: Option<String>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct UiState {
     #[serde(default)]
@@ -513,6 +530,16 @@ pub struct UiState {
     /// Effect Controls: the selected keyframes, highlighted in the keyframe lane (a click selects one).
     #[serde(default)]
     pub keyframe_selection: Vec<KeyframeRef>,
+    /// VixL: the Essential Graphics layer list and what it asks of Effect Controls.
+    #[serde(skip)]
+    pub gfx_stack: GfxStackUi,
+    /// VixL: Keyframe Interpolation panel: show each preset turned around in time (its counterpart).
+    #[serde(default)]
+    pub kf_presets_mirror: bool,
+    /// VixL: the Keyframe Interpolation panel was put beside Essential Graphics once (a layout
+    /// saved before it existed gets it; closing it later is respected).
+    #[serde(default)]
+    pub kf_presets_placed: bool,
     /// Essential Sound sub-tab: "Edit" or "Browse".
     #[serde(default)]
     pub essential_sound_tab: String,
@@ -1043,6 +1070,9 @@ impl Default for UiState {
             failed_link: None,
             eyedropper: None,
             keyframe_selection: Vec::new(),
+            gfx_stack: GfxStackUi::default(),
+            kf_presets_mirror: false,
+            kf_presets_placed: false,
             essential_sound_tab: "Edit".into(),
             tts: Default::default(),
             export: Default::default(),

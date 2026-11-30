@@ -49,7 +49,7 @@ fn first_v1_clip(s: &Session) -> u64 {
 }
 
 fn video_effects() -> Vec<&'static filmcraft_project::EffectDef> {
-    effect_defs().iter().filter(|d| d.kind == EffectKind::Video && !d.intrinsic && !filmcraft_project::graphic::is_layer_id(d.id)).collect()
+    effect_defs().iter().filter(|d| d.kind == EffectKind::Video && !d.intrinsic && !filmcraft_project::graphic_stack::is_graphic_part_id(d.id)).collect()
 }
 
 #[test]

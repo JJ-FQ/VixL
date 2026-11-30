@@ -210,7 +210,7 @@ fn attr_sel(p: &Value) -> AttrSel {
 /// Whether Paste / Remove Attributes copies or removes this effect: an effect added to the clip,
 /// not an intrinsic one (Motion, Volume…), a graphic layer or one Essential Sound / Graphics manages.
 pub fn is_attribute_effect(e: &filmcraft_project::EffectInstance) -> bool {
-    e.def().is_some_and(|d| !d.intrinsic) && !filmcraft_project::graphic::is_layer(e) && !e.essential
+    e.def().is_some_and(|d| !d.intrinsic) && !filmcraft_project::graphic_stack::is_graphic_part(e) && !e.essential
 }
 
 fn wants_effect(sel: &AttrSel, e: &filmcraft_project::EffectInstance) -> bool {

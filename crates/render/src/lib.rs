@@ -594,8 +594,12 @@ pub(crate) fn item_layer_ex(
         // anything else takes the general path below, with the frame already fetched
         fetched = Some((src, frame, n));
     }
+    // VixL: a graphic's standard effects apply where they sit in its layer stack (Essential
+    // Graphics), so its layers are composed with them below rather than all at once here
+    let stacked = opts.effects && matches!(pi.kind, ItemKind::Graphic { .. }) && item.has_standard_effects();
     let mut layer = match fetched {
         Some((src, frame, n)) => media_image(project, seq, item, t, MediaFrame { src: &src, frame: &frame, n }, want),
+        None if stacked => Image::new(((src_size.0 as f32 * want).ceil() as usize).max(1), ((src_size.1 as f32 * want).ceil() as usize).max(1)),
         None => base_layer(project, seq, item, t, opts, sources, want)?,
     };
     let px_scale = layer.w as f32 / src_size.0.max(1) as f32;
@@ -619,11 +623,24 @@ pub(crate) fn item_layer_ex(
             frame_rate: seq.settings.frame_rate.as_f64(),
             working: seq.settings.color.working,
         };
-        for e in item.effects.iter().filter(|e| e.def().is_some_and(|d| !d.intrinsic) && !filmcraft_project::graphic::is_layer(e)) {
+        if stacked {
+            let size = (layer.w, layer.h);
+            let mut apply = |img: &mut Image, e: &filmcraft_project::EffectInstance| {
+                if !filmcraft_media::cancel::cancelled() {
+                    mask::apply_effect(img, e, &cx);
+                }
+            };
+            layer = graphic_clip::render_graphic_stack(item, mt, src_size, &Affine::scale(want as f64, want as f64), size, &mut apply);
             if filmcraft_media::cancel::cancelled() {
                 return None;
             }
-            mask::apply_effect(&mut layer, e, &cx);
+        } else {
+            for e in item.effects.iter().filter(|e| e.def().is_some_and(|d| !d.intrinsic) && !filmcraft_project::graphic_stack::is_graphic_part(e)) {
+                if filmcraft_media::cancel::cancelled() {
+                    return None;
+                }
+                mask::apply_effect(&mut layer, e, &cx);
+            }
         }
     }
     mask::apply_opacity_masks(&mut layer, item, mt, mask_scale);

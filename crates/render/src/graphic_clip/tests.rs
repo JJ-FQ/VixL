@@ -505,3 +505,50 @@ fn style_runs_that_own_no_glyph_cost_no_colour_group() {
     assert!(t.elapsed() < std::time::Duration::from_secs(15), "{:?}", t.elapsed());
     assert!(ink_box(&img).is_some(), "the letter is still drawn");
 }
+
+/// VixL: an effect in a graphic's layer stack works on what is behind it: in a group, on what is
+/// behind it in that group only; at the top level, on everything behind it, groups included. A
+/// hidden group hides its layers.
+#[test]
+fn an_effect_in_the_layer_stack_works_on_what_is_behind_it() {
+    use filmcraft_project::graphic_stack::{new_group, set_group};
+    let rect = |x: f64| new_shape_layer(0, Vec2::new(x, 150.0), Vec2::new(60.0, 60.0), vec![]);
+    let in_group = |mut e: EffectInstance| {
+        set_group(&mut e, 7);
+        e
+    };
+    let effect = || find_effect("gaussian_blur").unwrap().instance();
+    // an effect that wipes what it is applied to shows exactly what it reaches
+    let mut wipe = |img: &mut Image, _: &EffectInstance| img.px.iter_mut().for_each(|v| *v = 0.0);
+    let ink = |img: &Image, x: usize| img.get(x, 150)[3] > 0.5;
+    let draw = |item: &TrackItem, wipe: &mut dyn FnMut(&mut Image, &EffectInstance)| {
+        render_graphic_stack(item, Tick::ZERO, (400, 300), &Affine::IDENTITY, (400, 300), wipe)
+    };
+
+    // back to front: A, a group of [B, the effect], C
+    let item = graphic_item(vec![rect(60.0), in_group(rect(200.0)), in_group(effect()), new_group("G", 7, 0), rect(340.0)]);
+    let img = draw(&item, &mut wipe);
+    assert!(ink(&img, 60) && !ink(&img, 200) && ink(&img, 340), "in the group it reaches B only");
+
+    // placed at the top level, between the group and C: A and B, not C
+    let mut top = effect();
+    set_group(&mut top, 0);
+    let item = graphic_item(vec![rect(60.0), in_group(rect(200.0)), new_group("G", 7, 0), top, rect(340.0)]);
+    let img = draw(&item, &mut wipe);
+    assert!(!ink(&img, 60) && !ink(&img, 200) && ink(&img, 340), "at the top level it reaches everything behind it");
+
+    // applied to the clip and not placed yet: everything, wherever it is in the list
+    let item = graphic_item(vec![effect(), rect(60.0), in_group(rect(200.0)), new_group("G", 7, 0), rect(340.0)]);
+    let img = draw(&item, &mut wipe);
+    assert!(!ink(&img, 60) && !ink(&img, 200) && !ink(&img, 340), "an effect on the clip reaches the whole graphic");
+
+    // a hidden group hides B, in the stack and in the plain drawing
+    let mut group = new_group("G", 7, 0);
+    group.enabled = false;
+    let item = graphic_item(vec![rect(60.0), in_group(rect(200.0)), group, rect(340.0)]);
+    let img = draw(&item, &mut |_, _| {});
+    assert!(ink(&img, 60) && !ink(&img, 200) && ink(&img, 340));
+    let mut plain = Image::new(400, 300);
+    render_graphic(&item, Tick::ZERO, (400, 300), &Affine::IDENTITY, &mut plain);
+    assert!(ink(&plain, 60) && !ink(&plain, 200));
+}

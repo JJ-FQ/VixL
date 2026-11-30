@@ -152,15 +152,43 @@ pub struct Keyframe {
     pub out_influence: f64,
     #[serde(default = "default_influence")]
     pub in_influence: f64,
+    /// VixL: how far the outgoing handle rises, as a fraction of the change to the next keyframe
+    /// (0 = flat, the ease; above 0 leaves fast; below 0 first moves away). With `out_influence`
+    /// it is the first control point of the segment's curve, as in CSS `cubic-bezier(x1, y1, …)`.
+    /// None: the interpolation's own handle. Set by the keyframe curve presets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub out_rise: Option<f64>,
+    /// VixL: how far the incoming handle sits below this keyframe's value, as a fraction of the
+    /// change from the previous one (0 = flat; below 0 overshoots and settles back). The second
+    /// control point is `(1 - in_influence, 1 - in_rise)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_rise: Option<f64>,
 }
 
 fn default_influence() -> f64 {
     1.0 / 3.0
 }
 
+/// How far a curve preset's handles may rise or sink (a fraction of the change): far enough for a
+/// strong overshoot, bounded so a hostile file cannot make values run away.
+pub const MAX_RISE: f64 = 4.0;
+
 impl Keyframe {
     pub fn new(time: Tick, value: ParamValue) -> Self {
-        Self { time, value, interp: Interpolation::Linear, out_influence: default_influence(), in_influence: default_influence() }
+        Self {
+            time,
+            value,
+            interp: Interpolation::Linear,
+            out_influence: default_influence(),
+            in_influence: default_influence(),
+            out_rise: None,
+            in_rise: None,
+        }
+    }
+    /// Back to the interpolation's own handles (choosing an interpolation does this).
+    pub fn clear_rise(&mut self) {
+        self.out_rise = None;
+        self.in_rise = None;
     }
 }
 
@@ -358,20 +386,64 @@ impl Param {
     }
 }
 
-/// Temporal easing for u∈[0,1] between two keyframes (1D cubic Bezier in time/value space).
-fn ease(a: &Keyframe, b: &Keyframe, u: f64) -> f64 {
-    let out_ease = matches!(a.interp, Interpolation::Bezier | Interpolation::AutoBezier | Interpolation::ContinuousBezier | Interpolation::EaseOut);
-    let in_ease = matches!(b.interp, Interpolation::Bezier | Interpolation::AutoBezier | Interpolation::ContinuousBezier | Interpolation::EaseIn)
+/// The control points `[x1, y1, x2, y2]` of the curve from `a` to `b` in normalized (time, value)
+/// space, or None when the segment is linear.
+fn control_points(a: &Keyframe, b: &Keyframe) -> Option<[f64; 4]> {
+    let rise = |r: Option<f64>| r.filter(|r| r.is_finite()).map(|r| r.clamp(-MAX_RISE, MAX_RISE));
+    let (out_rise, in_rise) = (rise(a.out_rise), rise(b.in_rise));
+    let out_ease =
+        out_rise.is_some() || matches!(a.interp, Interpolation::Bezier | Interpolation::AutoBezier | Interpolation::ContinuousBezier | Interpolation::EaseOut);
+    let in_ease = in_rise.is_some()
+        || matches!(b.interp, Interpolation::Bezier | Interpolation::AutoBezier | Interpolation::ContinuousBezier | Interpolation::EaseIn)
         || matches!(a.interp, Interpolation::Bezier | Interpolation::ContinuousBezier);
     if !out_ease && !in_ease {
-        return u;
+        return None;
     }
-    // Control points in normalized (time, value) space; flat handles = ease (velocity 0).
+    // flat handles = ease (velocity 0), unless a curve preset raised them
     let x1 = if out_ease { a.out_influence.clamp(0.01, 1.0) } else { 1.0 / 3.0 };
-    let y1 = if out_ease { 0.0 } else { 1.0 / 3.0 };
+    let y1 = if out_ease { out_rise.unwrap_or(0.0) } else { 1.0 / 3.0 };
     let x2 = if in_ease { 1.0 - b.in_influence.clamp(0.01, 1.0) } else { 2.0 / 3.0 };
-    let y2 = if in_ease { 1.0 } else { 2.0 / 3.0 };
-    cubic_bezier_y_for_x(x1, y1, x2, y2, u)
+    let y2 = if in_ease { 1.0 - in_rise.unwrap_or(0.0) } else { 2.0 / 3.0 };
+    Some([x1, y1, x2, y2])
+}
+
+/// Temporal easing for u∈[0,1] between two keyframes (1D cubic Bezier in time/value space).
+pub fn ease(a: &Keyframe, b: &Keyframe, u: f64) -> f64 {
+    match control_points(a, b) {
+        Some([x1, y1, x2, y2]) => cubic_bezier_y_for_x(x1, y1, x2, y2, u),
+        None => u,
+    }
+}
+
+/// VixL: the shape of the segment from `a` to `b` as `cubic-bezier(x1, y1, x2, y2)` in normalized
+/// time and value (a straight line is `[1/3, 1/3, 2/3, 2/3]`), or None when it holds `a`'s value.
+pub fn segment_curve(a: &Keyframe, b: &Keyframe) -> Option<[f64; 4]> {
+    if a.interp == Interpolation::Hold {
+        return None;
+    }
+    Some(control_points(a, b).unwrap_or([1.0 / 3.0, 1.0 / 3.0, 2.0 / 3.0, 2.0 / 3.0]))
+}
+
+/// VixL: give the segment from `a` to `b` the curve `[x1, y1, x2, y2]` (None: hold `a`'s value),
+/// keeping both keyframes' times and values. Influences are kept in 0.01..1 and rises in
+/// ±[`MAX_RISE`]; a non-finite point is refused.
+pub fn set_segment_curve(a: &mut Keyframe, b: &mut Keyframe, curve: Option<[f64; 4]>) -> bool {
+    let Some([x1, y1, x2, y2]) = curve else {
+        a.interp = Interpolation::Hold;
+        a.out_rise = None;
+        return true;
+    };
+    if ![x1, y1, x2, y2].iter().all(|v| v.is_finite()) {
+        return false;
+    }
+    if a.interp == Interpolation::Hold {
+        a.interp = Interpolation::Linear;
+    }
+    a.out_influence = x1.clamp(0.01, 1.0);
+    a.out_rise = Some(y1.clamp(-MAX_RISE, MAX_RISE));
+    b.in_influence = (1.0 - x2).clamp(0.01, 1.0);
+    b.in_rise = Some((1.0 - y2).clamp(-MAX_RISE, MAX_RISE));
+    true
 }
 
 /// Solve a CSS-style cubic-bezier(x1,y1,x2,y2) for y at x (Newton + bisection).
@@ -404,6 +476,32 @@ pub fn cubic_bezier_y_for_x(x1: f64, y1: f64, x2: f64, y2: f64, x: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// VixL: a segment given a curve evaluates on that curve (overshooting where the curve does),
+    /// reads it back, and an interpolation chosen afterwards replaces it.
+    #[test]
+    fn a_segment_curve_shapes_the_values_between_two_keyframes() {
+        let mut p = Param::new(ParamValue::Float(0.0));
+        p.toggle_animation(Tick(0));
+        p.set_at(Tick(1000), ParamValue::Float(100.0));
+        let linear = p.f64_at(Tick(200));
+        let (a, b) = p.keyframes.split_at_mut(1);
+        // fast out of the first keyframe, overshooting the second before settling on it
+        let curve = [0.3, 1.6, 0.6, 1.0];
+        assert!(set_segment_curve(&mut a[0], &mut b[0], Some(curve)));
+        assert!(p.f64_at(Tick(200)) > linear + 20.0, "it leaves faster than a straight line");
+        assert!((0..1000).step_by(10).any(|t| p.f64_at(Tick(t)) > 100.5), "it overshoots");
+        assert!((p.f64_at(Tick(1000)) - 100.0).abs() < 1e-9 && p.f64_at(Tick(0)).abs() < 1e-9, "the keyframes keep their values");
+        let back = segment_curve(&p.keyframes[0], &p.keyframes[1]).unwrap();
+        assert!(back.iter().zip(curve).all(|(x, y)| (x - y).abs() < 1e-9), "{back:?}");
+        p.keyframes[0].clear_rise();
+        p.keyframes[1].clear_rise();
+        assert!((p.f64_at(Tick(200)) - linear).abs() < 1e-9, "cleared, the segment is linear again");
+        let (a, b) = p.keyframes.split_at_mut(1);
+        assert!(!set_segment_curve(&mut a[0], &mut b[0], Some([f64::NAN, 0.0, 1.0, 1.0])));
+        assert!(set_segment_curve(&mut a[0], &mut b[0], None));
+        assert_eq!(p.f64_at(Tick(999)), 0.0, "a hold segment keeps the first value");
+    }
 
     #[test]
     fn linear_and_hold() {
