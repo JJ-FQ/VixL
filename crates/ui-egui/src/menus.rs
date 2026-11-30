@@ -125,6 +125,8 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     uic!("view.theme.medium", "Dark", ["View", "Appearance"], None),
     uic!("view.theme.light", "Light", ["View", "Appearance"], None),
     uic!("view.appearanceMode.next", "Next Appearance Mode", ["View", "Appearance"], None),
+    uic!("projects.next", "Next Project", ["Window", "Projects"], None),
+    uic!("projects.previous", "Previous Project", ["Window", "Projects"], None),
     uic!("window.workspace.editing", "Editing", ["Window", "Workspaces"], Some("Alt+Shift+1")),
     uic!("window.workspace.assembly", "Assembly", ["Window", "Workspaces"], Some("Alt+Shift+2")),
     uic!("window.workspace.color", "Color", ["Window", "Workspaces"], Some("Alt+Shift+3")),
@@ -458,6 +460,10 @@ pub fn invoke_command(app: &mut FilmcraftApp, ctx: &egui::Context, id: &str, mut
         return r;
     }
     if let Some(r) = crate::panels::voiceover::route(app, ctx, id, &params, menu) {
+        return r;
+    }
+    // VixL: several open projects (Window ▸ Projects, Close All, New Project beside the others)
+    if let Some(r) = crate::projects::route(app, ctx, id, &params, menu) {
         return r;
     }
     // Close Project's and Quit's Save Project prompts are confirmations: `engine.execute` still gets them
@@ -809,6 +815,8 @@ pub fn invoke_command(app: &mut FilmcraftApp, ctx: &egui::Context, id: &str, mut
     if let Err(e) = &r {
         app.ui.status = e.clone();
     }
+    // VixL: the next open project takes the window of one closed
+    crate::projects::after_command(app, id, &r);
     if r.is_ok() {
         let path = save_path.or_else(|| app.session.path.clone());
         if let Some(path) = path {
@@ -1115,6 +1123,7 @@ pub fn menu_items(app: &FilmcraftApp) -> Vec<MenuItem> {
         }
     }
     crate::panels::workspaces::menu(app, &mut v);
+    crate::projects::menu(app, &mut v);
     open_recent(&mut v, &app.session, |n| app.ui.language.tr(n).to_string());
     v
 }

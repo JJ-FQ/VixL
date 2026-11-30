@@ -3777,3 +3777,12 @@
 	Keyframe Interpolation	Interpolación de fotogramas clave
 	Pasted from {project}; {n} clips without their media were left out	Pegado desde {project}; se omitieron {n} clips sin sus medios
 	Pasted from {project}	Pegado desde {project}
+	That project is not open	Ese proyecto no está abierto
+	Stop recording before switching projects	Detén la grabación antes de cambiar de proyecto
+	Switched to {project}	Cambiado a {project}
+	Answer the open dialog first	Responde primero al cuadro de diálogo abierto
+	Recover All	Recuperar todo
+	Next Project	Proyecto siguiente
+	Previous Project	Proyecto anterior
+	Keep open projects open when opening or creating another	Mantener abiertos los proyectos al abrir o crear otro
+	Not saved yet	Aún no se ha guardado

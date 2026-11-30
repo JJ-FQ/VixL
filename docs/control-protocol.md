@@ -279,3 +279,30 @@ resizes the root split; path entries use `false` for the first child and `true` 
 the second. `{"action":{"MoveFloating":{"panel":"Info","rect":[45,65,420,320]}}}`
 repositions and resizes the floating group containing Info. Invalid actions leave the
 layout unchanged. Pointer gestures dispatch through this same catalog command.
+
+### Several open projects (VixL)
+
+With Settings ▸ General ▸ "Keep open projects open when opening or creating another" on (the
+default), File ▸ Open, Open Recent, Home and dropped project files open a project beside the open
+ones, and New ▸ Project and the demo project are created beside them (an untouched new project
+or the demo is replaced instead). `engine.execute` of `file.open` or `file.newProject` still
+replaces the shown project; these commands work with the open projects through either
+`engine.execute` or `ui.menu.invoke`:
+
+| Command | Params | Notes |
+| --- | --- | --- |
+| `projects.list` | `{}` | Every open project in tab order: `index`, `name`, `path`, `dirty`, `active` (the shown one), `sequences` (open sequence ids). |
+| `projects.activate` | `{index}` | Show that project. Refused while a Save Project prompt or a file dialog waits for an answer. |
+| `projects.next`, `projects.previous` | `{}` | The next or previous project, wrapping round (Window ▸ Projects). |
+| `projects.open` | `{path}` | Open beside the open projects; a project already open is shown instead. |
+| `projects.new` | `{name?}` | A new project beside the open ones. |
+| `projects.close` | `{index?, force?}` | Close a project (the shown one without `index`). Unsaved changes need `force: true`. |
+
+`file.closeAllProjects` and `file.closeAllOtherProjects` go through the projects in tab order:
+those without unsaved changes close at once and each one with changes is shown with its Save
+Project prompt (`closeProject.*`); `force: true` closes them all without asking. Quitting asks the
+same way (`quit.*`) for each project with unsaved changes. Each open project keeps its own
+recovery journal; the recovery prompt's `recovery.recoverAll` opens every offered project side by
+side. Elements: `timeline.project.<n>` (a project's name in the Timeline's tab strip),
+`timeline.project.<n>.close`, `timeline.project.<n>.tab.<sequence>` (another project's sequence
+tab) and the Project panel's `project.switch.<n>`.

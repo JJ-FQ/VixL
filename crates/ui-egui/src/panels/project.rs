@@ -286,6 +286,12 @@ pub fn select_all_command(app: &FilmcraftApp) -> (String, Value) {
 pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     let mut actions: Actions = Vec::new();
     let mut rect = rect;
+    // VixL: several projects open: one per chip above the bins; a click shows that project
+    if crate::projects::count(app) > 1 {
+        let strip = Rect::from_min_size(rect.min, vec2(rect.width(), 26.0));
+        project_strip(app, ui, strip);
+        rect.min.y = strip.max.y;
+    }
     // bin tabs docked in the Project panel
     let docked: Vec<usize> = app.ui.project_panel.tabs.iter().enumerate().filter(|(_, t)| !t.floating).map(|(k, _)| k).collect();
     if !docked.is_empty() {
@@ -297,6 +303,41 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     let v = view_of(app, inst);
     body(app, ui, rect, &v, &mut actions);
     run(app, ui.ctx(), actions);
+}
+
+/// VixL: the open projects, in the Timeline's tab order, the shown one highlighted
+/// (`project.switch.<n>`). The panel lists the shown project's bins.
+fn project_strip(app: &mut FilmcraftApp, ui: &mut egui::Ui, strip: Rect) {
+    let t = app.tokens;
+    let painter = ui.painter_at(strip);
+    painter.line_segment([strip.left_bottom(), strip.right_bottom()], Stroke::new(1.0, t.separator));
+    let names: Vec<(String, bool, Option<String>)> = crate::projects::entries(app).iter().map(|e| (e.label(), e.active, e.session.path.clone())).collect();
+    let mut x = strip.min.x + 6.0;
+    let mut pick = None;
+    for (n, (name, active, path)) in names.iter().enumerate() {
+        let g = painter.layout_no_wrap(name.clone(), Tokens::ui(11.5), t.text);
+        let r = Rect::from_min_size(pos2(x, strip.min.y + 3.0), vec2(g.size().x + 18.0, strip.height() - 6.0));
+        let resp = ui.interact(r.intersect(strip), egui::Id::unique(("project-switch", n)), Sense::click());
+        let resp = resp.on_hover_text(path.clone().unwrap_or_else(|| tl!("Not saved yet").to_string()));
+        resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, resp.enabled(), *active, name));
+        app.auto.add_response(&format!("project.switch.{n}"), &resp, name);
+        if *active || resp.hovered() {
+            painter.rect_filled(r, 4.0, if *active { t.pill_active_bg } else { t.hover });
+        }
+        painter.rect_stroke(r, 4.0, Stroke::new(1.0, if *active { t.accent } else { t.separator }), egui::StrokeKind::Inside);
+        painter.galley(pos2(r.min.x + 9.0, r.center().y - g.size().y / 2.0), g, if *active { t.tab_text_active } else { t.tab_text });
+        crate::dock::paint_widget_focus(&painter, &resp, &t);
+        if resp.clicked() && !active {
+            pick = Some(n);
+        }
+        x = r.max.x + 5.0;
+    }
+    if let Some(n) = pick {
+        let r = crate::projects::at(app, n).ok_or_else(|| tl!("That project is not open").to_string()).and_then(|i| crate::projects::switch(app, i));
+        if let Err(e) = r {
+            app.ui.status = e;
+        }
+    }
 }
 
 fn tab_strip(app: &mut FilmcraftApp, ui: &mut egui::Ui, strip: Rect, docked: &[usize]) {

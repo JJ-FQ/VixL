@@ -154,7 +154,13 @@ impl FilmcraftApp {
     /// The running job for drawing only; polling/play-after-render stays in logic.
     fn running_job(&self) -> Option<filmcraft_engine::Job> {
         use std::sync::atomic::Ordering;
-        self.session.jobs.iter().rev().find(|j| !j.progress.finished.load(Ordering::Relaxed)).cloned()
+        self.session.jobs.iter().rev().find(|j| !j.progress.finished.load(Ordering::Relaxed)).cloned().or_else(|| {
+            // VixL: else another open project's (an export keeps going while you work in another project)
+            crate::projects::running_job(self).map(|(mut j, project)| {
+                j.label = format!("{project}: {}", j.label);
+                j
+            })
+        })
     }
 
     /// Right side of the status bar: the running job (export / render previews) with a progress

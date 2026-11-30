@@ -749,6 +749,8 @@ pub struct Persistence {
     pub data_dir: PathBuf,
     pub session_dir: PathBuf,
     pub local_offset: fn(i64) -> i32,
+    /// VixL: the quiet period it was started with (another project's journal starts with it too).
+    pub journal_debounce: Duration,
     pub candidates: Vec<RecoveryCandidate>,
     pub status: Status,
     pub(crate) last_sent: Option<Sent>,
@@ -805,6 +807,7 @@ impl Persistence {
             data_dir: cfg.data_dir.clone(),
             session_dir,
             local_offset: cfg.local_offset,
+            journal_debounce: cfg.journal_debounce,
             candidates,
             status: Status::default(),
             last_sent: None,

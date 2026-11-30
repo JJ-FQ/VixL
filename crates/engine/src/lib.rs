@@ -650,6 +650,18 @@ impl Job {
     }
 }
 
+/// VixL: revisions and document epochs are unique across all the sessions of the process. Several
+/// projects open in one window share caches and UI state keyed by them; a number one project used
+/// never comes back for another. Always larger than `prev`.
+pub fn next_stamp(prev: u64) -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static STAMP: AtomicU64 = AtomicU64::new(2);
+    let n = STAMP.fetch_add(1, Ordering::Relaxed);
+    let v = n.max(prev.saturating_add(1));
+    STAMP.fetch_max(v.saturating_add(1), Ordering::Relaxed);
+    v
+}
+
 impl Default for Session {
     fn default() -> Self {
         Self::new(Arc::new(FsServices))
@@ -658,14 +670,15 @@ impl Default for Session {
 
 impl Session {
     pub fn new(services: Arc<dyn Services>) -> Self {
+        let revision = next_stamp(0);
         Self {
             project: Arc::new(Project::new("Untitled")),
             project_instance: Arc::new(()),
             instance: clip_transfer::fresh_token(),
             history: History { limit: 200, ..Default::default() },
-            revision: 1,
-            document_epoch: 0,
-            saved_revision: 1,
+            revision,
+            document_epoch: next_stamp(0),
+            saved_revision: revision,
             path: None,
             state: EditorState {
                 snapping: true,
@@ -772,6 +785,68 @@ impl Session {
         self.sync_persistence();
         if let Some(p) = self.persistence.take() {
             p.close();
+        }
+    }
+
+    /// VixL: a session for another project open in the same window: its own project, history,
+    /// media pool, render previews and recovery journal (started when this session keeps one), with
+    /// a copy of this session's preferences. Keyboard shortcuts and the preset libraries come over
+    /// with [`Session::take_app_state`] when it becomes the window's project.
+    pub fn sibling(&self) -> Session {
+        let mut s = Session::new(self.services.clone());
+        s.prefs = self.prefs.clone();
+        s.prefs_path = self.prefs_path.clone();
+        s.state.selection_follows_playhead = s.prefs.timeline.selection_follows_playhead;
+        s.media.set_use_proxies(s.prefs.media.enable_proxies);
+        s.transcriber = self.transcriber.clone();
+        if self.prefs_path.is_some() {
+            s.apply_media_cache();
+        }
+        if let Some(p) = &self.persistence {
+            let cfg = autosave::AutosaveConfig { data_dir: p.data_dir.clone(), local_offset: p.local_offset, journal_debounce: p.journal_debounce };
+            match autosave::Persistence::start(&cfg, s.prefs.auto_save.clone()) {
+                Ok(mut per) => {
+                    // the unsaved changes of closed sessions are offered by the window, once
+                    // (they move with it: [`Session::take_app_state`])
+                    per.candidates.clear();
+                    s.persistence = Some(per);
+                }
+                Err(e) => log::warn!("recovery journal for another open project: {e}"),
+            }
+            s.sync_persistence();
+        }
+        s
+    }
+
+    /// VixL: this session takes over the window from `from`: the keyboard shortcuts, the preset
+    /// libraries, the Media Browser's place, the microphone voice-over records from, the Events
+    /// panel's entries and the unsaved changes of
+    /// closed sessions offered for recovery move here (they belong to the window, not to a
+    /// project); with `prefs`, the preferences too (the newer copy: the one the window had, unless
+    /// this session just opened its project and noted it among the recent ones).
+    pub fn take_app_state(&mut self, from: &mut Session, prefs: bool) {
+        std::mem::swap(&mut self.shortcuts, &mut from.shortcuts);
+        std::mem::swap(&mut self.presets, &mut from.presets);
+        std::mem::swap(&mut self.export_presets, &mut from.export_presets);
+        std::mem::swap(&mut self.keyframe_presets, &mut from.keyframe_presets);
+        std::mem::swap(&mut self.browser, &mut from.browser);
+        std::mem::swap(&mut self.voiceover.input, &mut from.voiceover.input);
+        if prefs {
+            std::mem::swap(&mut self.prefs, &mut from.prefs);
+            std::mem::swap(&mut self.prefs_path, &mut from.prefs_path);
+            if self.prefs.media_cache != from.prefs.media_cache && self.prefs_path.is_some() {
+                self.apply_media_cache();
+            }
+        }
+        self.log.swap_entries(&mut from.log);
+        if let (Some(mine), Some(theirs)) = (self.persistence.as_mut(), from.persistence.as_mut()) {
+            std::mem::swap(&mut mine.candidates, &mut theirs.candidates);
+        }
+        self.state.selection_follows_playhead = self.prefs.timeline.selection_follows_playhead;
+        self.media.set_use_proxies(self.prefs.media.enable_proxies);
+        self.transcriber = from.transcriber.clone().or(self.transcriber.take());
+        if let Some(p) = &self.persistence {
+            p.set_prefs(self.prefs.auto_save.clone());
         }
     }
 
@@ -1278,7 +1353,7 @@ impl Session {
     }
 
     fn bump(&mut self) {
-        self.revision += 1;
+        self.revision = next_stamp(self.revision);
         self.events.push(Event::ProjectChanged { revision: self.revision });
     }
 

@@ -125,6 +125,7 @@ impl FilmcraftApp {
             v_down: false,
             stale_clipboard_media: None,
             clip_bundle: None,
+            projects: Default::default(),
             gpu: None,
             watched_render: None,
             job_text: None,
@@ -185,7 +186,7 @@ impl FilmcraftApp {
     }
 
     /// Rebuild the frame server if the session's media pool was replaced (e.g. project opened).
-    fn sync_pool(&mut self) {
+    pub(crate) fn sync_pool(&mut self) {
         if !Arc::ptr_eq(&self.frames.pool, &self.session.media) || !Arc::ptr_eq(&self.frames.previews, &self.session.previews) {
             self.frames = Arc::new(FrameServer::new(
                 self.session.media.clone(),
@@ -291,6 +292,8 @@ impl FilmcraftApp {
         self.frames.set_context(ctx);
         self.frames.pump(std::time::Duration::from_millis(if self.playback.playing { 24 } else { 40 }));
         self.session.poll_persistence();
+        // VixL: the other open projects auto-save and finish their jobs too
+        crate::projects::tick(self, ctx);
         panels::trim_monitor::advance_at(self, now);
         if self.session.trim_play.active() {
             ctx.request_repaint();
@@ -552,6 +555,7 @@ impl eframe::App for FilmcraftApp {
         // Flush the recovery journal and stop the auto-save worker; a session with nothing unsaved
         // removes its journal, one with unsaved changes keeps it for the next launch.
         self.session.shutdown();
+        crate::projects::shutdown(self);
         // An update waiting for the exit starts its install helper now.
         crate::updates_ui::exiting(self);
         // The one path macOS has: its quit ends the process after this, before `run_native`

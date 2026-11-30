@@ -76,6 +76,7 @@ pub mod panels;
 pub mod perf;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod play_ahead;
+mod projects;
 mod rtl;
 pub mod scope_worker;
 pub mod scrub;
@@ -418,6 +419,8 @@ pub struct FilmcraftApp {
     pub(crate) stale_clipboard_media: Option<String>,
     /// VixL: the last clips copied in this window, ready for any project ([`clip_share`]).
     pub(crate) clip_bundle: Option<filmcraft_engine::clip_transfer::ClipBundle>,
+    /// VixL: the window's other open projects ([`projects`]).
+    pub(crate) projects: projects::Projects,
     /// GPU compositor (when running on wgpu): device state + compositor + the egui texture it feeds.
     pub gpu: Option<GpuState>,
     /// Preview render job being watched (job id, where to start playing when it completes).

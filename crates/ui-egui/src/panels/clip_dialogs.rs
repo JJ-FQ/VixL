@@ -123,8 +123,8 @@ pub fn route(app: &mut FilmcraftApp, id: &str, params: &Value) -> Option<Result<
     if !empty {
         return None;
     }
-    // One project is open at a time, so Close All Projects is Close Project: it asks the same "save
-    // changes?" question first instead of refusing because there are unsaved changes
+    // With one project open, Close All Projects is Close Project: it asks the same "save changes?"
+    // question first instead of refusing because there are unsaved changes (several: `projects`)
     if id == "file.closeAllProjects" {
         return route(app, "file.closeProject", params);
     }
@@ -154,6 +154,14 @@ pub fn route(app: &mut FilmcraftApp, id: &str, params: &Value) -> Option<Result<
 /// asked first, as for Close Project (#3843), and the project opens once the answer lets it.
 /// None when there is nothing unsaved, so the caller opens it now.
 pub fn ask_before_open(app: &mut FilmcraftApp, path: &str) -> Option<Result<Value, String>> {
+    // VixL: the open projects stay open: nothing to ask (see `projects::open`)
+    if crate::projects::side_by_side(app) {
+        let r = crate::projects::open(app, path);
+        if let Err(e) = &r {
+            app.ui.status = e.clone();
+        }
+        return Some(r);
+    }
     if !app.session.is_dirty() {
         return None;
     }
@@ -165,14 +173,36 @@ pub fn ask_before_open(app: &mut FilmcraftApp, path: &str) -> Option<Result<Valu
 /// A request to close the window (Quit, the title bar's close button, the OS): with unsaved
 /// changes it is cancelled and Save / Don't Save / Cancel is asked first, as in Premiere (#266).
 /// Returns whether the close must be cancelled.
-pub fn intercept_quit(app: &mut FilmcraftApp) -> bool {
-    if app.quit_confirmed || !app.session.is_dirty() {
+pub fn intercept_quit(app: &mut FilmcraftApp, ctx: &egui::Context) -> bool {
+    if app.quit_confirmed {
+        return false;
+    }
+    // VixL: several open projects: each one with unsaved changes is asked about in turn
+    if crate::projects::count(app) > 1 {
+        if !crate::projects::any_dirty(app) {
+            return false;
+        }
+        if !crate::projects::quitting(app) {
+            crate::projects::start_closing(app, ctx, true, None);
+        }
+        return !app.quit_confirmed;
+    }
+    if !app.session.is_dirty() {
         return false;
     }
     if app.ui.clip_dialog.as_ref().is_none_or(|d| d.command != "app.quit") {
         app.ui.clip_dialog = Some(ClipDialogDraft { command: "app.quit".into(), params: json!({}), info: asked_over(&app.session), error: String::new() });
     }
     true
+}
+
+/// VixL: the Save Project prompt of Close All Projects, Close All Other Projects or Quit for the
+/// window's project, one of several asked about in turn (`projects::step` goes on once it is
+/// answered).
+pub(crate) fn queued_prompt(app: &mut FilmcraftApp, command: &str) {
+    let mut info = asked_over(&app.session);
+    info["queue"] = json!(true);
+    app.ui.clip_dialog = Some(ClipDialogDraft { command: command.into(), params: json!({}), info, error: String::new() });
 }
 
 /// Initial parameters (and display info) of a command's dialog.
@@ -382,6 +412,10 @@ pub fn show(app: &mut FilmcraftApp, ctx: &egui::Context) {
     // created or closed to it) closes without acting on the new project
     if d.info["project"].as_u64().is_some_and(|p| p != app.session.document_epoch) {
         app.ui.clip_dialog = None;
+        // the projects left to close are not closed behind the user's back
+        if d.info["queue"].as_bool() == Some(true) {
+            crate::projects::cancel_closing(app);
+        }
         return;
     }
     let mut elems: Elems = Vec::new();
@@ -724,6 +758,10 @@ pub fn show(app: &mut FilmcraftApp, ctx: &egui::Context) {
     match action {
         Some("cancel") => {
             app.ui.clip_dialog = None;
+            // Cancel stops Close All and Quit at this project
+            if d.info["queue"].as_bool() == Some(true) {
+                crate::projects::cancel_closing(app);
+            }
             return;
         }
         Some("ok") => {
@@ -807,10 +845,20 @@ fn leave(app: &mut FilmcraftApp, ctx: &egui::Context, prompt: &ClipDialogDraft) 
     // the chosen one has loaded (which leaves the session as clean as closing does), so a file
     // that fails to open keeps the current project and its changes.
     let close = command == "file.closeProject" || (command == "app.quit" && app.session.is_dirty());
-    if close && let Err(e) = app.session.execute("file.closeProject", json!({"force": true})) {
-        app.ui.status = e.to_string();
-    }
+    let closed = close && app.session.execute("file.closeProject", json!({"force": true})).map_err(|e| app.ui.status = e.to_string()).is_ok();
     app.ui.clip_dialog = None;
+    // VixL: the next open project takes the window; Close All and Quit go on to the next one
+    if closed {
+        crate::projects::after_close(app);
+    }
+    if prompt.info["queue"].as_bool() == Some(true) {
+        if close && !closed {
+            crate::projects::cancel_closing(app);
+        } else {
+            crate::projects::step(app, ctx);
+        }
+        return;
+    }
     if command == "app.quit" {
         app.quit_confirmed = true;
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);

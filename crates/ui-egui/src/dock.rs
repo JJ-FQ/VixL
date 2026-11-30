@@ -773,6 +773,24 @@ impl LayoutExt for Layout {
 pub struct SeqTabs {
     pub open: Vec<(u64, String)>,
     pub active: Option<u64>,
+    /// VixL: with several projects open, every project in tab order, each with its open sequences
+    /// (the window's project is the one with `active`; its sequences are `open` too). Empty or
+    /// one: the strip shows `open` alone, as with one project.
+    pub projects: Vec<ProjectTabs>,
+}
+
+/// VixL: one open project's block in the Timeline's tab strip.
+#[derive(Debug, Clone, Default)]
+pub struct ProjectTabs {
+    /// The project's name, with `*` while it has unsaved changes.
+    pub name: String,
+    /// The project the window shows.
+    pub active: bool,
+    pub open: Vec<(u64, String)>,
+    /// The sequence the project shows (its tab is drawn as the current one).
+    pub shown: Option<u64>,
+    /// Where the project is saved (the chip's tooltip), if it is.
+    pub path: Option<String>,
 }
 
 impl SeqTabs {
@@ -792,6 +810,10 @@ pub enum SeqAction {
     Move(u64, usize),
     /// A right click: show that sequence and open the Timeline's panel menu there.
     Menu(u64, egui::Pos2),
+    /// VixL: show the open project at this index in tab order, with this sequence of it.
+    Project(usize, Option<u64>),
+    /// VixL: close the open project at this index (asking first about unsaved changes).
+    CloseProject(usize),
 }
 
 fn sequence_widths(ui: &egui::Ui, seqs: &SeqTabs) -> Vec<f32> {
@@ -804,9 +826,134 @@ fn sequence_widths(ui: &egui::Ui, seqs: &SeqTabs) -> Vec<f32> {
         .collect()
 }
 
-/// The width [`sequence_tabs`] needs to show every open sequence.
+/// The width [`sequence_tabs`] needs to show every open sequence (of every open project).
 pub fn sequence_tabs_width(ui: &egui::Ui, seqs: &SeqTabs) -> f32 {
+    if seqs.projects.len() > 1 {
+        return seqs.projects.iter().map(|p| project_block_width(ui, seqs, p)).sum::<f32>() + 6.0;
+    }
     sequence_widths(ui, seqs).iter().map(|w| w + 8.0).sum::<f32>() + 12.0
+}
+
+const PROJECT_FONT: f32 = 11.5;
+
+/// The width of a project's name chip (its × included).
+fn project_chip_width(ui: &egui::Ui, p: &ProjectTabs) -> f32 {
+    ui.painter().layout_no_wrap(p.name.clone(), Tokens::ui(PROJECT_FONT), egui::Color32::WHITE).size().x + 34.0
+}
+
+/// The width a parked project's sequence tabs take.
+fn parked_tabs_width(ui: &egui::Ui, p: &ProjectTabs) -> f32 {
+    p.open.iter().map(|(_, n)| ui.painter().layout_no_wrap(n.clone(), Tokens::ui(12.0), egui::Color32::WHITE).size().x + 16.0 + 4.0).sum()
+}
+
+/// The room a project's block takes with all its sequence tabs showing.
+fn project_block_width(ui: &egui::Ui, seqs: &SeqTabs, p: &ProjectTabs) -> f32 {
+    let tabs = if p.active { sequence_widths(ui, seqs).iter().map(|w| w + 8.0).sum::<f32>() + 12.0 } else { parked_tabs_width(ui, p) + 4.0 };
+    project_chip_width(ui, p) + tabs + 10.0
+}
+
+/// VixL: the Timeline's tab strip with several projects open: a block per project, in tab order,
+/// of the project's name chip and its open sequences. The window's project's sequences are full
+/// tabs ([`sequence_tabs`]: × to close, drag to reorder, right-click menu, the » list); another
+/// project's are dimmer and bring that project (and the sequence) to the window. A block left
+/// without room shows its chip alone; a click on a chip shows that project, its × closes it.
+pub fn project_tabs(ui: &mut egui::Ui, strip: Rect, seqs: &SeqTabs, t: &Tokens, reg: &mut crate::automation::Registry) -> Vec<SeqAction> {
+    let mut actions = Vec::new();
+    let painter = ui.painter_at(strip);
+    let text_y = strip.center().y;
+    let chips: Vec<f32> = seqs.projects.iter().map(|p| project_chip_width(ui, p)).collect();
+    // every chip shows; the window's project's tabs get what they need of the rest first, then
+    // the other projects' tabs, in order, as long as theirs fit whole
+    let chips_total: f32 = chips.iter().map(|w| w + 10.0).sum::<f32>() + 6.0;
+    let mut spare = (strip.width() - chips_total).max(0.0);
+    let active_need = sequence_widths(ui, seqs).iter().map(|w| w + 8.0).sum::<f32>() + 12.0;
+    let active_room = if seqs.open.is_empty() { 0.0 } else { active_need.min(spare.max(60.0)) };
+    spare = (spare - active_room).max(0.0);
+    let mut shows_tabs: Vec<bool> = Vec::with_capacity(seqs.projects.len());
+    for p in &seqs.projects {
+        if p.active {
+            shows_tabs.push(!seqs.open.is_empty());
+            continue;
+        }
+        let need = parked_tabs_width(ui, p) + 4.0;
+        let fits = !p.open.is_empty() && need <= spare;
+        if fits {
+            spare -= need;
+        }
+        shows_tabs.push(fits);
+    }
+    let mut x = strip.min.x + 6.0;
+    for (i, p) in seqs.projects.iter().enumerate() {
+        if i > 0 {
+            painter.line_segment([pos2(x - 5.0, strip.min.y + 6.0), pos2(x - 5.0, strip.max.y - 6.0)], Stroke::new(1.0, t.separator));
+        }
+        // the name chip
+        let chip = Rect::from_min_size(pos2(x, strip.min.y + 4.0), vec2(chips[i], strip.height() - 8.0));
+        let resp = ui.interact(chip, egui::Id::unique(("timeline-project", i)), Sense::click());
+        let resp = match &p.path {
+            Some(path) => resp.on_hover_text(path),
+            None => resp.on_hover_text(tl!("Not saved yet")),
+        };
+        let label = p.name.clone();
+        resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, resp.enabled(), p.active, &label));
+        reg.add_response(&format!("timeline.project.{i}"), &resp, &label);
+        let fill = if p.active {
+            t.pill_active_bg
+        } else if resp.hovered() {
+            t.hover
+        } else {
+            egui::Color32::TRANSPARENT
+        };
+        painter.rect_filled(chip, 4.0, fill);
+        painter.rect_stroke(chip, 4.0, Stroke::new(1.0, if p.active { t.accent } else { t.separator }), StrokeKind::Inside);
+        let galley = painter.layout_no_wrap(p.name.clone(), Tokens::ui(PROJECT_FONT), if p.active { t.tab_text_active } else { t.tab_text });
+        painter.galley(pos2(chip.min.x + 8.0, text_y - galley.size().y / 2.0), galley, t.tab_text);
+        paint_widget_focus(&painter, &resp, t);
+        // × closes the project (asking first about unsaved changes)
+        let cr = Rect::from_center_size(pos2(chip.max.x - 11.0, text_y), vec2(7.0, 7.0));
+        let cresp = ui.interact(cr.expand(4.0), egui::Id::unique(("timeline-project-close", i)), Sense::click()).on_hover_text(tl!("Close Project"));
+        cresp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, cresp.enabled(), "close project"));
+        reg.add_response(&format!("timeline.project.{i}.close"), &cresp, "close project");
+        let cc = if cresp.hovered() { t.tab_text_active } else { t.tab_text };
+        painter.line_segment([cr.left_top(), cr.right_bottom()], Stroke::new(1.1, cc));
+        painter.line_segment([cr.right_top(), cr.left_bottom()], Stroke::new(1.1, cc));
+        paint_widget_focus(&painter, &cresp, t);
+        if cresp.clicked() || resp.middle_clicked() {
+            actions.push(SeqAction::CloseProject(i));
+        } else if resp.clicked() && !p.active {
+            actions.push(SeqAction::Project(i, None));
+        }
+        x = chip.max.x + 6.0;
+        // its sequences
+        if shows_tabs[i] && p.active {
+            let sub = Rect::from_min_max(pos2(x - 12.0, strip.min.y), pos2((x - 12.0 + active_room).min(strip.max.x), strip.max.y));
+            let only = SeqTabs { open: seqs.open.clone(), active: seqs.active, projects: Vec::new() };
+            actions.extend(sequence_tabs(ui, sub, &only, t, reg));
+            x = sub.max.x;
+        } else if shows_tabs[i] {
+            for (id, name) in &p.open {
+                let galley = painter.layout_no_wrap(name.clone(), Tokens::ui(12.0), t.tab_text);
+                let w = galley.size().x + 16.0;
+                let tab = Rect::from_min_size(pos2(x, strip.min.y), vec2(w, strip.height()));
+                let tresp = ui.interact(tab, egui::Id::unique(("timeline-project-tab", i, *id)), Sense::click());
+                tresp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, tresp.enabled(), false, name));
+                reg.add_response(&format!("timeline.project.{i}.tab.{id}"), &tresp, name);
+                let col = if tresp.hovered() { t.tab_text_active } else { t.tab_text.gamma_multiply(0.75) };
+                painter.galley_with_override_text_color(pos2(tab.min.x + 8.0, text_y - galley.size().y / 2.0), galley, col);
+                if p.shown == Some(*id) {
+                    let uy = strip.max.y - 2.0;
+                    painter.line_segment([pos2(tab.min.x + 8.0, uy), pos2(tab.max.x - 8.0, uy)], Stroke::new(1.0, t.tab_text.gamma_multiply(0.6)));
+                }
+                paint_widget_focus(&painter, &tresp, t);
+                if tresp.clicked() {
+                    actions.push(SeqAction::Project(i, Some(*id)));
+                }
+                x = tab.max.x + 4.0;
+            }
+        }
+        x += 10.0;
+    }
+    actions
 }
 
 /// Draw the Timeline panel's sequence tabs in `strip`: one tab per open sequence, × on the active

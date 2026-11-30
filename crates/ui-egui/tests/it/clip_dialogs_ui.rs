@@ -783,13 +783,15 @@ impl Driver {
 
 /// #3843: a project file dropped on the window opens, as File ▸ Open does, instead of being
 /// imported (which did nothing). With unsaved changes Save / Don't Save / Cancel is asked first,
-/// as it now is for File ▸ Open and Open Recent too.
+/// as it now is for File ▸ Open and Open Recent too. (VixL: with one project open at a time;
+/// by default it opens beside the open one, `projects_ui.rs`.)
 #[test]
 fn a_dropped_project_file_opens_and_asks_about_unsaved_changes() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     let (a, b) = (dir.join("A.fcproj"), dir.join("B.FCPROJ"));
     let mut d = Driver::demo();
+    d.app().session.prefs.general.projects_side_by_side = false;
     d.exec("file.saveCopy", json!({"path": b.to_string_lossy()}));
     d.exec("file.saveAs", json!({"path": a.to_string_lossy()}));
     let a_path = d.path().expect("saved as A");
@@ -799,6 +801,7 @@ fn a_dropped_project_file_opens_and_asks_about_unsaved_changes() {
     let saved = dir.join("saved-from-prompt.fcproj");
     let saved_path = saved.to_string_lossy().into_owned();
     let mut fresh = Driver::demo();
+    fresh.app().session.prefs.general.projects_side_by_side = false;
     fresh.app().session.path = None;
     fresh.app().hooks.pick_save = Some(Box::new(move |_| Some(saved_path.clone())));
     fresh.edit();

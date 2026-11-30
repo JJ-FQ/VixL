@@ -1618,14 +1618,14 @@ fn build() -> Vec<CommandSpec> {
             crate::masks::discard_jobs(s);
             s.project = std::sync::Arc::new(filmcraft_project::Project::new(&name));
             s.project_instance = std::sync::Arc::new(());
-            s.document_epoch = s.document_epoch.wrapping_add(1);
+            s.document_epoch = crate::next_stamp(s.document_epoch);
             s.history = Default::default();
             s.history.limit = 200;
             s.state = crate::Session::default().state;
             if s.path.take().is_some() {
                 s.previews.reset_temp();
             }
-            s.revision += 1;
+            s.revision = crate::next_stamp(s.revision);
             s.saved_revision = s.revision;
             s.events.push(crate::Event::ProjectChanged { revision: s.revision });
             // the project as `project_inspect` names it (#1545: an agent needs no extra round trip)
@@ -1635,7 +1635,7 @@ fn build() -> Vec<CommandSpec> {
             let (p, seq) = crate::demo::demo_project(&s.media);
             s.project = std::sync::Arc::new(p);
             s.project_instance = std::sync::Arc::new(());
-            s.document_epoch = s.document_epoch.wrapping_add(1);
+            s.document_epoch = crate::next_stamp(s.document_epoch);
             s.history = Default::default();
             s.history.limit = 200;
             s.state = crate::Session::default().state;
@@ -1645,7 +1645,7 @@ fn build() -> Vec<CommandSpec> {
             if s.path.take().is_some() {
                 s.previews.reset_temp();
             }
-            s.revision += 1;
+            s.revision = crate::next_stamp(s.revision);
             s.saved_revision = s.revision;
             s.events.push(crate::Event::ProjectChanged { revision: s.revision });
             s.events.push(crate::Event::OpenSequence(seq));
@@ -5486,7 +5486,7 @@ pub(crate) fn install_project(s: &mut Session, mut proj: filmcraft_project::Proj
     crate::still_migration::migrate_legacy_still_sizes(&mut proj, &s.media, &*s.services);
     s.project = std::sync::Arc::new(proj);
     s.project_instance = std::sync::Arc::new(());
-    s.document_epoch = s.document_epoch.wrapping_add(1);
+    s.document_epoch = crate::next_stamp(s.document_epoch);
     s.history = Default::default();
     s.history.limit = 200;
     s.state = crate::Session::default().state;
@@ -5498,7 +5498,7 @@ pub(crate) fn install_project(s: &mut Session, mut proj: filmcraft_project::Proj
         s.previews.set_dir(Some(crate::project_tools::previews_dir_for(&s.project, p, &s.prefs.auto_save.scratch_folders)));
     }
     s.path = path;
-    s.revision += 1;
+    s.revision = crate::next_stamp(s.revision);
     // A recovered project is unsaved: its saved revision is one that never existed.
     s.saved_revision = if clean { s.revision } else { 0 };
     s.loaded_schema = filmcraft_format::SCHEMA_VERSION;

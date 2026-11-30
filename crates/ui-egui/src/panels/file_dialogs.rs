@@ -2,7 +2,8 @@
 //! answer that got its extension added (`native_dialogs`). Settings ▸ Auto Save lives in
 //! `panels::settings`.
 //!
-//! Automation ids: `recovery.item.<n>`, `recovery.recover`, `recovery.discard`, `recovery.later`;
+//! Automation ids: `recovery.item.<n>`, `recovery.recover`, `recovery.recoverAll`,
+//! `recovery.discard`, `recovery.later`;
 //! `revert.yes`, `revert.no`; `overwrite.replace`, `overwrite.cancel`.
 
 use egui::{Color32, CornerRadius, Frame, Margin, RichText, Stroke, Ui, vec2};
@@ -88,11 +89,27 @@ pub fn show_recovery(app: &mut FilmcraftApp, ctx: &egui::Context) -> bool {
                     choice = 0;
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    // VixL: with projects kept side by side, each recovered project opens beside the
+                    // others and the prompt stays for the rest
+                    let side_by_side = crate::projects::side_by_side(app);
                     if button(app, ui, "recovery.recover", tl!("Recover"), true) {
-                        match app.session.execute("file.recover", json!({ "id": id })) {
-                            Ok(_) => open = false,
-                            Err(e) => app.ui.status = e.to_string(),
+                        match crate::projects::recover(app, &id) {
+                            Ok(_) => {
+                                open = side_by_side;
+                                choice = 0;
+                            }
+                            Err(e) => app.ui.status = e,
                         }
+                    }
+                    if side_by_side && items.len() > 1 && button(app, ui, "recovery.recoverAll", tl!("Recover All"), false) {
+                        let ids: Vec<String> = items.iter().filter_map(|c| c["id"].as_str().map(str::to_string)).collect();
+                        for id in ids {
+                            if let Err(e) = crate::projects::recover(app, &id) {
+                                app.ui.status = e;
+                                break;
+                            }
+                        }
+                        choice = 0;
                     }
                     if button(app, ui, "recovery.later", tl!("Not Now"), false) {
                         open = false;

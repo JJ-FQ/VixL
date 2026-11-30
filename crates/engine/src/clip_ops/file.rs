@@ -221,14 +221,14 @@ pub(super) fn close_project(s: &mut Session, p: &Value) -> Result<Value> {
     }
     s.project = std::sync::Arc::new(Project::new("Untitled"));
     s.project_instance = std::sync::Arc::new(());
-    s.document_epoch = s.document_epoch.wrapping_add(1);
+    s.document_epoch = crate::next_stamp(s.document_epoch);
     s.history = Default::default();
     s.history.limit = 200;
     s.state = Session::default().state;
     if s.path.take().is_some() {
         s.previews.reset_temp();
     }
-    s.revision += 1;
+    s.revision = crate::next_stamp(s.revision);
     s.saved_revision = s.revision;
     s.events.push(crate::Event::ProjectChanged { revision: s.revision });
     Ok(json!({"closed": true}))

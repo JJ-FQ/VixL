@@ -79,6 +79,20 @@ fn now_ms() -> u64 {
 impl EventLog {
     pub const LIMIT: usize = 1000;
 
+    /// VixL: trade the shown entries with another session's log (the Events panel belongs to the
+    /// window; each session keeps the jobs it has reported).
+    pub fn swap_entries(&mut self, other: &mut EventLog) {
+        std::mem::swap(&mut self.entries, &mut other.entries);
+        std::mem::swap(&mut self.next, &mut other.next);
+    }
+
+    /// VixL: move the entries of another open project's log to this one, naming the project.
+    pub fn take_from(&mut self, other: &mut EventLog, project: &str) {
+        for e in std::mem::take(&mut other.entries) {
+            self.push(e.level, &e.source, format!("{project}: {}", e.message));
+        }
+    }
+
     pub fn push(&mut self, level: Level, source: &str, message: impl Into<String>) {
         let message = message.into();
         let t = now_ms();

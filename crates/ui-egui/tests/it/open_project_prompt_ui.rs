@@ -51,8 +51,11 @@ impl Driver {
 }
 
 /// A folder for one test holding the demo project saved as `current.fcproj` and `other.fcproj`.
-/// The session is left on `current.fcproj` with nothing unsaved.
+/// The session is left on `current.fcproj` with nothing unsaved, and opening a project replaces
+/// the open one (VixL keeps it open beside the new one unless Settings ▸ General says otherwise:
+/// `projects_ui.rs`).
 fn projects(d: &mut Driver, test: &str) -> (PathBuf, String, String) {
+    d.app().session.prefs.general.projects_side_by_side = false;
     let dir = std::env::temp_dir().join(format!("fc-open-project-prompt-{}-{test}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();

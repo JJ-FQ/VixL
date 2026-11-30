@@ -90,8 +90,13 @@ impl FilmcraftApp {
     fn import_paths(&mut self, ctx: &egui::Context, paths: Vec<String>, pointer: Option<(egui::Pos2, egui::ViewportId)>) {
         let paths: Vec<String> = paths.into_iter().filter(|p| std::path::Path::new(p).exists()).collect();
         if let Some(project) = paths.iter().find(|p| is_project_file(p)) {
-            // one project is open at a time: the rest of the drop is not imported into either
-            let _ = crate::menus::invoke(self, ctx, "file.open", json!({"path": project}));
+            // VixL: with projects side by side, every dropped project opens; otherwise one project
+            // is open at a time. The rest of the drop is not imported into either.
+            let projects: Vec<&String> =
+                if crate::projects::side_by_side(self) { paths.iter().filter(|p| is_project_file(p)).collect() } else { vec![project] };
+            for project in projects {
+                let _ = crate::menus::invoke(self, ctx, "file.open", json!({"path": project}));
+            }
             return;
         }
         if paths.is_empty() {

@@ -681,7 +681,7 @@ fn new_from_template(s: &mut Session, p: &Value) -> Result<Value> {
     proj.root.name = name;
     s.project = std::sync::Arc::new(proj);
     s.project_instance = std::sync::Arc::new(());
-    s.document_epoch = s.document_epoch.wrapping_add(1);
+    s.document_epoch = crate::next_stamp(s.document_epoch);
     s.history = Default::default();
     s.history.limit = 200;
     s.state = Session::default().state;
@@ -693,7 +693,7 @@ fn new_from_template(s: &mut Session, p: &Value) -> Result<Value> {
     s.media.clear();
     s.media.clear_stored();
     s.media.add_stored(&s.project, Some(path.as_str()));
-    s.revision += 1;
+    s.revision = crate::next_stamp(s.revision);
     s.saved_revision = s.revision;
     s.events.push(crate::Event::ProjectChanged { revision: s.revision });
     if let Some(q) = s.state.active_sequence {

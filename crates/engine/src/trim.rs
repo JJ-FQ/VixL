@@ -640,7 +640,7 @@ pub fn cancel(s: &mut Session) -> Result<Value> {
         if let Some(t) = s.active_sequence().and_then(|q| s.state.edit_points.first().and_then(|e| edit_time(q, e))) {
             s.set_playhead(t);
         }
-        s.revision += 1;
+        s.revision = crate::next_stamp(s.revision);
         s.events.push(crate::Event::ProjectChanged { revision: s.revision });
     }
     Ok(Value::Null)

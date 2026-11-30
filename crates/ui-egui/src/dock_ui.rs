@@ -402,8 +402,25 @@ impl FilmcraftApp {
                 })
                 .collect(),
             active: self.session.state.active_sequence.map(|id| id.0),
+            projects: Vec::new(),
         };
-        let timeline_title = seqs.open.is_empty().then(|| seqs.label());
+        // VixL: several projects open: the strip groups each one's sequences behind its name
+        let seqs = if crate::projects::count(self) > 1 {
+            let projects = crate::projects::entries(self)
+                .iter()
+                .map(|e| dock::ProjectTabs {
+                    name: e.label(),
+                    active: e.active,
+                    open: if e.active { seqs.open.clone() } else { crate::projects::open_sequences(e.session) },
+                    shown: e.session.state.active_sequence.map(|id| id.0),
+                    path: e.session.path.clone(),
+                })
+                .collect();
+            SeqTabs { projects, ..seqs }
+        } else {
+            seqs
+        };
+        let timeline_title = (seqs.open.is_empty() && seqs.projects.is_empty()).then(|| seqs.label());
         if self.dock_specs.timeline_title != timeline_title {
             self.dock_specs.edit(|specs| specs.timeline_title = timeline_title);
         }
@@ -542,6 +559,43 @@ impl FilmcraftApp {
                         self.session.execute("sequence.open", json!({"item": id}))
                     }
                 }
+                // VixL: another open project's chip or sequence tab
+                SeqAction::Project(index, sequence) => {
+                    let _ = self.apply_dock(Action::activate(PanelKind::Timeline));
+                    self.ui.focused = PanelKind::Timeline;
+                    let shown = match crate::projects::at(self, index) {
+                        Some(project) if !blocked => crate::projects::switch(self, project),
+                        Some(_) => Err(tl!("Answer the open dialog first").into()),
+                        None => Err(tl!("That project is not open").into()),
+                    };
+                    match (shown, sequence) {
+                        (Err(e), _) => {
+                            self.ui.status = e;
+                            Ok(Value::Null)
+                        }
+                        (Ok(()), Some(id)) if self.session.state.active_sequence.map(|item| item.0) != Some(id) => {
+                            self.session.execute("sequence.open", json!({"item": id}))
+                        }
+                        _ => Ok(Value::Null),
+                    }
+                }
+                SeqAction::CloseProject(index) => match crate::projects::at(self, index) {
+                    Some(_) if blocked => {
+                        self.ui.status = tl!("Answer the open dialog first").into();
+                        Ok(Value::Null)
+                    }
+                    Some(project) => match crate::projects::switch(self, project) {
+                        Ok(()) => {
+                            let _ = crate::menus::invoke(self, &ctx, "file.closeProject", json!({}));
+                            Ok(Value::Null)
+                        }
+                        Err(e) => {
+                            self.ui.status = e;
+                            Ok(Value::Null)
+                        }
+                    },
+                    None => Ok(Value::Null),
+                },
             };
             if let Err(error) = result {
                 self.ui.status = error.to_string();
@@ -724,7 +778,7 @@ impl DockPanels<PanelKind> for FilmPanels<'_> {
         let Some(active) = panels.get(active).copied() else { return };
         crate::framework::app_style(ui);
         let t = self.tokens;
-        let sequences = active == PanelKind::Timeline && !self.seqs.open.is_empty();
+        let sequences = active == PanelKind::Timeline && (!self.seqs.open.is_empty() || self.seqs.projects.len() > 1);
         let width = if sequences { (self.seq_width + MENU_W).min(ui.available_width() * 2.0 / 3.0).max(MENU_W) } else { MENU_W };
         let (header, _) = ui.allocate_exact_size(vec2(width, t.tab_h), Sense::hover());
         // A sizing pass only measures the header: its widgets and their elements are the shown pass's.
@@ -741,7 +795,11 @@ impl DockPanels<PanelKind> for FilmPanels<'_> {
         let menu = Rect::from_min_max(egui::pos2((header.max.x - MENU_W).max(header.min.x), header.min.y), header.max);
         if sequences {
             let strip = Rect::from_min_max(header.min, egui::pos2(menu.min.x, header.max.y));
-            let actions = dock::sequence_tabs(ui, strip, &self.seqs, &t, &mut self.app.auto);
+            let actions = if self.seqs.projects.len() > 1 {
+                dock::project_tabs(ui, strip, &self.seqs, &t, &mut self.app.auto)
+            } else {
+                dock::sequence_tabs(ui, strip, &self.seqs, &t, &mut self.app.auto)
+            };
             if actions.iter().any(|a| matches!(a, SeqAction::Menu(..))) {
                 self.seq_menu_viewport = ui.ctx().viewport_id();
             }

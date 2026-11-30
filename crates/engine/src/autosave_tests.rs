@@ -525,3 +525,49 @@ fn project_captured_folder_outside_the_project_is_not_used() {
     assert!(s.execute("file.projectSettings.scratchDisks", json!({"captured": "file://192.0.2.1/s/cap"})).is_err());
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// VixL: another project open in the same window gets a recovery journal of its own, while the
+/// unsaved changes of closed sessions stay offered once, by the window's session, and move with
+/// it when the window shows the other project. After a crash both projects are offered.
+#[test]
+fn a_sibling_journals_its_own_project_and_recovery_moves_with_the_window() {
+    let d = temp_dir("sibling-journal");
+    // a session that died with unsaved changes
+    let mut dead = demo();
+    start(&mut dead, &d);
+    dead.execute("file.newBin", json!({"name": "Dead"})).unwrap();
+    let rev = dead.revision;
+    wait_for("the dead session's journal", || journaled(&mut dead) == rev);
+    dead.persistence.take().unwrap().simulate_crash();
+
+    let mut window = demo();
+    start(&mut window, &d);
+    assert_eq!(window.recovery_candidates().len(), 1);
+    let mut other = window.sibling();
+    assert!(other.persistence.is_some(), "the other project keeps a journal too");
+    assert!(other.recovery_candidates().is_empty(), "offered once, by the window");
+    assert_ne!(other.instance, window.instance);
+    assert_ne!(other.document_epoch, window.document_epoch);
+    other.take_app_state(&mut window, true);
+    assert_eq!((other.recovery_candidates().len(), window.recovery_candidates().len()), (1, 0), "moved with the window");
+    window.take_app_state(&mut other, true);
+    assert_eq!((window.recovery_candidates().len(), other.recovery_candidates().len()), (1, 0));
+
+    // both projects change; revisions never repeat across them
+    window.execute("file.newBin", json!({"name": "Window"})).unwrap();
+    other.execute("file.newProject", json!({"name": "Other"})).unwrap();
+    other.execute("file.newBin", json!({"name": "Other bin"})).unwrap();
+    assert_ne!(window.revision, other.revision);
+    let (rw, ro) = (window.revision, other.revision);
+    wait_for("both journals", || journaled(&mut window) == rw && journaled(&mut other) == ro);
+    window.persistence.take().unwrap().simulate_crash();
+    other.persistence.take().unwrap().simulate_crash();
+
+    let mut next = Session::default();
+    start(&mut next, &d);
+    let mut names: Vec<String> = next.recovery_candidates().iter().map(|c| c.meta.project_name.clone()).collect();
+    names.sort();
+    assert_eq!(names.len(), 3, "the dead session's, the window's and the other project's: {names:?}");
+    assert!(names.contains(&"Other".to_string()));
+    let _ = std::fs::remove_dir_all(&d);
+}

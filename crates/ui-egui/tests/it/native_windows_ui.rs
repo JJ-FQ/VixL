@@ -268,6 +268,8 @@ fn a_native_timeline_project_drop_asks_before_replacing_a_dirty_project() {
 
     let mut d = Driver::new(5);
     d.harness.state_mut().session.prefs.timeline.drop_import_to_timeline = true;
+    // (VixL: with one project open at a time; by default it opens beside the open one)
+    d.harness.state_mut().session.prefs.general.projects_side_by_side = false;
     d.ok("engine.execute", json!({"command": "file.saveAs", "params": {"path": current}}));
     d.ok("engine.execute", json!({"command": "file.newBin", "params": {"name": "Unsaved bin"}}));
     assert!(d.app().session.is_dirty());
@@ -377,6 +379,8 @@ fn the_quit_prompt_blocks_native_windows() {
 #[test]
 fn the_open_project_prompt_blocks_native_windows() {
     let mut d = Driver::new(5);
+    // (VixL: Open Project asks with one project open at a time; by default it opens beside it)
+    d.harness.state_mut().session.prefs.general.projects_side_by_side = false;
     d.float("Timeline", [900.0, 120.0, 680.0, 420.0]);
     assert_eq!(d.element("panel.menu.Timeline")["enabled"], json!(true));
     d.ok("engine.execute", json!({"command": "sequence.addTracks", "params": {}}));
