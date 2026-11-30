@@ -1867,7 +1867,16 @@ fn build() -> Vec<CommandSpec> {
                         Err(e) => errors.push(format!("{path}: {e}")),
                     },
                     Ok(b) => {
-                        if let Some(fmt) = crate::captions::detect(&path, &b) {
+                        // VixL: another project: its items come in, in a bin named after it
+                        if path.to_ascii_lowercase().ends_with(".fcproj") {
+                            match crate::clip_transfer::import_project(s, &path, &b, bin) {
+                                Ok(r) => {
+                                    sequences.extend(r["sequences"].as_array().cloned().unwrap_or_default());
+                                    reports.push(r);
+                                }
+                                Err(e) => errors.push(format!("{path}: {e}")),
+                            }
+                        } else if let Some(fmt) = crate::captions::detect(&path, &b) {
                             match crate::captions::import(s, &path, &b, fmt, None, None) {
                                 Ok(r) => reports.push(r),
                                 Err(e) => errors.push(format!("{path}: {e}")),
@@ -4275,6 +4284,7 @@ fn build() -> Vec<CommandSpec> {
     v.extend(crate::audio_fades::commands());
     v.extend(crate::keyframe_presets::commands());
     v.extend(crate::graphic_groups::commands());
+    v.extend(crate::clip_transfer::commands());
     v.extend(crate::presets::commands());
     v.extend(crate::export_tools::commands());
     v.extend(crate::transcript::commands());
@@ -4600,6 +4610,7 @@ fn copy_selection(s: &mut Session) {
 type Clipboard = (Vec<(TrackKind, usize, filmcraft_project::TrackItem)>, Vec<Marker>);
 
 fn set_clipboard(st: &mut crate::EditorState, (clips, markers): Clipboard) {
+    st.clipboard_source = None;
     st.clipboard = clips;
     st.clipboard_markers = markers;
     st.clipboard_transitions.clear();
@@ -4643,12 +4654,26 @@ fn cut_range(q: &filmcraft_project::Sequence, tracks: &[TrackId], range: TimeRan
     Some((clips, markers))
 }
 
+/// [`paste`], for clips pasted in from another project ([`crate::clip_transfer`]).
+pub(crate) fn paste_clipboard(s: &mut Session, insert: bool) -> Result<Value> {
+    paste(s, insert)
+}
+
 /// Paste the clipboard at the playhead (`insert` ripples later clips right instead of
 /// overwriting). Caption clipboards go to the caption track. Pasted clips get fresh ids, links
 /// and groups of their own, are selected, and the playhead moves to their end.
 fn paste(s: &mut Session, insert: bool) -> Result<Value> {
     if !s.state.caption_clipboard.is_empty() {
         return crate::captions::paste(s, insert);
+    }
+    // VixL: clips pasted in from another project whose paste was undone: the sources they name
+    // left with it, so they can't be pasted as they are (pasting the copy again brings them back)
+    if s.state.clipboard_source.is_some() && s.state.clipboard.iter().any(|c| s.project.item(c.2.item).is_none()) {
+        s.state.clipboard.clear();
+        s.state.clipboard_transitions.clear();
+        s.state.clipboard_markers.clear();
+        s.state.clipboard_source = None;
+        return Err(EngineError::Other("the clips pasted from another project were undone with their media: copy them again to paste them".into()));
     }
     let at = s.playhead();
     let clip = s.state.clipboard.clone();

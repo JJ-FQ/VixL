@@ -48,6 +48,7 @@ pub mod brand;
 pub mod calc;
 pub mod capture;
 mod cjk;
+mod clip_share;
 pub mod control;
 pub mod crash;
 pub mod credits;
@@ -415,6 +416,8 @@ pub struct FilmcraftApp {
     /// OS files/image that were already on the clipboard when the last Copy/Cut ran. Paste ignores
     /// that same media so it pastes the copied clips instead (#697).
     pub(crate) stale_clipboard_media: Option<String>,
+    /// VixL: the last clips copied in this window, ready for any project ([`clip_share`]).
+    pub(crate) clip_bundle: Option<filmcraft_engine::clip_transfer::ClipBundle>,
     /// GPU compositor (when running on wgpu): device state + compositor + the egui texture it feeds.
     pub gpu: Option<GpuState>,
     /// Preview render job being watched (job id, where to start playing when it completes).

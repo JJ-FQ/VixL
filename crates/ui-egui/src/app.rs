@@ -124,6 +124,7 @@ impl FilmcraftApp {
             command_inbox: None,
             v_down: false,
             stale_clipboard_media: None,
+            clip_bundle: None,
             gpu: None,
             watched_render: None,
             job_text: None,

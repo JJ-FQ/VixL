@@ -746,6 +746,12 @@ pub fn invoke_command(app: &mut FilmcraftApp, ctx: &egui::Context, id: &str, mut
             if let Some(r) = paste_clipboard_media(app, id == "edit.pasteInsert") {
                 return r;
             }
+            // VixL: clips copied in another project (or another window)
+            if app.ui.focused == PanelKind::Timeline
+                && let Some(r) = crate::clip_share::paste(app, id == "edit.pasteInsert")
+            {
+                return r;
+            }
         }
         "file.recover" if params.as_object().is_none_or(|m| m.is_empty()) => {
             if app.session.recovery_candidates().is_empty() {
@@ -820,7 +826,8 @@ pub fn invoke_command(app: &mut FilmcraftApp, ctx: &egui::Context, id: &str, mut
     };
     if filled_clipboard {
         remember_stale_clipboard_media(app);
-        put_clip_names_on_system_clipboard(app, ctx);
+        // VixL: also kept for other projects and windows ([`crate::clip_share`])
+        crate::clip_share::copied(app, ctx);
     }
     r
 }
@@ -980,19 +987,6 @@ fn clipboard_media_key(media: &crate::ClipboardMedia) -> String {
             format!("img:{width}x{height}:{h}")
         }
     }
-}
-
-/// Copied clips live in the session, but on Windows and Linux Ctrl+V only reaches the app when the
-/// system clipboard holds text (an empty clipboard sends no paste at all, #199). Put the copied
-/// clip names there, like other editors put their own data on the clipboard, so Ctrl+V pastes the
-/// clips right after a copy.
-fn put_clip_names_on_system_clipboard(app: &FilmcraftApp, ctx: &egui::Context) {
-    let names: Vec<&str> = app.session.state.clipboard.iter().map(|(_, _, c)| c.name.as_str()).collect();
-    if names.is_empty() {
-        return;
-    }
-    let text = names.join("\n");
-    ctx.copy_text(if text.trim().is_empty() { format!("{} clips", names.len()) } else { text });
 }
 
 /// Paste the files or the image on the system clipboard: placed on the Timeline when it has focus,

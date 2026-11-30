@@ -15,6 +15,7 @@ pub mod audio_fades;
 pub mod autosave;
 pub mod captions;
 pub mod clip_ops;
+pub mod clip_transfer;
 pub mod color;
 pub mod commands;
 pub mod demo;
@@ -499,6 +500,10 @@ pub struct EditorState {
     /// places whichever was copied last.
     #[serde(skip)]
     pub caption_clipboard: Vec<(usize, filmcraft_project::Caption)>,
+    /// VixL: the copy (bundle token) the clipboard was pasted in from, from another project
+    /// ([`crate::clip_transfer`]); None after a Copy here.
+    #[serde(skip)]
+    pub clipboard_source: Option<u64>,
     /// The last Edit ▸ Find… (Find Next continues it).
     #[serde(default)]
     pub find: Option<project_tools::FindState>,
@@ -524,6 +529,8 @@ pub enum Event {
 
 pub struct Session {
     pub project: Arc<Project>,
+    /// VixL: this session, among all sessions of all VixL windows ([`Session::origin`]).
+    pub instance: u64,
     /// Runtime identity of the opened project, stable across edits/undo and renewed on replacement.
     pub project_instance: Arc<()>,
     pub history: History,
@@ -654,6 +661,7 @@ impl Session {
         Self {
             project: Arc::new(Project::new("Untitled")),
             project_instance: Arc::new(()),
+            instance: clip_transfer::fresh_token(),
             history: History { limit: 200, ..Default::default() },
             revision: 1,
             document_epoch: 0,
@@ -729,6 +737,12 @@ impl Session {
             }
         }
         !self.stepped.is_empty() || self.export_queue.is_active()
+    }
+
+    /// VixL: where copied clips come from: this session and the document it has open (a project
+    /// opened in its place is another origin). See [`clip_transfer`].
+    pub fn origin(&self) -> (u64, u64) {
+        (self.instance, self.document_epoch)
     }
 
     /// Start auto-save and the crash-recovery journal (native frontends). Loads preferences from

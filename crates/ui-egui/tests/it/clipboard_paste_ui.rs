@@ -309,3 +309,54 @@ fn ctrl_c_then_ctrl_v_pastes_clips_not_lingering_files() {
     d.ctrl_v_with_text();
     assert_eq!(d.clips().iter().filter(|c| c.0 == 'V' && c.3 == first.3).count(), n + 1);
 }
+
+/// VixL: clips copied in one project paste into another: after opening another project in the
+/// same window, and in another window (another session sharing the data folder) while the
+/// system clipboard still holds what Copy put there. The sources come along; one undo takes the
+/// paste back. Once something else is on the system clipboard, the other window's copy is not
+/// pasted.
+#[test]
+fn copied_clips_paste_into_another_project_and_another_window() {
+    let mut a = Driver::demo("cross-a");
+    let data = a.dir.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    a.app().session.prefs_path = Some(data.join("preferences.json"));
+    a.ok("ui.set", json!({"focused": "Timeline"}));
+    let first = a.clips().into_iter().find(|c| c.0 == 'V' && c.1 == 0).unwrap();
+    a.ok("engine.execute", json!({"command": "timeline.select", "params": {"clips": [first.2]}}));
+    a.ok("ui.menu.invoke", json!({"id": "edit.copy"}));
+    let shared = data.join("clipboard.json");
+    assert!(shared.is_file(), "the copy is shared with other windows");
+    let text = serde_json::from_slice::<serde_json::Value>(&std::fs::read(&shared).unwrap()).unwrap()["text"].as_str().unwrap().to_string();
+    assert!(text.contains(&first.3), "what Copy put on the system clipboard: {text:?}");
+
+    // another window: its own project, the same data folder, the system clipboard holding the copy
+    let mut b = Driver::demo("cross-b");
+    b.ok("engine.execute", json!({"command": "file.newProject", "params": {"name": "Second", "force": true}}));
+    b.ok("engine.execute", json!({"command": "file.newSequence", "params": {"name": "Main"}}));
+    b.app().session.prefs_path = Some(data.join("preferences.json"));
+    let os = std::rc::Rc::new(std::cell::RefCell::new(text.clone()));
+    let read = os.clone();
+    b.app().hooks.clipboard_text = Some(Box::new(move || Some(read.borrow().clone())));
+    b.ok("ui.set", json!({"focused": "Timeline"}));
+    let items = b.app().session.project.items.len();
+    let undo = b.app().session.history.undo.len();
+    b.ctrl_v_with_text();
+    let pasted = b.clips();
+    assert!(pasted.iter().any(|c| c.3 == first.3), "the clip came across: {pasted:?}");
+    assert!(b.app().session.project.items.len() > items, "with its source");
+    assert_eq!(b.app().session.history.undo.len(), undo + 1);
+    b.ok("ui.menu.invoke", json!({"id": "edit.undo"}));
+    assert!(b.clips().is_empty() && b.app().session.project.items.len() == items, "one undo takes it all back");
+    // something else copied since: the other window's clips are not pasted
+    *os.borrow_mut() = "some other text".into();
+    b.ctrl_v_with_text();
+    assert!(b.clips().is_empty());
+
+    // the same window, another project opened in it
+    a.ok("engine.execute", json!({"command": "file.newProject", "params": {"name": "Third", "force": true}}));
+    a.ok("engine.execute", json!({"command": "file.newSequence", "params": {"name": "Main"}}));
+    a.ok("ui.set", json!({"focused": "Timeline"}));
+    a.ctrl_v_with_text();
+    assert!(a.clips().iter().any(|c| c.3 == first.3), "pasted into the project opened after the copy");
+}

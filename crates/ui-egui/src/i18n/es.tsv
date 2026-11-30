@@ -3775,3 +3775,5 @@
 	Apply to {n} selected keyframes of each property	Aplicar a {n} fotogramas clave seleccionados de cada propiedad
 	Select keyframes in Effect Controls first	Selecciona primero fotogramas clave en Controles de efectos
 	Keyframe Interpolation	Interpolación de fotogramas clave
+	Pasted from {project}; {n} clips without their media were left out	Pegado desde {project}; se omitieron {n} clips sin sus medios
+	Pasted from {project}	Pegado desde {project}
