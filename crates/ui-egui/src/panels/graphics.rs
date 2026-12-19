@@ -113,23 +113,24 @@ pub fn graphic_selected(app: &FilmcraftApp) -> bool {
     selected_graphic(app).is_some()
 }
 
-/// VixL: Copy, Cut and Paste while the Essential Graphics panel has the keyboard (and no text is
-/// being typed) act on its layer list, not on the graphic clip: the selected layers, groups and
-/// effects go to the layer clipboard (`graphics.copyEntries`, `graphics.cutEntries`), and Paste
-/// puts copies of them in front of the selected row (`graphics.pasteEntries`), selected. None when
-/// the command is not for the layer list (nothing selected there, nothing copied from it).
+/// VixL: Copy, Cut, Paste and Clear (Delete / Backspace) while the layer list has the keyboard
+/// (the Essential Graphics panel, or the Properties panel showing a graphic; the Program monitor
+/// with layers of the graphic selected there) and no text is being typed act on the layer list, not
+/// on the graphic clip: the selected layers, groups and effects go to the layer clipboard
+/// (`graphics.copyEntries`, `graphics.cutEntries`) or are deleted (`graphics.deleteEntries`), and
+/// Paste puts copies of them in front of the selected row (`graphics.pasteEntries`), selected. None
+/// when the command is not for the layer list (nothing selected there, nothing copied from it); a
+/// Clear in a panel's layer list with nothing selected there does nothing, rather than delete the
+/// whole clip.
 pub(crate) fn layer_clipboard(app: &mut FilmcraftApp, ctx: &egui::Context, id: &str, params: &Value) -> Option<Result<Value, String>> {
     let cmd = match id {
         "edit.copy" => "graphics.copyEntries",
         "edit.cut" => "graphics.cutEntries",
         "edit.paste" => "graphics.pasteEntries",
+        "edit.clear" => "graphics.deleteEntries",
         _ => return None,
     };
-    if app.ui.focused != crate::dock::PanelKind::EssentialGraphics
-        || ctx.text_edit_focused()
-        || app.ui.gfx_edit.is_some()
-        || params.as_object().is_some_and(|m| !m.is_empty())
-    {
+    if !layer_list_has_keys(app, ctx) || params.as_object().is_some_and(|m| !m.is_empty()) {
         return None;
     }
     let (clip, it) = selected_graphic(app)?;
@@ -144,11 +145,18 @@ pub(crate) fn layer_clipboard(app: &mut FilmcraftApp, ctx: &egui::Context, id: &
     } else {
         let entries = stack_list::selected_entries(app, clip, &it);
         if entries.is_empty() {
-            return None;
+            let in_list = app.ui.focused != crate::dock::PanelKind::Program;
+            return (cmd == "graphics.deleteEntries" && in_list).then_some(Ok(Value::Null));
         }
         p["entries"] = json!(entries);
     }
     let r = app.session.execute(cmd, p).map_err(|e| e.to_string());
+    if cmd == "graphics.deleteEntries" {
+        if r.is_ok() {
+            app.ui.gfx_stack.rows = (clip.0, Vec::new());
+        }
+        return Some(r);
+    }
     if let Ok(v) = &r
         && cmd != "graphics.copyEntries"
     {
@@ -165,6 +173,21 @@ pub(crate) fn layer_clipboard(app: &mut FilmcraftApp, ctx: &egui::Context, id: &
         app.ui.gfx_stack.rows = (clip.0, rows);
     }
     Some(r)
+}
+
+/// VixL: whether the clipboard and Clear keys go to the graphic's layer list
+/// ([`layer_clipboard`]): no text is being typed, and the keyboard is in Essential Graphics, in
+/// Properties while it shows a graphic, or in the Program monitor with layers selected there.
+pub(crate) fn layer_list_has_keys(app: &FilmcraftApp, ctx: &egui::Context) -> bool {
+    use crate::dock::PanelKind;
+    if ctx.text_edit_focused() || app.ui.gfx_edit.is_some() || !graphic_selected(app) {
+        return false;
+    }
+    match app.ui.focused {
+        PanelKind::EssentialGraphics | PanelKind::Properties => true,
+        PanelKind::Program => !app.session.state.graphic_layers.is_empty(),
+        _ => false,
+    }
 }
 
 #[cfg(test)]

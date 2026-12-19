@@ -18,6 +18,9 @@
 //! - `graphics.copyEntries {"clip"?, "entries":[n]?}` (VixL): copy entries (a group with its
 //!   members; by default the selected layers) to the layer clipboard; `graphics.cutEntries` also
 //!   removes them, as one undo step. Replies `{"copied"}`, how many entries the clipboard holds.
+//! - `graphics.deleteEntries {"clip"?, "entries":[n]?}` (VixL): delete entries (a group with its
+//!   members; by default the selected layers) as one undo step, leaving the layer clipboard as it
+//!   is (Delete / Backspace in the layer list). Replies `{"deleted"}`.
 //! - `graphics.pasteEntries {"clip"?, "above":n?}` (VixL): copies of the layer clipboard's entries
 //!   (new layers and groups, keeping their properties and keyframes) in front of entry `above`, in
 //!   its group, or at the front of the top level; they become the selected layers. Replies
@@ -318,7 +321,8 @@ fn copied_entries(s: &Session, p: &Value, clip: ClipId, effects: &[EffectInstanc
         None => Vec::new(),
     };
     if entries.is_empty() {
-        return Err(bad(cmd, "select the layers, groups or effects to copy"));
+        let what = if cmd == "graphics.deleteEntries" { "delete" } else { "copy" };
+        return Err(bad(cmd, format!("select the layers, groups or effects to {what}")));
     }
     Ok(with_members(effects, &entries))
 }
@@ -338,7 +342,24 @@ fn cut_entries(s: &mut Session, p: &Value) -> Result<Value> {
     let effects = clip_effects(s, clip)?;
     let entries = copied_entries(s, p, clip, &effects, CMD)?;
     s.state.graphic_clipboard = entries.iter().map(|i| effects[*i].clone()).collect();
-    edit_stack(s, clip, "Cut Layers", |fx| {
+    remove_entries(s, clip, &entries, "Cut Layers")?;
+    Ok(json!({"copied": entries.len()}))
+}
+
+/// VixL: Delete / Backspace on layers selected in the layer list: they go, the clipboard stays.
+fn delete_entries(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "graphics.deleteEntries";
+    let clip = target_clip(s, p).ok_or_else(|| bad(CMD, "no graphic clip"))?;
+    let effects = clip_effects(s, clip)?;
+    let entries = copied_entries(s, p, clip, &effects, CMD)?;
+    remove_entries(s, clip, &entries, if entries.len() == 1 { "Delete Layer" } else { "Delete Layers" })?;
+    Ok(json!({"deleted": entries.len()}))
+}
+
+/// Remove `entries` (indices into `clip`'s effects) as one undo step named `label`; the layer
+/// selection of a selected clip and its selected effect, now stale, are cleared.
+fn remove_entries(s: &mut Session, clip: ClipId, entries: &[usize], label: &str) -> Result<()> {
+    edit_stack(s, clip, label, |fx| {
         let mut i = 0;
         fx.retain(|_| {
             i += 1;
@@ -352,7 +373,7 @@ fn cut_entries(s: &mut Session, p: &Value) -> Result<Value> {
     if s.state.selected_effect.as_ref().is_some_and(|e| e.clip == clip) {
         s.state.selected_effect = None;
     }
-    Ok(json!({"copied": entries.len()}))
+    Ok(())
 }
 
 /// Copies of `copied` (a layer clipboard) put into the stack `fx`, in front of entry `above` (in
@@ -431,6 +452,7 @@ pub(crate) fn commands() -> Vec<CommandSpec> {
         spec("graphics.arrangeEntry", "Arrange Layer", r#"{"clip":id?,"entry":n,"to":"forward|backward|front|back"}"#, arrange_entry),
         spec("graphics.copyEntries", "Copy Layers", r#"{"clip":id?,"entries":[n]?}"#, copy_entries),
         spec("graphics.cutEntries", "Cut Layers", r#"{"clip":id?,"entries":[n]?}"#, cut_entries),
+        spec("graphics.deleteEntries", "Delete Layers", r#"{"clip":id?,"entries":[n]?}"#, delete_entries),
         spec("graphics.pasteEntries", "Paste Layers", r#"{"clip":id?,"above":n?}"#, paste_entries),
     ]
 }
@@ -572,5 +594,26 @@ mod tests {
         assert!(!listing(&s, clip).iter().any(|r| r.0 == "THREE"), "cut removes it");
         s.execute("graphics.pasteEntries", json!({"clip": other.0})).unwrap();
         assert_eq!(listing(&s, other), [("THREE".into(), 0), ("OTHER".into(), 0)]);
+    }
+
+    /// VixL: Delete on entries selected in the layer list removes them (a group with its members)
+    /// from the graphic as one undo step; the clip and the layer clipboard stay.
+    #[test]
+    fn deleting_entries_removes_them_not_the_clip() {
+        let (mut s, clip) = fixture();
+        s.execute("graphics.group", json!({"clip": clip.0, "entries": [entry(&s, clip, "ONE"), entry(&s, clip, "TWO")]})).unwrap();
+        s.execute("graphics.copyEntries", json!({"clip": clip.0, "entries": [entry(&s, clip, "THREE")]})).unwrap();
+        let (before, clipboard) = (listing(&s, clip), s.state.graphic_clipboard.len());
+        let undo = s.history.undo.len();
+        let r = s.execute("graphics.deleteEntries", json!({"clip": clip.0, "entries": [entry(&s, clip, "Group 01"), entry(&s, clip, "THREE")]})).unwrap();
+        assert_eq!(r["deleted"], 4, "the group, its two layers and THREE");
+        assert_eq!(s.history.undo.len(), undo + 1, "one undo step");
+        let after = listing(&s, clip);
+        assert!(after.len() < before.len() && !after.iter().any(|r| ["Group 01", "ONE", "TWO", "THREE"].contains(&r.0.as_str())), "{after:?}");
+        assert!(s.active_sequence().unwrap().find_item(clip).is_some(), "the clip stays");
+        assert_eq!(s.state.graphic_clipboard.len(), clipboard, "the clipboard is untouched");
+        assert!(s.execute("graphics.deleteEntries", json!({"clip": clip.0, "entries": []})).is_err(), "nothing to delete");
+        s.execute("edit.undo", json!({})).unwrap();
+        assert_eq!(listing(&s, clip), before);
     }
 }

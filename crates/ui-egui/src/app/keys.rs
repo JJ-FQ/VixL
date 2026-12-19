@@ -90,6 +90,21 @@ impl FilmcraftApp {
                 crate::panels::effect_controls::clear_selected_keyframes(self);
             }
         }
+        // VixL: in a graphic's layer list (Essential Graphics, Properties, or the Program monitor
+        // with layers selected), Delete and Backspace delete the selected layers and groups, never
+        // the clip, whatever the active shortcut set binds those keys to
+        if crate::panels::graphics::layer_list_has_keys(self, ctx) {
+            let pressed = ctx.input_mut(|i| {
+                let before = i.events.len();
+                i.events.retain(
+                    |e| !matches!(e, egui::Event::Key { key: egui::Key::Delete | egui::Key::Backspace, pressed: true, modifiers, .. } if modifiers.is_none()),
+                );
+                i.events.len() != before
+            });
+            if pressed && let Some(Err(e)) = crate::panels::graphics::layer_clipboard(self, ctx, "edit.clear", &json!({})) {
+                self.ui.status = e;
+            }
+        }
         let fire = ctx.input_mut(|i| self.match_shortcuts(i, text_focused, divider_focused, label_selected));
         self.fire_shortcuts(ctx, fire);
     }

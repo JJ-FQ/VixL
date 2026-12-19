@@ -925,6 +925,47 @@ fn copy_and_paste_in_the_layer_list_copies_the_layer_not_the_clip() {
     assert_eq!(texts.iter().filter(|t| *t == "ONE").count(), 2, "{texts:?}");
 }
 
+/// VixL: the layer list in the Properties panel takes Copy and Paste as the Essential Graphics one
+/// does, and in both Delete and Backspace delete the selected layer, never the graphic clip; with
+/// nothing selected in the list they do nothing.
+#[test]
+fn layer_lists_copy_paste_and_delete_layers_not_the_clip() {
+    let mut d = Driver::open(demo_session(), with_shots(builder().with_step_dt(1.0 / 60.0)));
+    d.ok("ui.set", json!({"workspace": "Captions and Graphics"}));
+    let clip = d.exec("graphics.newText", json!({"text": "ONE"}))["clip"].as_u64().unwrap();
+    d.exec("graphics.newText", json!({"clip": clip, "text": "TWO"}));
+    d.exec("timeline.select", json!({"clips": [clip]}));
+    let layers = |d: &Driver| graphic_effects(d, clip).iter().filter(|e| filmcraft_project::graphic::is_layer(e)).count();
+    let clips = clip_count(&d);
+    d.ok("ui.panel.show", json!({"panel": "Properties"}));
+    d.frames(4);
+    d.ok("ui.click", json!({"id": "graphics.layers.0"}));
+    d.frames(2);
+    d.ok("ui.key", json!({"key": "Cmd+C"}));
+    d.frames(2);
+    d.ok("ui.key", json!({"key": "Cmd+V"}));
+    d.frames(3);
+    assert_eq!((layers(&d), clip_count(&d)), (3, clips), "Properties: a copy of the layer, no clip pasted: {}", d.harness.state().ui.status);
+    let mut want = 3;
+    for (panel, key) in [("Properties", "Delete"), ("EssentialGraphics", "Backspace")] {
+        d.ok("ui.panel.show", json!({"panel": panel}));
+        d.frames(3);
+        d.ok("ui.click", json!({"id": "graphics.layers.0"}));
+        d.frames(2);
+        d.ok("ui.key", json!({"key": key}));
+        d.frames(3);
+        want -= 1;
+        assert_eq!(layers(&d), want, "{panel}: {key} deleted the selected layer: {}", d.harness.state().ui.status);
+        assert_eq!(clip_count(&d), clips, "{panel}: the clip stays");
+        // nothing is selected in the list now: the key does nothing
+        d.ok("ui.key", json!({"key": key}));
+        d.frames(3);
+        assert_eq!((layers(&d), clip_count(&d)), (want, clips), "{panel}: {key} with nothing selected");
+    }
+    d.exec("edit.undo", json!({}));
+    assert_eq!(layers(&d), want + 1, "a delete is one undo step");
+}
+
 /// VixL: with two layers of a graphic selected, dragging Font Size in the panel changes both by the
 /// same amount (each from its own size), as one undo step, not only the first selected layer.
 #[test]
