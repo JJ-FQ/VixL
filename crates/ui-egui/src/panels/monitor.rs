@@ -204,11 +204,70 @@ fn draw_picture(app: &mut FilmcraftApp, ui: &mut egui::Ui, which: Which, mv: &cr
     }
 }
 
-fn drop_indicator(app: &FilmcraftApp, ui: &mut egui::Ui, video_area: Rect, which: Which, t: &Tokens) {
-    if which == Which::Program && app.playback.playing && !app.ui.fullscreen_program {
-        let c = if app.playback.meter.counts().1 > 0 { t.render_yellow } else { t.render_green };
-        ui.painter().circle_filled(pos2(video_area.min.x + 10.0, video_area.min.y + 10.0), 4.0, c);
+/// The Program monitor's dropped-frame light while playing (yellow once a frame was dropped) and,
+/// with Show Playback Details, what the current or last play dropped and why.
+fn drop_indicator(app: &mut FilmcraftApp, ui: &mut egui::Ui, video_area: Rect, which: Which, details_on: bool, t: &Tokens) {
+    if which != Which::Program || app.ui.fullscreen_program {
+        return;
     }
+    // VixL: measured while playing; after a stop the last play's numbers stay
+    if app.playback.playing && app.playback.preroll.is_none() {
+        let target = app.program_shown.map(|k| k.target);
+        app.playback.details = Some(crate::perf::playback_details(app, target));
+    }
+    let details = app.playback.details.filter(|_| details_on);
+    let dot = pos2(video_area.min.x + 10.0, video_area.min.y + 10.0);
+    if app.playback.playing || details.is_some() {
+        let dropped = if app.playback.playing { app.playback.meter.counts().1 } else { details.map_or(0, |d| d.dropped) };
+        ui.painter().circle_filled(dot, 4.0, if dropped > 0 { t.render_yellow } else { t.render_green });
+    }
+    let lines = match details {
+        Some(d) => details_lines(&d),
+        None if details_on => vec![tl!("Play the sequence to measure playback").to_string()],
+        None => return,
+    };
+    let font = Tokens::ui(10.0);
+    // wrapped to the monitor, so a narrow one still shows all of it
+    let wrap = (video_area.width() - 34.0).max(80.0);
+    let galleys: Vec<_> = lines.iter().map(|l| ui.painter().layout(l.clone(), font.clone(), t.text, wrap)).collect();
+    let width = galleys.iter().map(|g| g.size().x).fold(0.0, f32::max);
+    let height: f32 = galleys.iter().map(|g| g.size().y).sum();
+    let r = Rect::from_min_size(pos2(dot.x + 8.0, video_area.min.y + 3.0), vec2(width + 8.0, height + 4.0));
+    ui.painter().rect_filled(r, 3.0, t.panel_bg.gamma_multiply(0.85));
+    let mut y = r.min.y + 2.0;
+    for g in galleys {
+        let h = g.size().y;
+        ui.painter().galley(pos2(r.min.x + 4.0, y), g, t.text);
+        y += h;
+    }
+    app.auto.add("program.playbackDetails", r, &lines.join(". "));
+}
+
+/// The playback details as lines: dropped frames, what a frame cost, and what to try.
+fn details_lines(d: &crate::perf::PlaybackDetails) -> Vec<String> {
+    use crate::perf::Slowest;
+    let total = d.shown + d.dropped;
+    let pct = if total == 0 { 0.0 } else { d.dropped as f64 * 100.0 / total as f64 };
+    let first = tlf!("{dropped} of {total} frames dropped ({pct}%)", dropped = d.dropped, total, pct = format!("{pct:.1}"));
+    let frame_ms = if d.fps > 0.0 { 1e3 / d.fps } else { 0.0 };
+    let costs = tlf!(
+        "Decoding {decode} ms, effects {effects} ms ({workers} workers), window {window} fps; a frame has {frame} ms",
+        decode = format!("{:.1}", d.decode_ms),
+        effects = format!("{:.1}", d.effects_ms),
+        workers = d.workers,
+        window = format!("{:.0}", d.window_fps),
+        frame = format!("{frame_ms:.1}"),
+    );
+    let verdict = match d.slowest {
+        Some(Slowest::Decoding) => {
+            tl!("Decoding the footage can't keep up: lower the Playback Resolution, or turn on draft decoding in Settings > Playback")
+        }
+        Some(Slowest::Effects) => tl!("Effects can't keep up: lower the Playback Resolution, or render the section (Sequence > Render Effects In to Out)"),
+        Some(Slowest::Window) => tl!("The window is drawn too slowly: close panels you don't need while playing, such as the scopes"),
+        None if d.dropped > 0 => tl!("No step is too slow on its own: frames were late at the start of play or after a jump"),
+        None => tl!("Keeping up with the frame rate"),
+    };
+    vec![first, costs, verdict.to_string()]
 }
 
 /// The monitor's settings as drawn: cinema mode shows the finished picture, and the saved settings
@@ -386,7 +445,7 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect, which: Which)
             PictureCtx { target, frame_size, rate, time, duration, drop_frame, time_display, compare, ref_area, pic, video_area, prefix },
         );
     }
-    drop_indicator(app, ui, video_area, which, &t);
+    drop_indicator(app, ui, video_area, which, mv.playback_details, &t);
     if cinema {
         ui.set_clip_rect(saved_clip);
         return;

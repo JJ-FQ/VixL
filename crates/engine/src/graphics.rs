@@ -417,6 +417,20 @@ fn values_by(s: &Session, clip: ClipId, eidx: usize, by: &serde_json::Map<String
     out
 }
 
+/// VixL: the layers of `graphics.set`'s `each` (`[{"layer": n, "props": {…}}]`, layer indices of
+/// `clip`) as (clip, effect index, own properties). An entry without a layer, or with one the clip
+/// does not have, is an error, so that a bad entry changes none of them.
+fn own_values(s: &Session, clip: ClipId, each: &[Value]) -> Result<Vec<(ClipId, usize, serde_json::Map<String, Value>)>> {
+    let idx = s.active_sequence().and_then(|q| q.find_item(clip)).map(|(_, it)| layer_indices(&it.effects)).unwrap_or_default();
+    each.iter()
+        .map(|e| {
+            let l = e.get("layer").and_then(Value::as_u64).ok_or_else(|| bad("graphics.set", "an `each` entry needs `layer`"))?;
+            let ei = idx.get(l as usize).copied().ok_or_else(|| bad("graphics.set", format!("no layer {l}")))?;
+            Ok((clip, ei, e.get("props").and_then(Value::as_object).cloned().unwrap_or_default()))
+        })
+        .collect()
+}
+
 /// [`set_props_on`] with values of its own for each layer (clip, effect index, properties), as one
 /// undo step; `(label, merge)` name the step and fold a drag into one.
 fn set_props_each(
@@ -1250,7 +1264,7 @@ pub fn commands() -> Vec<CommandSpec> {
             "Set Graphic Properties",
             &[],
             None,
-            r##"{"clip":id?,"clips":[id]? (instead of `clip`: the same props on that layer of each listed graphic clip, as one undo step),"layer":n|name?,"layers":[n]? (instead of `layer`: these layers of the one clip, as one undo step),"by":{"size":10,"position":[dx,dy],…}? (number and point properties changed by these amounts, each layer from its own value),"props":{"font":"Inter","font_style":"Bold","size":120,"align":"center","tracking":50,"leading":0,"fill_color":"#ffcc00","stroke":true,"stroke_width":6,"background":true,"shadow":true,"position":[x,y],"scale":100,"rotation":0,"opacity":100,…},"time":ticks? (timeline time, default the playhead: a property that is already animated gets or changes a keyframe there, any other changes its fixed value),"keyframe":bool? (true: every property in `props` gets a keyframe at `time` and becomes animated; the result lists each one's keyframe count),"merge":bool?,"begin":bool?}"##,
+            r##"{"clip":id?,"clips":[id]? (instead of `clip`: the same props on that layer of each listed graphic clip, as one undo step),"layer":n|name?,"layers":[n]? (instead of `layer`: these layers of the one clip, as one undo step),"each":[{"layer":n,"props":{…}}]? (instead of `layer`: each of these layers of the one clip takes values of its own, as one undo step),"by":{"size":10,"position":[dx,dy],…}? (number and point properties changed by these amounts, each layer from its own value),"props":{"font":"Inter","font_style":"Bold","size":120,"align":"center","tracking":50,"leading":0,"fill_color":"#ffcc00","stroke":true,"stroke_width":6,"background":true,"shadow":true,"position":[x,y],"scale":100,"rotation":0,"opacity":100,…},"time":ticks? (timeline time, default the playhead: a property that is already animated gets or changes a keyframe there, any other changes its fixed value),"keyframe":bool? (true: every property in `props` gets a keyframe at `time` and becomes animated; the result lists each one's keyframe count),"merge":bool?,"begin":bool?}"##,
             has_graphic,
             |s, p| {
                 // `clips`: several selected text clips take a property change together (#4625)
@@ -1266,8 +1280,14 @@ pub fn commands() -> Vec<CommandSpec> {
                 } else {
                     vec![target_clip(s, p).ok_or_else(|| bad("graphics.set", "no graphic clip"))?]
                 };
+                // VixL: `each`: several layers of one graphic, each with values of its own (a
+                // Program monitor handle drag that resizes every selected layer)
+                let own = match p.get("each").and_then(Value::as_array).filter(|_| clips.len() == 1) {
+                    Some(each) => own_values(s, clips[0], each)?,
+                    None => Vec::new(),
+                };
                 // VixL: `layers`: several layers of one graphic take the change together
-                let targets = match p.get("layers").and_then(Value::as_array).filter(|_| clips.len() == 1) {
+                let targets = match p.get("layers").and_then(Value::as_array).filter(|_| clips.len() == 1 && own.is_empty()) {
                     Some(layers) => {
                         let clip = clips[0];
                         let idx = s.active_sequence().and_then(|q| q.find_item(clip)).map(|(_, it)| layer_indices(&it.effects)).unwrap_or_default();
@@ -1279,12 +1299,13 @@ pub fn commands() -> Vec<CommandSpec> {
                             .map(|l| idx.get(l as usize).map(|ei| (clip, *ei)).ok_or_else(|| bad("graphics.set", format!("no layer {l}"))))
                             .collect::<Result<Vec<_>>>()?
                     }
+                    None if !own.is_empty() => own.iter().map(|(c, ei, _)| (*c, *ei)).collect(),
                     None => clips.iter().map(|&c| layer_effect_index(s, c, p).map(|(_, ei)| (c, ei))).collect::<Result<Vec<_>>>()?,
                 };
                 let by = p.get("by").and_then(Value::as_object).cloned().unwrap_or_default();
                 let props = match p.get("props").and_then(Value::as_object) {
                     Some(props) => props.clone(),
-                    None if !by.is_empty() => serde_json::Map::new(),
+                    None if !by.is_empty() || !own.is_empty() => serde_json::Map::new(),
                     None => return Err(bad("graphics.set", "need `props`")),
                 };
                 let tl = time_p(s, p, "").unwrap_or_else(|| s.playhead());
@@ -1298,9 +1319,13 @@ pub fn commands() -> Vec<CommandSpec> {
                 // VixL: `by` changes each layer from its own value by the same amount
                 let each: Vec<_> = targets
                     .iter()
-                    .map(|&(c, ei)| {
+                    .enumerate()
+                    .map(|(i, &(c, ei))| {
                         let mut all = props.clone();
                         all.extend(values_by(s, c, ei, &by, tl));
+                        if let Some((_, _, mine)) = own.get(i) {
+                            all.extend(mine.clone());
+                        }
                         (c, ei, all)
                     })
                     .collect();

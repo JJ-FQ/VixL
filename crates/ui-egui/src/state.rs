@@ -341,6 +341,9 @@ pub struct MonitorView {
     /// Snap in Program Monitor: graphic drags snap to guides, the frame edges and centre.
     pub snap: bool,
     pub guides: Vec<Guide>,
+    /// VixL: Show Playback Details (Program monitor): next to the dropped-frame light, how many
+    /// frames the current or last play dropped, what a frame cost, and which step was too slow.
+    pub playback_details: bool,
 }
 
 impl Default for MonitorView {
@@ -366,6 +369,7 @@ impl Default for MonitorView {
             lock_guides: false,
             snap: true,
             guides: Vec::new(),
+            playback_details: false,
         }
     }
 }

@@ -7,6 +7,75 @@ use serde_json::{Value, json};
 
 use crate::FilmcraftApp;
 
+/// VixL: the step of Program playback that cannot keep up with the sequence's frame rate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Slowest {
+    /// One decoder takes longer than a frame's time for a picture of the footage.
+    Decoding,
+    /// A frame's effects and compositing take longer than the frame workers can share.
+    Effects,
+    /// The window is drawn fewer times a second than the sequence has frames.
+    Window,
+}
+
+/// VixL: the Program monitor's playback details: the frames the current (or last) play showed and
+/// dropped, and what a frame cost while it played against the time a frame has.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PlaybackDetails {
+    pub shown: u64,
+    pub dropped: u64,
+    /// The sequence's frames per second.
+    pub fps: f64,
+    /// Decoding one picture of the footage being played (ms; one decoder works on it at a time).
+    pub decode_ms: f64,
+    /// Effects and compositing of one frame (ms), shared by `workers` frame workers.
+    pub effects_ms: f64,
+    pub workers: usize,
+    /// How many times a second the window is drawn.
+    pub window_fps: f64,
+    pub slowest: Option<Slowest>,
+}
+
+/// How much of a frame's time a step may take before it counts as too slow: the frame workers'
+/// share is the planner's ([`crate::frames::playback_plan`]), and a window drawn at 95% of the
+/// frame rate already drops a frame now and then.
+const EFFECTS_MARGIN: f64 = 1.15;
+const WINDOW_MARGIN: f64 = 0.95;
+
+/// The step that cannot keep up at `fps`: decoding (`decode_s` per picture, one at a time, as
+/// [`crate::frames::source_cannot_keep_up`] judges it), effects (`effects_s` per frame, shared by
+/// `workers`) or the window (drawn `window_fps` times a second). When several cannot, the one
+/// furthest over a frame's time.
+pub fn slowest_step(fps: f64, decode_s: f64, effects_s: f64, workers: usize, window_fps: f64) -> Option<Slowest> {
+    if !fps.is_finite() || fps <= 0.0 {
+        return None;
+    }
+    let window = if window_fps > 0.0 { fps * WINDOW_MARGIN / window_fps } else { 0.0 };
+    let loads = [(Slowest::Decoding, decode_s * fps), (Slowest::Effects, effects_s * fps * EFFECTS_MARGIN / workers.max(1) as f64), (Slowest::Window, window)];
+    loads.into_iter().filter(|(_, load)| load.is_finite() && *load > 1.0).max_by(|a, b| a.1.total_cmp(&b.1)).map(|(step, _)| step)
+}
+
+/// VixL: the Program monitor's playback details now: its meter's counts, and the costs measured
+/// for the picture it shows (`target`, None before it showed one).
+pub fn playback_details(app: &FilmcraftApp, target: Option<crate::frames::Target>) -> PlaybackDetails {
+    let (shown, dropped) = app.playback.meter.counts();
+    let fps = app.session.active_sequence().map_or(0.0, |q| q.settings.frame_rate.as_f64());
+    let decode = target.map_or(0.0, |t| app.frames.source_cost(t));
+    let effects = app.frames.render_cost();
+    let workers = app.frames.workers();
+    let window_fps = f64::from(app.fps);
+    PlaybackDetails {
+        shown,
+        dropped,
+        fps,
+        decode_ms: decode * 1e3,
+        effects_ms: effects * 1e3,
+        workers,
+        window_fps,
+        slowest: slowest_step(fps, decode, effects, workers, window_fps),
+    }
+}
+
 pub fn stats(app: &FilmcraftApp) -> Value {
     let mut v = filmcraft_engine::perf::stats(&app.session);
     let (shown, dropped) = app.playback.meter.counts();
@@ -19,6 +88,8 @@ pub fn stats(app: &FilmcraftApp) -> Value {
         "dropRate": if shown + dropped == 0 { 0.0 } else { dropped as f64 / (shown + dropped) as f64 },
         "resolution": app.ui.program.res.label(),
         "draftDecode": app.session.prefs.playback.draft_decode,
+        // VixL: the step the Program monitor's playback details name as too slow (last play)
+        "slowest": app.playback.details.and_then(|d| d.slowest).map(|s| format!("{s:?}").to_lowercase()),
     });
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -51,4 +122,23 @@ pub fn stats(app: &FilmcraftApp) -> Value {
     v["ui"] = json!({"fps": app.fps, "frameMs": if app.fps > 0.0 { 1000.0 / app.fps as f64 } else { 0.0 }});
     v["process"] = json!({"cpuS": crate::frames::process_cpu_time().map(|d| d.as_secs_f64())});
     v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Slowest, slowest_step};
+
+    /// The playback details name the step over a frame's time, the one furthest over when several
+    /// are, and none while every step keeps up.
+    #[test]
+    fn the_slowest_step_is_the_one_over_a_frames_time() {
+        let fps = 30.0;
+        let frame = 1.0 / fps;
+        assert_eq!(slowest_step(fps, frame * 0.5, frame * 2.0, 8, 60.0), None, "effects shared by enough workers keep up");
+        assert_eq!(slowest_step(fps, frame * 1.5, frame * 0.5, 8, 60.0), Some(Slowest::Decoding));
+        assert_eq!(slowest_step(fps, frame * 0.5, frame * 4.0, 2, 60.0), Some(Slowest::Effects));
+        assert_eq!(slowest_step(fps, frame * 0.5, frame * 0.5, 8, fps * 0.6), Some(Slowest::Window));
+        assert_eq!(slowest_step(fps, frame * 3.0, frame * 4.0, 2, fps * 0.9), Some(Slowest::Decoding), "the one furthest over");
+        assert_eq!(slowest_step(0.0, 1.0, 1.0, 1, 1.0), None, "no frame rate, no verdict");
+    }
 }

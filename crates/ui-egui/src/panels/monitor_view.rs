@@ -5,7 +5,8 @@
 //! rulers, guides (dragged out of the rulers, Add
 //! Guide…, Clear Guides, Lock Guides, templates saved in the user preferences), Snap in Program
 //! Monitor (graphic drags snap to guides, the frame edges and center) and Transparency Grid (a
-//! checkerboard behind the picture shows its transparent areas).
+//! checkerboard behind the picture shows its transparent areas), and in the Program monitor
+//! Show Playback Details (VixL: what the last play dropped and which step was too slow).
 //!
 //! Everything is [`MonitorView`] state (serde: `ui.inspect`, `ui.set {"program": {…}}`) changed
 //! through the `view.*` UI commands, which [`route`] handles for `menus::invoke`. Commands act on
@@ -150,6 +151,12 @@ pub fn route(app: &mut FilmcraftApp, id: &str, params: &Value) -> Option<Result<
             let v = view_mut(app, w);
             v.transparency_grid = toggled(v.transparency_grid, params);
             Ok(json!({"monitor": pfx, "transparencyGrid": v.transparency_grid}))
+        }
+        // VixL: the Program monitor's playback details (its dropped-frame light, explained)
+        "playbackDetails" => {
+            let v = &mut app.ui.program;
+            v.playback_details = toggled(v.playback_details, params);
+            Ok(json!({"monitor": "program", "playbackDetails": v.playback_details}))
         }
         "showRulers" => {
             let v = view_mut(app, w);
@@ -311,6 +318,7 @@ pub fn checked(app: &FilmcraftApp, id: &str) -> Option<bool> {
         "highQualityPlayback" => Some(v.high_quality),
         "safeMargins" => Some(v.safe_margins),
         "transparencyGrid" => Some(v.transparency_grid),
+        "playbackDetails" => Some(app.ui.program.playback_details),
         "showRulers" => Some(v.show_rulers),
         "showGuides" => Some(v.show_guides),
         "lockGuides" => Some(v.lock_guides),
@@ -835,6 +843,9 @@ pub fn wrench_items(app: &mut FilmcraftApp, ui: &mut egui::Ui, w: Which) {
         pick(ui, &mut out, "snapInProgramMonitor", tl!("Snap in Program Monitor"), v.snap);
     }
     pick(ui, &mut out, "transparencyGrid", tl!("Transparency Grid"), v.transparency_grid);
+    if w == Which::Program {
+        pick(ui, &mut out, "playbackDetails", tl!("Show Playback Details"), v.playback_details);
+    }
     ui.separator();
     let pfx = prefix(w);
     for (key, r, label, clicked) in out {

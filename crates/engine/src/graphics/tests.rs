@@ -1070,3 +1070,24 @@ fn several_selected_layers_change_by_the_same_amount() {
     s.execute("edit.undo", json!({})).unwrap();
     assert_eq!((size(&s, 0), size(&s, 1)), (s0, s1));
 }
+
+/// VixL: `graphics.set` with `each` gives several layers of one graphic values of their own as one
+/// undo step (a monitor handle drag with several layers selected), and a bad entry changes none.
+#[test]
+fn layers_given_values_of_their_own_change_in_one_undo_step() {
+    let mut s = demo();
+    let clip = ClipId(s.execute("graphics.newText", json!({"text": "ONE", "size": 100})).unwrap()["clip"].as_u64().unwrap());
+    s.execute("graphics.newText", json!({"clip": clip.0, "text": "TWO", "size": 60})).unwrap();
+    let scale = |s: &Session, l| layer_param(s, clip, l, "scale").as_f64().unwrap();
+    let (a, b) = (scale(&s, 0), scale(&s, 1));
+    let undo = s.history.undo.len();
+    let bad = s.execute("graphics.set", json!({"clip": clip.0, "each": [{"layer": 0, "props": {"scale": a + 30.0}}, {"layer": 9, "props": {"scale": 1}}]}));
+    assert!(bad.is_err(), "no layer 9");
+    assert_eq!((scale(&s, 0), s.history.undo.len()), (a, undo), "a bad entry changes none");
+    s.execute("graphics.set", json!({"clip": clip.0, "each": [{"layer": 0, "props": {"scale": a + 30.0}}, {"layer": 1, "props": {"scale": b + 10.0}}]}))
+        .unwrap();
+    assert_eq!(s.history.undo.len(), undo + 1, "one undo step");
+    assert!(scale(&s, 0) > a && scale(&s, 1) > b && scale(&s, 0) - a > scale(&s, 1) - b, "each layer took its own value");
+    s.execute("edit.undo", json!({})).unwrap();
+    assert_eq!((scale(&s, 0), scale(&s, 1)), (a, b));
+}

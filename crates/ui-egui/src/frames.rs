@@ -954,7 +954,7 @@ impl FrameServer {
     }
 
     /// The current per-frame source cost estimate (s) of `target`, see [`playback_plan`].
-    fn source_cost(&self, target: Target) -> f64 {
+    pub fn source_cost(&self, target: Target) -> f64 {
         self.source_estimate_now(target).map_or(0.0, |(cost, _)| cost)
     }
 

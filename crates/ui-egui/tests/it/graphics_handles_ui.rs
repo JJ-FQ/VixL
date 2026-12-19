@@ -2069,3 +2069,36 @@ fn shift_click_selects_several_layers_and_a_drag_moves_them_together() {
     assert!(moved(0).0 < -20.0 && near(moved(0), moved(2)), "{before:?} → {after:?}");
     assert_eq!(after[1], before[1]);
 }
+
+/// VixL: with two layers of a graphic selected, dragging a handle of one resizes both by the same
+/// amount, each about its own anchor point, as one undo step (before, only the dragged one changed).
+#[test]
+fn a_handle_drag_with_two_layers_selected_resizes_both() {
+    let mut d = Driver::new();
+    let clip = d.exec("graphics.newText", json!({"text": "First title", "position": [300, 300], "size": 160}))["clip"].as_u64().unwrap();
+    d.exec("graphics.newText", json!({"clip": clip, "text": "Second title", "position": [900, 800], "size": 120}));
+    d.exec("graphics.selectLayer", json!({"clip": clip, "layers": [0, 1]}));
+    d.ok("ui.set", json!({"tool": "Selection"}));
+    d.frames(4);
+    let (a, b) = (format!("program.layer.{clip}.0."), format!("program.layer.{clip}.1."));
+    let edges = |d: &mut Driver| (d.handle(&a, 5), d.handle(&b, 5));
+    let ((ra, rb), aa, ab) = (edges(&mut d), d.at(&a, "anchor"), d.at(&b, "anchor"));
+    assert!(ra.0 - aa.0 > 60.0 && rb.0 - ab.0 > 60.0, "both right edges are far enough from their anchors to follow the pointer");
+    let scales = |d: &mut Driver| {
+        let l = d.exec("graphics.list", json!({"clip": clip}))["layers"].clone();
+        (num(&l[0]["scale"]), num(&l[1]["scale"]))
+    };
+    let before = scales(&mut d);
+    let undo = d.harness.state().session.history.undo.len();
+    d.drag(ra, (50.0, 0.0));
+    let ((ra2, rb2), after) = (edges(&mut d), scales(&mut d));
+    assert!(after.0 > before.0 && after.1 > before.1, "both layers grew: {before:?} -> {after:?}");
+    assert!(
+        (ra2.0 - ra.0 - 50.0).abs() < 2.0 && (rb2.0 - rb.0 - 50.0).abs() < 2.0,
+        "both right edges moved as far as the pointer: {ra:?} -> {ra2:?}, {rb:?} -> {rb2:?}"
+    );
+    assert!(near(d.at(&a, "anchor"), aa) && near(d.at(&b, "anchor"), ab), "each about its own anchor point");
+    assert_eq!(d.harness.state().session.history.undo.len(), undo + 1, "one undo step");
+    d.exec("edit.undo", json!({}));
+    assert_eq!(scales(&mut d), before);
+}

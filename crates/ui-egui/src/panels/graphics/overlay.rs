@@ -345,6 +345,40 @@ fn move_group<'a>(views: &'a [LayerView], pressed: Option<&'a LayerView>, d: Dra
     }
 }
 
+/// VixL: a drag of handle `n` of `v` from `start` to `cur`, for every layer of `group` (the selected
+/// layers of its graphic, `v` among them): `v` first, as the pointer drags it; each other layer as
+/// if its own handle `n` had travelled as far, so they all grow or shrink by the same amount, each
+/// the way its kind resizes (point text about its anchor point, a box or shape from its opposite
+/// side).
+fn group_handle_drags<'a>(group: &[&'a LayerView], v: &'a LayerView, n: usize, start: Pos2, cur: Pos2, keep_ratio: bool) -> Vec<(&'a LayerView, HandleDrag)> {
+    let mut drags = vec![(v, HandleDrag::new(v, n, start, cur, keep_ratio))];
+    for x in group.iter().copied().filter(|x| x.clip == v.clip && x.layer != v.layer) {
+        let from = handle_points(&x.quad())[n.min(7)];
+        drags.push((x, HandleDrag::new(x, n, from, from + (cur - start), keep_ratio)));
+    }
+    drags
+}
+
+/// The outline each layer of a handle drag will have.
+fn draw_handle_drags(painter: &egui::Painter, drags: &[(&LayerView, HandleDrag)]) {
+    for (x, h) in drags {
+        painter.add(egui::Shape::closed_line(h.quad(x).to_vec(), Stroke::new(1.0, Color32::WHITE)));
+    }
+}
+
+/// The `graphics.set` that commits [`group_handle_drags`]: one layer's properties, or each
+/// layer's own as one undo step.
+fn handle_action(drags: &[(&LayerView, HandleDrag)]) -> (String, Value) {
+    match drags {
+        [(v, h)] => ("graphics.set".into(), json!({"clip": v.clip.0, "layer": v.layer, "props": h.props(v)})),
+        _ => {
+            let clip = drags.first().map_or(0, |(v, _)| v.clip.0);
+            let each: Vec<Value> = drags.iter().map(|(x, h)| json!({"layer": x.layer, "props": h.props(x)})).collect();
+            ("graphics.set".into(), json!({"clip": clip, "each": each}))
+        }
+    }
+}
+
 /// Draw the in-flight drag (a ghost box, the moved outline, snap lines) and, when the button
 /// comes up, commit it as actions.
 #[allow(clippy::too_many_arguments)]
@@ -390,8 +424,7 @@ fn drag_step(
             }
             DragKind::Handle(n) => {
                 if let Some(v) = v {
-                    let h = HandleDrag::new(v, n, d.start, cur, ui.input(|i| i.modifiers.shift));
-                    painter.add(egui::Shape::closed_line(h.quad(v).to_vec(), Stroke::new(1.0, Color32::WHITE)));
+                    draw_handle_drags(painter, &group_handle_drags(&group, v, n, d.start, cur, ui.input(|i| i.modifiers.shift)));
                 }
             }
             DragKind::Anchor => {
@@ -465,8 +498,7 @@ fn drag_step(
                 }
                 DragKind::Handle(n) if moved => {
                     if let Some(v) = v {
-                        let props = HandleDrag::new(v, n, d.start, cur, ui.input(|i| i.modifiers.shift)).props(v);
-                        actions.push(("graphics.set".into(), json!({"clip": v.clip.0, "layer": v.layer, "props": props})));
+                        actions.push(handle_action(&group_handle_drags(&group, v, n, d.start, cur, ui.input(|i| i.modifiers.shift))));
                     }
                 }
                 DragKind::Anchor if moved => {

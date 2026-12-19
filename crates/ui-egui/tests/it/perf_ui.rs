@@ -335,3 +335,28 @@ fn playback_at_a_newer_revision_keeps_the_frame_being_rendered() {
     d.ready(key(frame, 9001));
     d.ready(key(frame, 9002));
 }
+
+/// VixL: Show Playback Details (the Program monitor's wrench menu) explains the dropped-frame
+/// light: off, nothing is drawn; on, it asks for a play, and after one it shows the frames the play
+/// showed and dropped and what a frame cost, which stay after the stop.
+#[test]
+fn playback_details_show_what_the_last_play_dropped() {
+    let mut d = Driver::demo();
+    d.settled();
+    let label = |d: &mut Driver| d.find_element("program.playbackDetails").map(|e| e["label"].as_str().unwrap_or_default().to_string());
+    assert_eq!(label(&mut d), None, "off unless asked for");
+    d.ok("ui.menu.invoke", json!({"id": "view.playbackDetails"}));
+    d.frames(2);
+    assert!(label(&mut d).is_some_and(|l| l.contains("Play the sequence")), "asks for a play: {:?}", label(&mut d));
+    d.ok("ui.menu.invoke", json!({"id": "playback.toggle"}));
+    wait_for("playback to be measured", Duration::from_millis(10), || {
+        d.frames(1);
+        d.harness.state().playback.details.is_some_and(|x| x.shown + x.dropped > 2)
+    });
+    d.ok("ui.menu.invoke", json!({"id": "playback.toggle"}));
+    d.frames(2);
+    assert!(!d.harness.state().playback.playing);
+    let l = label(&mut d).expect("the details stay after the stop");
+    assert!(l.contains("frames dropped") && l.contains("a frame has"), "{l}");
+    assert!(d.ok("perf.stats", json!({}))["playback"].get("slowest").is_some(), "automation reads the verdict too");
+}

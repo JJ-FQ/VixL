@@ -106,6 +106,8 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     uic!("view.snapInProgramMonitor", "Snap in Program Monitor", ["View"], None),
     // the monitors' wrench menus only, as in the reference app
     uic!("view.transparencyGrid", "Transparency Grid", [], None),
+    // VixL: the Program monitor's wrench menu only
+    uic!("view.playbackDetails", "Show Playback Details", [], None),
     uic!("view.safeMargins", "Safe Margins", ["View", "Guide Templates"], None),
     uic!("view.guideTemplates.save", "Save Guides as Template…", ["View", "Guide Templates"], None),
     uic!("view.guideTemplates.manage", "Manage Guides…", ["View", "Guide Templates"], None),
