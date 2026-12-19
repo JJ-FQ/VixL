@@ -731,3 +731,43 @@ fn remove_picks_one_library_file_and_never_a_path_outside_it() {
     s.execute("graphics.template.remove", json!({"template": "user:dup"})).unwrap();
     assert!(!path.exists());
 }
+
+/// VixL: a colour given to the whole text with the Type tool hid every later Fill edit of the
+/// layer, solid or gradient, in Effect Controls and Essential Graphics alike. A style set for the
+/// whole layer now shows on every character; the characters' other overrides stay.
+#[test]
+fn a_layer_fill_set_after_character_colours_shows_on_every_character() {
+    let mut s = demo("gt-layer-fill-over-chars");
+    let c = clip_of(&s.execute("graphics.newText", json!({"text": "7120"})).unwrap());
+    let colour_all = |s: &mut Session| s.execute("graphics.setCharStyle", json!({"clip": c.0, "style": {"color": "#00ff80", "fauxBold": true}})).unwrap();
+    let char_fills = |s: &Session| -> (usize, usize) {
+        let it = item(s, c);
+        let spec = item_layer_specs(&it, it.source_in, canvas(s));
+        let runs: Vec<_> = spec
+            .into_iter()
+            .filter_map(|(_, sp)| match sp.content {
+                LayerContent::Text(t) => Some(t.runs),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        (runs.iter().filter(|(_, st)| st.fill.is_some()).count(), runs.iter().filter(|(_, st)| st.faux_bold == Some(true)).count())
+    };
+    colour_all(&mut s);
+    assert!(char_fills(&s).0 > 0, "the characters have their own colour");
+    // Effect Controls: the text layer's Fill Color
+    let layer = item(&s, c).effects.iter().position(|e| e.effect == filmcraft_project::graphic::TEXT_LAYER).unwrap();
+    s.execute("effects.setParam", json!({"clip": c.0, "effect": layer, "param": "fill_color", "value": "#e14c4c"})).unwrap();
+    let (fills, bold) = char_fills(&s);
+    assert_eq!(fills, 0, "no character keeps a colour over the layer's");
+    assert!(bold > 0, "the characters' other overrides stay");
+    s.execute("edit.undo", json!({})).unwrap();
+    assert!(char_fills(&s).0 > 0, "undo gives the characters their colour back");
+    // Essential Graphics: Fill Type set to a gradient
+    s.execute("graphics.set", json!({"clip": c.0, "layer": 0, "props": {"fill_kind": 1}})).unwrap();
+    assert_eq!(char_fills(&s).0, 0, "the gradient shows on every character");
+    // a style the characters have no override of leaves them alone
+    colour_all(&mut s);
+    s.execute("graphics.set", json!({"clip": c.0, "layer": 0, "props": {"opacity": 50}})).unwrap();
+    assert!(char_fills(&s).0 > 0);
+}

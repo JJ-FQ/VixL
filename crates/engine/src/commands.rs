@@ -3951,6 +3951,11 @@ fn build() -> Vec<CommandSpec> {
                         };
                         (keyframes, v)
                     };
+                    // VixL: a text layer's Fill (Font Size, Stroke…) set for the whole layer shows on
+                    // the characters that had their own too
+                    if pq.get("mask").is_none_or(Value::is_null) {
+                        filmcraft_project::graphic::clear_char_overrides(e, &pid);
+                    }
                     let accepted_value = param_value_to_json(&v);
 
                     if e.effect == "ultra_key"

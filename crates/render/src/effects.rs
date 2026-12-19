@@ -509,17 +509,26 @@ pub fn apply(img: &mut Image, e: &EffectInstance, cx: &FxCtx) {
     }
 }
 
-/// Fill an opaque generated colour over the image at `op` opacity (Generate category).
+/// Fill a generated colour over the image at `op` opacity (Generate category), within the
+/// layer's own alpha: a gradient on a text layer colours the text, not the frame around it.
+///
+/// VixL: the fill used to be opaque everywhere, so 4-Color Gradient or Ramp on a text clip (a
+/// layer transparent but for its text) covered the whole frame. An opaque picture, such as a
+/// video clip, looks the same either way.
 pub(crate) fn fill_over(img: &mut Image, op: f32, f: impl Fn(f32, f32) -> [f32; 3] + Sync) {
     let w = img.w;
     img.px.par_chunks_mut(w * 4).enumerate().for_each(|(y, row)| {
         for x in 0..w {
-            let c = f(x as f32 + 0.5, y as f32 + 0.5);
             let p = &mut row[x * 4..x * 4 + 4];
-            for k in 0..3 {
-                p[k] = c[k] * op + p[k] * (1.0 - op);
+            if p[3] <= 0.0 {
+                continue;
             }
-            p[3] = op + p[3] * (1.0 - op);
+            let c = f(x as f32 + 0.5, y as f32 + 0.5);
+            // premultiplied: the fill at the pixel's own alpha
+            let a = p[3];
+            for k in 0..3 {
+                p[k] = c[k] * a * op + p[k] * (1.0 - op);
+            }
         }
     });
 }

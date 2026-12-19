@@ -203,6 +203,49 @@ pub fn range_styles(runs: &[StyleRun], n: usize, start: usize, end: usize) -> Ve
     v
 }
 
+/// VixL: `runs` without the character overrides that text layer parameter `param` (Fill Color,
+/// Fill Type, Font Size, Stroke Color…) has: the layer's value set for the whole layer then shows
+/// on every character, as the panels that set it read, instead of only on those that never had
+/// their own. A colour given to the whole text with the Type tool used to hide every later Fill
+/// edit of the layer, solid or gradient. None when `param` has no character counterpart or no run
+/// sets it.
+pub fn without_overrides_of(runs: &[StyleRun], param: &str) -> Option<Vec<StyleRun>> {
+    let clear: fn(&mut CharStyle) = match param {
+        // a character's own colour also stands in for the layer's gradient
+        "fill" | "fill_color" | "fill_kind" | "gradient_start" | "gradient_end" | "gradient_angle" => |c| c.fill = None,
+        "font" => |c| c.font = None,
+        "font_style" => |c| c.font_style = None,
+        "size" => |c| c.size = None,
+        "stroke" => |c| c.stroke = None,
+        "stroke_color" => |c| c.stroke_color = None,
+        "stroke_width" => |c| c.stroke_width = None,
+        "stroke_type" => |c| c.stroke_type = None,
+        "stroke2" => |c| c.stroke2 = None,
+        "stroke2_color" => |c| c.stroke2_color = None,
+        "stroke2_width" => |c| c.stroke2_width = None,
+        "stroke2_type" => |c| c.stroke2_type = None,
+        "faux_bold" => |c| c.faux_bold = None,
+        "faux_italic" => |c| c.faux_italic = None,
+        "underline" => |c| c.underline = None,
+        "strikethrough" => |c| c.strikethrough = None,
+        "tracking" => |c| c.tracking = None,
+        "baseline_shift" => |c| c.baseline_shift = None,
+        "caps" => |c| c.caps = None,
+        _ => return None,
+    };
+    let mut changed = false;
+    let out = runs
+        .iter()
+        .filter_map(|r| {
+            let mut style = r.style.clone();
+            clear(&mut style);
+            changed |= style != r.style;
+            (!style.is_empty()).then(|| StyleRun { style, ..r.clone() })
+        })
+        .collect();
+    changed.then_some(out)
+}
+
 /// Remove every override from characters `start..end`.
 pub fn clear_char_style(runs: &[StyleRun], n: usize, start: usize, end: usize) -> Vec<StyleRun> {
     let mut v = expand(runs, n);

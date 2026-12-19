@@ -489,6 +489,27 @@ fn track_matte_uses_the_other_tracks_alpha_and_luma() {
     assert!(close(o.get(1, 1)[3], 1.0, 1e-3) && close(o.get(6, 1)[3], 0.0, 1e-4));
 }
 
+/// VixL: the gradients colour what the layer covers (a text clip's letters), not the transparent
+/// frame around it; where the layer is half covered the colour is too.
+#[test]
+fn gradients_colour_only_what_the_layer_covers() {
+    let (w, h) = (40usize, 24usize);
+    let mut base = Image::filled(w, h, [0.0, 0.0, 0.0, 0.0]);
+    for y in 0..h {
+        for x in w / 2..w {
+            base.px[(y * w + x) * 4..(y * w + x) * 4 + 4].copy_from_slice(if x < 3 * w / 4 { &[1.0, 1.0, 1.0, 1.0] } else { &[0.5, 0.5, 0.5, 0.5] });
+        }
+    }
+    for id in ["four_color_gradient", "ramp"] {
+        let o = run(id, &inst(id), &base, &cx());
+        assert_eq!(o.get(w / 4, h / 2), [0.0; 4], "{id}: the transparent part stays clear");
+        let (solid, half) = (o.get(5 * w / 8, h / 2), o.get(7 * w / 8, h / 2));
+        assert!(close(solid[3], 1.0, 1e-6) && close(half[3], 0.5, 1e-6), "{id}: the covered part keeps its alpha: {solid:?} {half:?}");
+        assert!(max_diff(&base, &o) > 0.05, "{id}: and takes the gradient");
+        assert!((0..3).all(|k| o.get(7 * w / 8, h / 2)[k] <= half[3] + 1e-6), "{id}: premultiplied colour within the alpha");
+    }
+}
+
 /// 4-Color Gradient has a position for each colour (#3682); the old fixed ones are the defaults.
 #[test]
 fn four_color_gradient_points_default_to_the_old_positions_and_move() {

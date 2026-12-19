@@ -179,6 +179,13 @@ when it is edited (typed characters take the style of the character before them)
 lays the runs out together (`filmcraft_text::layout_rich`): a run can change the font and size,
 lines grow to fit the largest run, and each run can have its own fill colour.
 
+VixL: a style property set for the whole layer, with no characters selected (`graphics.set` from
+Essential Graphics or Properties, `effects.setParam` from Effect Controls), shows on every
+character: it removes the characters' own value of that property (`clear_char_overrides`), so a
+colour once given to the whole text with the Type tool no longer hides every later Fill edit.
+Fill Color, Fill Type and the gradient's colours and angle all clear the characters' fill colour.
+The characters' other overrides stay. Undo gives them back.
+
 | Command | Params |
 |---|---|
 | `graphics.setCharStyle` | `clip`, `layer`, `start`, `end` (characters; default the whole text), `style` {`font`, `fontStyle`, `size`, `color`, `bold`, `italic`, `underline`, `strikethrough`, `tracking`, `baselineShift`, `caps`}, `clear` (remove styles from the range) |
@@ -292,7 +299,12 @@ Start to Gradient End. Stops are blended in linear light. The angle is degrees c
 screen; 0° runs left to right across the layer's own bounds, and the ramp turns with the layer.
 `graphics.set` accepts `fill_kind` (`solid` or `linear gradient`), `gradient_start`,
 `gradient_end` and `gradient_angle`. A per-character fill colour still paints those characters
-as a solid; the rest of the text keeps the ramp. A singular layer transform falls back to the
+as a solid; the rest of the text keeps the ramp (setting the Fill Type for the whole layer removes
+the characters' own colours: see Per-character styles).
+
+VixL: the 4-Color Gradient and Ramp effects on a graphic clip colour what its layers cover (the
+letters of a text, a shape) and leave the transparent frame around them clear; on an opaque
+picture they look as before. A singular layer transform falls back to the
 solid fill colour.
 
 ## Not yet

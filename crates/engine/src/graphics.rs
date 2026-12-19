@@ -310,7 +310,8 @@ fn param_entry<'a>(e: &'a mut EffectInstance, id: &str) -> Option<&'a mut Param>
 }
 
 /// Set properties `props` on layer `e` (keyframe-aware at media time `mt`). Changing the text
-/// keeps per-character styles on their characters.
+/// keeps per-character styles on their characters; a style property set for the layer replaces
+/// the characters' own (`clear_char_overrides`).
 ///
 /// With `keyframe`, each property gets a keyframe at `mt` (it becomes animated, the same as
 /// `effects.setParam` with `keyframe: true`) instead of changing its static value when it is not
@@ -340,6 +341,8 @@ fn apply_props(e: &mut EffectInstance, props: &serde_json::Map<String, Value>, m
         {
             x.runs = filmcraft_project::graphic_design::adjust_runs(a, b, &x.runs);
         }
+        // VixL: set for the whole layer, it shows on the characters that had their own too
+        filmcraft_project::graphic::clear_char_overrides(e, id);
     }
     Ok(counts)
 }

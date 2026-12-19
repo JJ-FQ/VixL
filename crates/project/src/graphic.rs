@@ -465,6 +465,22 @@ pub fn eval_layer(e: &EffectInstance, t: Tick, frame: (u32, u32)) -> Option<Laye
     })
 }
 
+/// VixL: drop the character overrides of text layer `e` that parameter `param` has (see
+/// [`crate::graphic_design::without_overrides_of`]), when `param` was set for the whole layer.
+/// Whether any went.
+pub fn clear_char_overrides(e: &mut crate::EffectInstance, param: &str) -> bool {
+    if e.effect != TEXT_LAYER {
+        return false;
+    }
+    let Some(x) = e.layer.as_mut() else { return false };
+    let Some(runs) = crate::graphic_design::without_overrides_of(&x.runs, param) else { return false };
+    x.runs = runs;
+    if x.is_empty() {
+        e.layer = None;
+    }
+    true
+}
+
 /// Character-offset style runs → byte ranges of `text` (clamped; empty runs dropped).
 pub fn byte_runs(text: &str, runs: &[crate::graphic_design::StyleRun]) -> Vec<(std::ops::Range<usize>, crate::graphic_design::CharStyle)> {
     if runs.is_empty() {
