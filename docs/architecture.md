@@ -350,7 +350,8 @@ file ──► codecs (MP4/MOV, MKV, audio)        demux + decode, GOP-aware see
   `filmcraft_media::cancel`) jobs for frames the playhead has passed; a new on-screen frame
   replaces the one asked for before (scrubbing); Stop cancels the prefetch. When frames cost more
   than the workers can render in real time (CPU effects), it starts only frames that can still be
-  on time and spaces them evenly (`playback_plan`). When one decoder cannot produce the frame rate (a
+  on time and spaces them evenly (`playback_plan`). While they keep up it queues 0.4 s of frames
+  ahead where the cache has room (`prefetch_ahead`; VixL). When one decoder cannot produce the frame rate (a
   slow 4K source; `source_cannot_keep_up`, estimated from the source time of the recent jobs that
   fetched from the source being played), playback
   asks for only the next `SOURCE_BOUND_AHEAD` (3) frames, because the decoder is the serialized

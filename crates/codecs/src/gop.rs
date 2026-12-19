@@ -216,19 +216,128 @@ struct State {
     /// used the decoder since it was made: it is given up as soon as another background request
     /// is done, whatever the caches' recency.
     background: bool,
+    /// VixL: a second decoder run, at a second place in the stream asked for in turn with the
+    /// first: two clips of one file playing at once, as over a transition between two parts of it.
+    /// With one decoder, each request sought back to its sync sample and decoded the GOP up to its
+    /// frame again, for both clips, at every frame of the transition. A request that continues
+    /// this run swaps it with the main one ([`State::swap_runs`]).
+    other: Option<Run>,
+    /// When the main run last decoded for a request.
+    run_used: Instant,
+    /// The pts the main run last decoded for.
+    run_pin: i64,
+    /// VixL: where the main run was (next, start, out_max) when a request at another place
+    /// restarted it, and when: a request that would have continued it there is playback returning
+    /// to that place, which makes the second run (see [`GopCache::other_run`]). A seek never
+    /// returns, so it makes no second decoder.
+    left: Option<((usize, usize, i64), Instant)>,
+}
+
+/// VixL: a decoder and where it is in the stream (see [`State::other`]).
+struct Run {
+    decoder: Option<Box<dyn VideoDecoder>>,
+    next: usize,
+    start: usize,
+    out_max: i64,
+    used: Instant,
+    /// The pts this run last decoded for: frames around it are kept like those around
+    /// [`State::pin`] ([`evict_from`]).
+    pin: i64,
+}
+
+/// The frame to evict from `frames` for a request at `pivot` while `new` is being stored: the one
+/// farthest from the request, never the newest decode. A frame-threaded decoder can emit a burst
+/// past the playhead; pivoting on those pts used to drop the wanted picture and walk the GOP
+/// again. None when only the request is left.
+///
+/// VixL: with a second run (see [`State::other`]) asked for at `second` (else `i64::MIN`), the
+/// frames around both requests are kept: the farthest from both goes, of the ends and the frames
+/// either side of the point midway. Keeping only those near the latest request evicted the
+/// frames decoded ahead at the other place, which then restarted its run for each of them.
+fn evict_from<V>(frames: &BTreeMap<i64, V>, pivot: i64, second: i64, new: i64) -> Option<i64> {
+    let (&first, &last) = (frames.keys().next()?, frames.keys().next_back()?);
+    if second != i64::MIN && second != pivot {
+        let (lo, hi) = (pivot.min(second), pivot.max(second));
+        let mid = lo + (hi - lo) / 2;
+        let below = frames.range(..=mid).next_back().map(|(&k, _)| k);
+        let above = frames.range((std::ops::Bound::Excluded(mid), std::ops::Bound::Unbounded)).next().map(|(&k, _)| k);
+        let far = |k: &i64| k.abs_diff(lo).min(k.abs_diff(hi));
+        let pick = [Some(first), Some(last), below, above].into_iter().flatten().filter(|&k| k != pivot && k != second && k != new).max_by_key(far);
+        if pick.is_some() {
+            return pick;
+        }
+    }
+    let mut victim = if pivot - first > last - pivot { first } else { last };
+    if victim == pivot || victim == new {
+        victim = if victim == first { last } else { first };
+        if victim == pivot || victim == new {
+            // both ends are the request and the new decode: an interior frame goes,
+            // or a reordered batch would stay cached far above the budget
+            // (the ends are `pivot` and `new`, so the interior frame farthest from `pivot` is the one next to the other end)
+            let mut interior = frames.range((std::ops::Bound::Excluded(first), std::ops::Bound::Excluded(last)));
+            let k = if pivot == first { interior.next_back() } else { interior.next() };
+            if let Some((&k, _)) = k {
+                victim = k;
+            } else if new != pivot {
+                // only the request and the new decode remain: the new decode goes, the request stays
+                victim = new;
+            } else {
+                return None;
+            }
+        }
+    }
+    Some(victim)
+}
+
+/// Whether a run at `next` (started at `start`, output up to `out_max`) continues to sample `i`
+/// (presented at `want_pts`, sync sample `key`, of `n`) rather than restarting at `key`: it has
+/// passed the sync sample and either has not reached the sample yet or has been fed it without
+/// outputting it yet (a frame-threaded decoder holds many pictures in flight); or it is a short
+/// stretch before `key`, where decoding on into the next GOP is cheaper than a restart and
+/// playback wants those frames anyway. A run that started after `key` (at the random-access
+/// picture of a wanted leading picture) left the picture out.
+fn run_continues((next, start, out_max): (usize, usize, i64), key: usize, i: usize, want_pts: i64, n: usize) -> bool {
+    let running = next != usize::MAX && next <= n && start <= key;
+    let near = next <= key && key - next <= CONTINUE_THROUGH;
+    running && (next > key || near) && (i >= next || (start <= i && want_pts > out_max))
 }
 
 impl State {
-    /// Give up the decoder (and the spare intra decoders): the next request that has to decode
-    /// makes a new one and restarts at a sync sample. Returned so they are dropped off the lock.
+    /// Give up the decoder (and the spare intra decoders, and the second run's): the next request
+    /// that has to decode makes a new one and restarts at a sync sample. Returned so they are
+    /// dropped off the lock.
     fn release_decoder(&mut self, pool: &Pool) -> Vec<Box<dyn VideoDecoder>> {
         let mut out = std::mem::take(&mut self.spare);
         if let Some(d) = self.decoder.take() {
             pool.decoders.fetch_sub(1, Ordering::Relaxed);
             out.push(d);
         }
+        out.extend(self.release_other(pool));
         self.next = usize::MAX;
         out
+    }
+
+    /// VixL: give up the second run's decoder (see [`State::other`]).
+    fn release_other(&mut self, pool: &Pool) -> Option<Box<dyn VideoDecoder>> {
+        let d = self.other.take()?.decoder?;
+        pool.decoders.fetch_sub(1, Ordering::Relaxed);
+        Some(d)
+    }
+
+    /// VixL: where the main run is: (next, start, out_max).
+    fn run_at(&self) -> (usize, usize, i64) {
+        (self.next, self.start, self.out_max)
+    }
+
+    /// VixL: make the second run the main one and the main one the second (see [`State::other`]).
+    fn swap_runs(&mut self) {
+        let Some(o) = self.other.as_mut() else { return };
+        std::mem::swap(&mut self.decoder, &mut o.decoder);
+        std::mem::swap(&mut self.next, &mut o.next);
+        std::mem::swap(&mut self.start, &mut o.start);
+        std::mem::swap(&mut self.out_max, &mut o.out_max);
+        std::mem::swap(&mut self.run_used, &mut o.used);
+        std::mem::swap(&mut self.run_pin, &mut o.pin);
     }
 
     /// Evict frames, earliest first, while `more` says so.
@@ -655,6 +764,10 @@ impl GopCache {
                 last_used: Instant::now(),
                 pin: i64::MIN,
                 background: false,
+                other: None,
+                run_used: Instant::now(),
+                run_pin: i64::MIN,
+                left: None,
             }),
             pool: pool.clone(),
         });
@@ -758,31 +871,11 @@ impl GopCache {
             st.bytes -= old.byte_size();
             filmcraft_frame::pool::recycle(old);
         }
-        // Evict frames far from the request (pin), not the newest decode. A frame-threaded
-        // decoder can emit a burst past the playhead; pivoting on those pts used to drop the
-        // wanted picture and walk the GOP again.
+        // Evict frames far from the request (pin), not the newest decode (see `evict_from`).
         let pivot = if st.pin != i64::MIN { st.pin } else { pts };
+        let second = st.other.as_ref().map_or(i64::MIN, |o| o.pin);
         while st.bytes > budget && st.frames.len() > 1 {
-            let (Some(&first), Some(&last)) = (st.frames.keys().next(), st.frames.keys().next_back()) else { break };
-            let mut victim = if pivot - first > last - pivot { first } else { last };
-            if victim == pivot || victim == pts {
-                victim = if victim == first { last } else { first };
-                if victim == pivot || victim == pts {
-                    // both ends are the request and the new decode: an interior frame goes,
-                    // or a reordered batch would stay cached far above the budget
-                    // (the ends are `pivot` and `pts`, so the interior frame farthest from `pivot` is the one next to the other end)
-                    let mut interior = st.frames.range((std::ops::Bound::Excluded(first), std::ops::Bound::Excluded(last)));
-                    let k = if pivot == first { interior.next_back() } else { interior.next() };
-                    if let Some((&k, _)) = k {
-                        victim = k;
-                    } else if pts != pivot {
-                        // only the request and the new decode remain: the new decode goes, the request stays
-                        victim = pts;
-                    } else {
-                        break;
-                    }
-                }
-            }
+            let Some(victim) = evict_from(&st.frames, pivot, second, pts) else { break };
             if let Some(v) = st.frames.remove(&victim) {
                 st.drafts.remove(&victim);
                 st.raw.remove(&victim);
@@ -907,6 +1000,10 @@ impl GopCache {
             st.next = usize::MAX;
             self.shared.pool.decoders.fetch_add(1, Ordering::Relaxed);
         }
+        // VixL: a second place in the stream not asked for in a while gives its decoder up
+        if st.other.as_ref().is_some_and(|o| o.used.elapsed() > IDLE) {
+            released.extend(st.release_other(&self.shared.pool));
+        }
         released.extend(self.shared.pool.trim_decoders(&self.shared));
         // Nothing cached: the work ahead (possibly a seek and a GOP of decoding) is only worth it
         // while someone still wants the frame.
@@ -925,16 +1022,12 @@ impl GopCache {
     fn decode_until(&self, st: &mut State, s: &dyn VideoSamples, i: usize, want_pts: i64, late_before: Option<i64>, draft: bool) -> crate::Result<Taken> {
         let n = s.count();
         let mut key = decode_start(s, i);
-        // Continue the running decoder when it has passed the wanted sample's sync sample and
-        // either has not reached the sample yet or has been fed it without outputting it yet
-        // (a frame-threaded decoder holds many pictures in flight). Otherwise the frame was
-        // evicted or lies in another GOP: restart at the sync sample. A run that started after
-        // `key` (at the random-access picture of a wanted leading picture) left the picture out.
-        let running = st.next != usize::MAX && st.next <= n && st.start <= key;
-        // Decoding on through a short stretch into the next GOP is cheaper than a restart, and
-        // playback wants those frames anyway.
-        let near = st.next <= key && key - st.next <= CONTINUE_THROUGH;
-        let continuing = running && (st.next > key || near) && (i >= st.next || (st.start <= i && want_pts > st.out_max));
+        // Continue the running decoder (see `run_continues`); otherwise the frame was evicted or
+        // lies in another GOP: restart at the sync sample.
+        let mut continuing = run_continues(st.run_at(), key, i, want_pts, n);
+        if !continuing {
+            continuing = self.other_run(st, s, key, i, want_pts, n);
+        }
         if !continuing {
             SEEKS.fetch_add(1, Ordering::Relaxed);
             key = random_access_at_or_before(s, key, |data| st.decoder.as_ref().and_then(|d| d.is_random_access(data)))?;
@@ -960,6 +1053,8 @@ impl GopCache {
                 *mine = Some(t);
             }
         };
+        st.run_used = Instant::now();
+        st.run_pin = want_pts;
         while st.next < limit {
             if filmcraft_media::cancel::cancelled() {
                 // The decoder state stays consistent (`next`, `out_max`): a later request continues.
@@ -996,6 +1091,40 @@ impl GopCache {
             (None, Some(m)) => Ok(m),
             (None, None) => Err(CodecError::Decode("frame not produced".into())),
         }
+    }
+
+    /// VixL: for a request the main run cannot continue (see [`State::other`]): the second run when
+    /// it can (true), else a run to restart at the sync sample, leaving a main run asked for within
+    /// [`RECENT`] (playing at another place) running: the second run, or a new decoder when this
+    /// request returns to the place the main run left for another ([`State::left`]); a first
+    /// request elsewhere (a seek) restarts the main run. Thumbnails
+    /// ([`filmcraft_media::cancel::background`]) never make a second run.
+    fn other_run(&self, st: &mut State, s: &dyn VideoSamples, key: usize, i: usize, want_pts: i64, n: usize) -> bool {
+        if st.other.as_ref().is_some_and(|o| run_continues((o.next, o.start, o.out_max), key, i, want_pts, n)) {
+            st.swap_runs();
+            return true;
+        }
+        let playing_elsewhere = st.next != usize::MAX && st.decoder.is_some() && st.run_used.elapsed() < RECENT;
+        if !playing_elsewhere || filmcraft_media::cancel::background() {
+            return false;
+        }
+        if st.other.is_some() {
+            // the run asked for least recently restarts here
+            st.swap_runs();
+            return false;
+        }
+        let returning = st.left.take().is_some_and(|(at, when)| when.elapsed() < RECENT && run_continues(at, key, i, want_pts, n));
+        if !returning {
+            st.left = Some((st.run_at(), Instant::now()));
+            return false;
+        }
+        if let Ok(d) = s.make_decoder() {
+            self.shared.pool.decoders.fetch_add(1, Ordering::Relaxed);
+            let main = Run { decoder: st.decoder.replace(d), next: st.next, start: st.start, out_max: st.out_max, used: st.run_used, pin: st.run_pin };
+            st.other = Some(main);
+            st.next = usize::MAX;
+        }
+        false
     }
 
     /// A nested request (see [`Self::frame`]): decode from the sync sample with a fresh decoder,

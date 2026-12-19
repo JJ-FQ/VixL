@@ -1163,3 +1163,31 @@ Test: `crates/ui-egui/tests/it/scrub_stop_ui.rs` — a press that only moves the
 stream, and a press while playing still stops the transport. `apps/filmcraft` (`audio::tests`) —
 the device default rate needs no configuration search.
 
+
+## Transitions at 60 fps (VixL)
+
+A transition between two parts of one recording (split the clip, cut a stretch out, cross dissolve
+the two parts) dropped frames at 60 fps, at every playback resolution. Three causes, all in how
+frames reach the compositor rather than in compositing:
+
+1. **One decoder per file.** Both clips of the file share one source and so one GOP cache with one
+   decoder. Asked for a frame at one place and then at the other, the decoder sought back to the
+   keyframe and decoded up to the frame each time, for both clips, at every frame of the
+   transition: 100 frames of two places 800 frames apart cost 6,550 decoded samples where about
+   180 do. The cache now keeps a second decoder run while two places are played in turn
+   (`State::other` in `crates/codecs/src/gop.rs`), and keeps the decoded frames around both
+   places when it evicts (`evict_from`); a second place not asked for in 3 s gives its decoder
+   up. Tests: `two_places_in_one_file_asked_in_turn_each_keep_a_decoder_running`,
+   `frames_decoded_ahead_at_a_second_place_stay_cached`. The two places still decode one after
+   the other: a file's decoders share its cache's lock.
+2. **The source cost was the job's sum.** `source_cannot_keep_up` compared the time of all of a
+   frame job's source fetches with a frame's time. A transition between two files fetches from
+   both, and different files decode at once on different workers: two 9 ms decodes made a 60 fps
+   sequence look source-bound, and playback cut its look-ahead to `SOURCE_BOUND_AHEAD` (3)
+   frames. The sample is now the slowest item's time (`slowest_source` in
+   `crates/ui-egui/src/frames.rs`).
+3. **The look-ahead counted frames.** `prefetch_depth` (14 frames) is half a second at 25 or 30
+   fps but under a quarter of one at 60, which a transition used up within moments. Playback now
+   queues 0.4 s of frames where half the plan or picture cache has room for them
+   (`prefetch_ahead`, never fewer than before). Test:
+   `playback_queues_a_stretch_of_time_ahead_within_the_cache`.

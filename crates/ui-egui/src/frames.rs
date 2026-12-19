@@ -7,7 +7,7 @@
 //! Sequence frames inside a rendered segment come from its render preview instead of the live
 //! render (see `filmcraft_engine::previews`).
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
@@ -177,6 +177,10 @@ struct Shared {
     /// Jobs a worker has taken from the queue (counted under the queue lock) and not yet finished
     /// recording ([`FrameServer::pending_jobs`]).
     taken: AtomicUsize,
+    /// VixL: bytes the last finished playback plan and the last finished playback picture keep
+    /// alive, for how many frames playback may queue ahead ([`prefetch_ahead`]).
+    plan_bytes: AtomicUsize,
+    image_bytes: AtomicUsize,
 }
 
 /// Cumulative frame-job statistics (`perf.stats`): cheap enough to keep on all the time.
@@ -202,14 +206,15 @@ pub struct FrameStats {
     pub source_ms: f64,
     pub render_ms: f64,
     pub job_ms: f64,
-    /// The most recent jobs: (source ms, render ms).
+    /// The most recent jobs: (source ms, render ms). VixL: the source ms are those of the job's
+    /// slowest source item (see `slowest_source`), the render ms the rest of the job's time.
     pub recent: VecDeque<(f32, f32)>,
     /// The same jobs' targets and slowest source items, for an estimate of the source being
     /// played ([`FrameServer::plan_lookback`]).
     pub recent_origins: VecDeque<SampleOrigin>,
 }
 
-/// Where a frame job's timing sample comes from: its target, and the source item whose fetch took
+/// Where a frame job's timing sample comes from: its target, and the source item whose fetches took
 /// longest (the one that set the job's pace; None when it fetched none, a render preview).
 /// Different clips of a sequence share its target, so the target alone does not say which source
 /// a sample measured.
@@ -310,8 +315,9 @@ pub fn process_cpu_time() -> Option<Duration> {
 thread_local! {
     /// (wall, cpu) spent in source `video_frame` calls by this worker during the current job.
     static SOURCE_TIME: Cell<(Duration, Duration)> = const { Cell::new((Duration::ZERO, Duration::ZERO)) };
-    /// The source item whose single fetch took longest during the current job, and that time.
-    static SLOWEST_SOURCE: Cell<Option<(ItemId, Duration)>> = const { Cell::new(None) };
+    /// VixL: wall time of this worker's source fetches during the current job, per source item
+    /// (None: fetches not tied to one item). See [`slowest_source`].
+    static SOURCE_BY_ITEM: RefCell<Vec<(Option<ItemId>, Duration)>> = const { RefCell::new(Vec::new()) };
     /// This worker is profiling the current job (thread CPU of source calls is measured).
     static PROFILING: Cell<bool> = const { Cell::new(false) };
 }
@@ -321,8 +327,8 @@ fn timed_source<R>(f: impl FnOnce() -> R) -> R {
     timed_source_of(None, f)
 }
 
-/// [`timed_source`] for a fetch from `item`, which becomes the job's slowest source if no fetch
-/// took longer (see [`SampleOrigin`]).
+/// [`timed_source`] for a fetch from `item`, counted towards that item's time in the job (see
+/// [`slowest_source`]).
 fn timed_source_of<R>(item: Option<ItemId>, f: impl FnOnce() -> R) -> R {
     let cpu = || if PROFILING.with(Cell::get) { thread_cpu_time().unwrap_or_default() } else { Duration::ZERO };
     let (w0, c0) = (Instant::now(), cpu());
@@ -332,14 +338,26 @@ fn timed_source_of<R>(item: Option<ItemId>, f: impl FnOnce() -> R) -> R {
         let (w, c) = s.get();
         s.set((w + dw, c + dc));
     });
-    if let Some(item) = item {
-        SLOWEST_SOURCE.with(|s| {
-            if s.get().is_none_or(|(_, t)| dw > t) {
-                s.set(Some((item, dw)));
-            }
-        });
-    }
+    SOURCE_BY_ITEM.with(|s| {
+        let mut s = s.borrow_mut();
+        match s.iter_mut().find(|(i, _)| *i == item) {
+            Some((_, t)) => *t += dw,
+            None => s.push((item, dw)),
+        }
+    });
     r
+}
+
+/// VixL: of the current job's source fetches, the item that took longest in all (None: fetches
+/// not tied to one item) and that time: the job's pace setter, which its source sample measures.
+///
+/// Each item decodes one picture at a time, but different items decode at once on different
+/// workers. A transition between two files fetches from both: the sum of the two, the job's whole
+/// source time, made a 60 fps sequence look like a source that cannot keep up (two 9 ms decodes
+/// are over a frame's 16.7 ms), and playback cut its look-ahead to [`SOURCE_BOUND_AHEAD`] frames.
+/// Two clips of one file do add up: its two places decode one after the other.
+fn slowest_source() -> Option<(Option<ItemId>, Duration)> {
+    SOURCE_BY_ITEM.with(|s| s.borrow().iter().copied().max_by_key(|(_, t)| *t))
 }
 
 /// A media source of `item` that times its `video_frame` calls (see [`JobRecord::source_wall`]).
@@ -354,7 +372,7 @@ impl filmcraft_media::MediaSource for TimedSource {
     }
     /// The inner source's unturned frame, timed like [`Self::video_frame`].
     fn video_frame_unturned(&self, req: filmcraft_media::FrameRequest) -> filmcraft_media::Result<(Arc<filmcraft_frame::VideoFrame>, u8)> {
-        timed_source(|| self.0.video_frame_unturned(req))
+        timed_source_of(Some(self.1), || self.0.video_frame_unturned(req))
     }
     fn audio(&self, start: i64, frames: usize, sample_rate: u32) -> filmcraft_media::Result<filmcraft_frame::AudioBuffer> {
         self.0.audio(start, frames, sample_rate)
@@ -482,9 +500,33 @@ struct FrameRequest<'a> {
 }
 
 /// Frames queued ahead of the playhead while playing (and how far ahead a queued job may be
-/// before it is dropped as stale).
+/// before it is dropped as stale), at the least: see [`prefetch_ahead`].
 pub fn prefetch_depth(speed: f64) -> i64 {
     if speed.abs() > 1.5 { 24 } else { 14 }
+}
+
+/// VixL: seconds of frames [`prefetch_ahead`] queues ahead of the playhead.
+pub const PREFETCH_S: f64 = 0.4;
+
+/// VixL: the most frames [`prefetch_ahead`] queues: [`PREFETCH_S`] at 120 fps, and half the GPU plan
+/// cache's count.
+pub const MAX_PREFETCH: i64 = 48;
+
+/// VixL: frames queued ahead of the playhead while playing `fps` frames a second: [`PREFETCH_S`] of
+/// them where half the cache that keeps them (`budget` bytes, `frame_bytes` a frame; 0 not known
+/// yet) has room, and never fewer than [`prefetch_depth`].
+///
+/// A fixed [`prefetch_depth`] is half a second at 25 or 30 fps but under a quarter of one at 60: a
+/// transition, which fetches two pictures a frame, used up the frames ready ahead within moments,
+/// and the picture froze while the workers caught up.
+pub fn prefetch_ahead(speed: f64, fps: f64, frame_bytes: usize, budget: usize) -> i64 {
+    let least = prefetch_depth(speed);
+    if !fps.is_finite() || fps <= 0.0 {
+        return least;
+    }
+    let by_time = (fps * PREFETCH_S).ceil().min(MAX_PREFETCH as f64) as i64;
+    let by_memory = (budget / 2).checked_div(frame_bytes).map_or(MAX_PREFETCH, |n| i64::try_from(n).unwrap_or(MAX_PREFETCH));
+    least.max(by_time.min(by_memory))
 }
 
 /// Playback starts its clock once this many frames from the playhead are ready, or after
@@ -641,6 +683,8 @@ impl FrameServer {
             raw16: AtomicBool::new(false),
             stop: AtomicBool::new(false),
             taken: AtomicUsize::new(0),
+            plan_bytes: AtomicUsize::new(0),
+            image_bytes: AtomicUsize::new(0),
         });
         let repaint: Arc<Mutex<Option<Box<dyn Fn() + Send + Sync>>>> = Arc::new(Mutex::new(None));
         #[cfg(not(target_arch = "wasm32"))]
@@ -880,8 +924,11 @@ impl FrameServer {
             (PREROLL_FRAMES - 1).max(0)
         } else if source_bound {
             SOURCE_BOUND_AHEAD
-        } else {
+        } else if stride > 1 {
+            // the frames are spaced out already: a deeper queue reaches further, not sooner
             prefetch_depth(speed)
+        } else {
+            self.prefetch_ahead(key.target, speed, shown_fps)
         };
         for i in 0..ahead {
             let f = key.frame + (lead + i * stride) * dir * step;
@@ -951,6 +998,17 @@ impl FrameServer {
         let (recent, origins): (Vec<(f32, f32)>, Vec<SampleOrigin>) = (st.recent.iter().copied().collect(), st.recent_origins.iter().copied().collect());
         drop(st);
         Self::source_estimate(&current_source_samples(&recent, &origins, target))
+    }
+
+    /// VixL: [`prefetch_ahead`] for `target`'s frames: GPU plans or finished pictures, each kept in
+    /// its own cache.
+    fn prefetch_ahead(&self, target: Target, speed: f64, fps: f64) -> i64 {
+        let (bytes, budget) = if matches!(target, Target::SequencePlan(..)) {
+            (self.shared.plan_bytes.load(Ordering::Relaxed), PlanCache::BUDGET)
+        } else {
+            (self.shared.image_bytes.load(Ordering::Relaxed), self.cache_usage().1)
+        };
+        prefetch_ahead(speed, fps, bytes, budget)
     }
 
     /// The current per-frame source cost estimate (s) of `target`, see [`playback_plan`].
@@ -1222,7 +1280,7 @@ fn run_job(sh: &Shared, job: &Job, pool: &Arc<MediaPool>, services: &Arc<dyn Ser
     let profiling = sh.profiling.load(Ordering::Relaxed);
     let (started, cpu0) = (Instant::now(), if profiling { thread_cpu_time().unwrap_or_default() } else { Duration::ZERO });
     SOURCE_TIME.with(|s| s.set((Duration::ZERO, Duration::ZERO)));
-    SLOWEST_SOURCE.with(|s| s.set(None));
+    SOURCE_BY_ITEM.with(|s| s.borrow_mut().clear());
     PROFILING.with(|p| p.set(profiling));
     // A cancelled job may have missed layers (its source gave up): its result is not cached.
     // A job whose media bytes were still loading (web) rendered with missing layers: like a
@@ -1239,13 +1297,20 @@ fn run_job(sh: &Shared, job: &Job, pool: &Arc<MediaPool>, services: &Arc<dyn Ser
                         if !job.cancel.load(Ordering::Relaxed) && !loading {
                             // Convert texels for upload here, not on the UI thread when the frame is shown.
                             let prepared = filmcraft_gpu::prepare_with(&plan, sh.raw16.load(Ordering::Relaxed));
-                            sh.plans.lock().unwrap_or_else(PoisonError::into_inner).insert(job.key, GpuPlan { plan, prepared });
+                            let finished = GpuPlan { plan, prepared };
+                            if job.prefetch {
+                                sh.plan_bytes.store(finished.bytes(), Ordering::Relaxed);
+                            }
+                            sh.plans.lock().unwrap_or_else(PoisonError::into_inner).insert(job.key, finished);
                         }
                         pv
                     } else {
                         let (img, pv) = render_job(job, pool, services, previews);
                         loading = filmcraft_media::pending::take();
                         if !job.cancel.load(Ordering::Relaxed) && !loading {
+                            if job.prefetch {
+                                sh.image_bytes.store(img.px.len(), Ordering::Relaxed);
+                            }
                             sh.done.lock().unwrap_or_else(PoisonError::into_inner).insert(job.key, Arc::new(img));
                         }
                         pv
@@ -1269,13 +1334,17 @@ fn run_job(sh: &Shared, job: &Job, pool: &Arc<MediaPool>, services: &Arc<dyn Ser
     {
         let job_wall = started.elapsed();
         let source = SOURCE_TIME.with(|s| s.get()).0;
-        let (src_ms, render_ms) = (source.as_secs_f64() * 1e3, job_wall.saturating_sub(source).as_secs_f64() * 1e3);
+        let slowest = slowest_source();
+        // the source sample is the slowest item's time (see `slowest_source`); the render time is
+        // what the job spent beyond all its fetches
+        let paced = slowest.map_or(Duration::ZERO, |(_, t)| t);
+        let (src_ms, render_ms) = (paced.as_secs_f64() * 1e3, job_wall.saturating_sub(source).as_secs_f64() * 1e3);
         let mut st = sh.stats.lock().unwrap_or_else(PoisonError::into_inner);
         st.jobs += 1;
         st.cancelled += cancelled as u64;
         st.preview += preview as u64;
         st.prefetch += job.prefetch as u64;
-        st.source_ms += src_ms;
+        st.source_ms += source.as_secs_f64() * 1e3;
         st.render_ms += render_ms;
         st.job_ms += job_wall.as_secs_f64() * 1e3;
         if st.recent.len() >= FrameStats::RECENT {
@@ -1285,7 +1354,7 @@ fn run_job(sh: &Shared, job: &Job, pool: &Arc<MediaPool>, services: &Arc<dyn Ser
         if st.recent_origins.len() >= FrameStats::RECENT {
             st.recent_origins.pop_front();
         }
-        st.recent_origins.push_back(SampleOrigin { target: job.key.target, source: SLOWEST_SOURCE.with(|s| s.get()).map(|(item, _)| item) });
+        st.recent_origins.push_back(SampleOrigin { target: job.key.target, source: slowest.and_then(|(item, _)| item) });
     }
     if profiling {
         let (source_wall, source_cpu) = SOURCE_TIME.with(|s| s.get());
@@ -1404,8 +1473,8 @@ fn same_view(a: (&FrameKey, u32), b: (&FrameKey, u32)) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        FrameKey, Lookback, PlaybackMeter, SOURCE_BOUND_AHEAD, SampleOrigin, Target, background_work, current_source_samples, keeps_playback_job,
-        lookback_frames, playback_plan, playback_span, prefetch_depth, recent_keys, same_view, source_cannot_keep_up,
+        FrameKey, Lookback, MAX_PREFETCH, PREFETCH_S, PlaybackMeter, SOURCE_BOUND_AHEAD, SampleOrigin, Target, background_work, current_source_samples,
+        keeps_playback_job, lookback_frames, playback_plan, playback_span, prefetch_ahead, prefetch_depth, recent_keys, same_view, source_cannot_keep_up,
     };
     use filmcraft_project::ItemId;
 
@@ -1538,6 +1607,27 @@ mod tests {
         assert_eq!(rev, [(10, 5), (10, 4), (11, 5), (11, 4), (12, 5), (12, 4)]);
         // no revision before the first
         assert_eq!(recent_keys(FrameKey { revision: 0, ..key }, 1, 0, 64).count(), 1);
+    }
+
+    /// At 60 fps the fixed depth was under a quarter of a second of frames: a transition used it
+    /// up within moments.
+    #[test]
+    fn playback_queues_a_stretch_of_time_ahead_within_the_cache() {
+        let (budget, small) = (1usize << 30, 1usize << 20);
+        let at60 = prefetch_ahead(1.0, 60.0, small, budget);
+        assert!(at60 > prefetch_depth(1.0) && at60 as f64 / 60.0 >= PREFETCH_S, "{at60} frames at 60 fps");
+        // at 25 fps the fixed depth already reaches further
+        assert_eq!(prefetch_ahead(1.0, 25.0, small, budget), prefetch_depth(1.0));
+        // the frames ahead fit in half the cache, or the fixed depth stands
+        let big = budget / 40;
+        let roomy = prefetch_ahead(1.0, 60.0, big, budget);
+        assert!(roomy as usize * big <= budget / 2 && roomy < at60, "{roomy} frames of {big} bytes");
+        assert_eq!(prefetch_ahead(1.0, 60.0, budget, budget), prefetch_depth(1.0));
+        // hostile rates stay bounded
+        for fps in [f64::INFINITY, f64::NAN, 0.0, -60.0, 1e9] {
+            let n = prefetch_ahead(1.0, fps, small, budget);
+            assert!((prefetch_depth(1.0)..=MAX_PREFETCH).contains(&n), "{fps}: {n}");
+        }
     }
 
     #[test]

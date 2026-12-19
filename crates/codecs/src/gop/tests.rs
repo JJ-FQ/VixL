@@ -268,6 +268,62 @@ fn running_decoder_continues_through_a_nearby_sync_sample() {
     assert!(s.decodes.load(Ordering::Relaxed) <= 41 + 1);
 }
 
+/// VixL: two clips of one file playing at once (a transition between two parts of it) ask for
+/// frames at two places in turn. Each place keeps a decoder running, so every frame costs about a
+/// sample at each place; with one decoder, every request sought back to its sync sample and
+/// decoded the GOP up to the frame again.
+#[test]
+fn two_places_in_one_file_asked_in_turn_each_keep_a_decoder_running() {
+    let s = samples(2000, 120, 0, false);
+    let c = GopCache::new(None);
+    // mid-GOP at both places: starting there decodes 61 and 21 samples
+    let (a, b) = (300usize, 1100usize);
+    for k in 0..50 {
+        assert_eq!(index_of(&c.frame(&s, ((a + k) * 1000) as i64).expect("frame")), a + k);
+        assert_eq!(index_of(&c.frame(&s, ((b + k) * 1000) as i64).expect("frame")), b + k);
+    }
+    // the first return to `a` (its run had moved on to `b`) starts it once more, with a decoder
+    // of its own from then on
+    let decodes = s.decodes.load(Ordering::Relaxed);
+    assert!(decodes <= (a % 120 + 50) + (b % 120 + 50) + (a % 120 + 1) + 4, "{decodes} samples decoded for 100 frames");
+    assert_eq!(s.resets.load(Ordering::Relaxed), 3, "one start at each place, and the return to a");
+    // a third place reuses the decoder of the place asked for least recently
+    assert_eq!(index_of(&c.frame(&s, 1_500_000).expect("frame")), 1500);
+    assert_eq!(index_of(&c.frame(&s, ((b + 50) * 1000) as i64).expect("frame")), b + 50);
+    assert_eq!(s.resets.load(Ordering::Relaxed), 4, "the run at b went on");
+}
+
+/// VixL: playback that jumps to another place and stays there (a seek, the next clip) makes no
+/// second decoder: only a return to the place it left does.
+#[test]
+fn a_seek_while_playing_keeps_one_decoder() {
+    let s = samples(2000, 120, 0, false);
+    let c = GopCache::new(None);
+    for i in (300..340).chain(1100..1140) {
+        assert_eq!(index_of(&c.frame(&s, (i * 1000) as i64).expect("frame")), i);
+    }
+    assert!(c.shared.state.lock().expect("state").other.is_none(), "no second decoder for a seek");
+    assert_eq!(s.resets.load(Ordering::Relaxed), 2);
+}
+
+/// Playback asks for frames ahead of the one it shows (prefetch), at both places of a transition.
+/// Once the cache was full, evicting the frames farthest from the latest request dropped the
+/// frames decoded ahead at the other place, and that place restarted its run for each of them.
+#[test]
+fn frames_decoded_ahead_at_a_second_place_stay_cached() {
+    let s = samples(2000, 120, 0, false);
+    let mut c = GopCache::new(None);
+    // 1×1 pictures: the budget is the 64-frame playback reserve
+    c.budget = 0;
+    let (a, b, ahead) = (300usize, 1100usize, 8usize);
+    for k in 0..120 {
+        for i in [a + k + ahead, b + k + ahead, a + k, b + k] {
+            assert_eq!(index_of(&c.frame(&s, (i * 1000) as i64).expect("frame")), i);
+        }
+    }
+    assert_eq!(s.resets.load(Ordering::Relaxed), 3, "one start at each place, and the first return");
+}
+
 #[test]
 fn intra_frames_decode_in_parallel_once_each() {
     let s = Arc::new(samples(64, 1, 0, true));
