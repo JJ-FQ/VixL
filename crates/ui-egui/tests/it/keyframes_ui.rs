@@ -254,6 +254,72 @@ fn effect_controls_ruler_moves_the_playhead() {
     d.rect("effectControls.ruler");
 }
 
+/// VixL: with Shift held, a click or drag on the ruler puts the playhead on the keyframe shown
+/// nearest the pointer, within a few points; farther away it goes where the pointer is.
+#[test]
+fn shift_on_the_ruler_snaps_the_playhead_to_a_keyframe() {
+    let (mut d, clip) = Driver::demo();
+    let at = |f: f64| Tick(clip.start).seconds() + Tick(clip.duration).seconds() * f;
+    let key_time = d.seek(at(0.5));
+    d.exec("effects.addKeyframe", json!({"clip":clip.id,"effect":"motion","param":"scale"}));
+    let media = d.scale(&clip).0[0];
+    let key = center(d.rect(&format!("effectControls.motion.scale.keyframe.{media}")));
+    d.seek(at(0.1));
+    let [_, y, _, h] = d.rect("effectControls.ruler");
+    let y = y + h * 0.3;
+    let shift = json!({"shift": true});
+    d.ok("ui.click", json!({"x": key.x + 5.0, "y": y, "modifiers": shift}));
+    d.frames(2);
+    assert_eq!(d.playhead(), key_time, "the playhead snaps onto the keyframe");
+    // without Shift, the same click puts it under the pointer, off the keyframe
+    d.ok("ui.click", json!({"x": key.x + 5.0, "y": y}));
+    d.frames(2);
+    assert_ne!(d.playhead(), key_time);
+    // a drag with Shift shows where it snaps
+    let from = egui::pos2(key.x - 40.0, y as f32);
+    let modifiers = egui::Modifiers { shift: true, ..egui::Modifiers::NONE };
+    d.press_drag(from, egui::pos2(key.x - 3.0, y as f32), modifiers);
+    assert!((center(d.rect("effectControls.playheadSnap")).x - key.x).abs() < 1.0, "the guide is on the keyframe");
+    d.shot("keyframes-ruler-snap");
+    d.release(egui::pos2(key.x - 3.0, y as f32), modifiers);
+    assert_eq!(d.playhead(), key_time);
+    // too far away to snap
+    d.ok("ui.click", json!({"x": key.x + 20.0, "y": y, "modifiers": shift}));
+    d.frames(2);
+    assert!(d.playhead() > key_time, "a keyframe more than 8 points away does not pull the playhead");
+}
+
+/// VixL: the rows' scroll bar runs in a strip of its own right of the keyframe area. It used to
+/// lie over the area's right end and take the press meant for a keyframe at the end of the clip.
+#[test]
+fn a_keyframe_at_the_clips_end_drags_while_the_rows_scroll() {
+    let (mut d, clip) = Driver::demo();
+    // enough effects that the rows scroll
+    for fx in ["gaussian_blur", "transform", "crop", "tint"] {
+        d.exec("effects.apply", json!({"clips": [clip.id], "effect": fx}));
+    }
+    let end = Tick(clip.start + clip.duration).seconds() - 0.05;
+    let keys = lane_keys(&mut d, &clip, &[("scale", end)]);
+    let id = key_id(&d, &keys[0]);
+    d.reveal(&id);
+    let lane = d.rect("effectControls.lane");
+    let strip = d.rect("effectControls.scrollStrip");
+    assert!(strip[0] >= lane[0] + lane[2], "the scroll bar's strip lies right of the keyframe area: {strip:?} vs {lane:?}");
+    let from = center(d.rect(&id));
+    assert!(from.x as f64 > lane[0] + lane[2] - 4.0, "the keyframe sits at the area's right end");
+    d.gesture(from, from - egui::vec2(lane[2] as f32 * 0.2, 0.0), egui::Modifiers::NONE, None);
+    let moved = d.parameter(&clip, "motion", "scale").keyframes[0].time;
+    assert!(moved < keys[0].time, "the keyframe moved left: {moved:?} vs {:?}", keys[0].time);
+    // the bar in the strip still scrolls the rows: back at the top, its handle is at the top
+    d.ok("ui.scroll", json!({"x": lane[0] + lane[2] / 2.0, "y": lane[1] + lane[3] * 0.7, "dx": 0.0, "dy": 4000.0}));
+    d.frames(4);
+    let row = d.rect("effectControls.effect.motion");
+    let (x, top) = (strip[0] + strip[2] / 2.0, strip[1] + 4.0);
+    d.ok("ui.drag", json!({"from": {"x": x, "y": top}, "to": {"x": x, "y": top + strip[3] * 0.5}, "steps": 6}));
+    let after = d.find("effectControls.effect.motion");
+    assert!(after.is_none_or(|r| r[1] < row[1] - 10.0), "dragging in the strip scrolled the rows: {row:?} → {after:?}");
+}
+
 /// #412: Scale and Position both have a keyframe at the same time. A click on Scale's keyframe in
 /// the Effect Controls lane selects that keyframe only (every keyframe under the playhead, which
 /// the click moves there, used to light up); a keyframe that is gone drops out of the selection.

@@ -41,6 +41,10 @@ const PROPS_VALUE_R: f32 = PROPS_NAV_X + NAV_STEP + 12.0;
 /// VixL: the zoom bar under the keyframe area: its height, and the fewest frames of a clip it
 /// zooms in to (or the whole clip, if shorter).
 const ZOOM_BAR_H: f32 = 13.0;
+/// VixL: the rows' scroll bar, and the strip at the panel's right edge it runs in, right of the
+/// keyframe area (see [`strip_scroll_style`]).
+const SCROLL_BAR_W: f32 = 6.0;
+const SCROLL_GUTTER: f32 = 12.0;
 const MIN_VIEW_FRAMES: f64 = 4.0;
 
 /// VixL: Effect Controls' keyframe area: where it is on screen (`rect`) and the stretch of the
@@ -300,8 +304,8 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     };
     // the divider between the effect list and the keyframe area; dragging it sets the list's width
     // (#643), each side keeping a minimum width
-    // (the keyframe area has 4 points of margin left of it and 6 right)
-    let max_list = (rect.width() - MIN_LANE_W - 10.0).max(MIN_LIST_W);
+    // (the keyframe area has 4 points of margin left of it and the scroll bar's strip right)
+    let max_list = (rect.width() - MIN_LANE_W - 4.0 - SCROLL_GUTTER).max(MIN_LIST_W);
     let list_w = if app.ui.effect_controls_split > 0.0 { app.ui.effect_controls_split } else { (rect.width() * 0.58).max(260.0) };
     let list_w = list_w.clamp(MIN_LIST_W, max_list);
     let split = rect.min.x + list_w;
@@ -320,7 +324,7 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     pill(ui, Rect::from_min_size(head.min + vec2(half + 6.0, 0.0), vec2(half, 24.0)), &format!("{} · {}", seq_name(app), it.name), true);
     // keyframe lane header, as Premiere's: a time ruler over the clip's stretch of the sequence,
     // which the playhead's handle rides on, and the clip's bar under it
-    let lane_rect = Rect::from_min_max(pos2(split + 4.0, rect.min.y + 4.0), pos2(rect.max.x - 6.0, rect.max.y - 26.0));
+    let lane_rect = Rect::from_min_max(pos2(split + 4.0, rect.min.y + 4.0), pos2(rect.max.x - SCROLL_GUTTER, rect.max.y - 26.0));
     ui.painter().rect_filled(lane_rect, 0.0, t.tl_bg);
     let rate = seq.settings.frame_rate;
     // VixL: the stretch of the clip in view, set by the zoom bar under the area (all of it for a
@@ -343,13 +347,17 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     let selection_area = Rect::from_min_max(pos2(lane_rect.min.x, bar.max.y), lane_rect.max).intersect(ui.clip_rect());
     let mut keys = Interaction::begin(app, ui, selection_area, clip.0);
     // the rows span the list and the keyframe area: the wheel scrolls anywhere over them and the
-    // scrollbar sits at the panel's right edge (#643)
+    // scrollbar sits at the panel's right edge (#643), in a strip of its own (VixL)
     // VixL: the standard effects' headers and where each clip's effects end, for a header drag
     // that reorders them (`effect_drop`)
     let mut headers: Vec<(ClipId, usize, Rect)> = Vec::new();
     let mut ends: Vec<(ClipId, f32)> = Vec::new();
-    let mut bui = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(body.min, pos2(lane_rect.max.x, body.max.y))).id_salt("ec-body"));
+    let mut bui = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(body.min, pos2(rect.max.x, body.max.y))).id_salt("ec-body"));
     bui.set_clip_rect(Rect::from_min_max(body.min, pos2(rect.max.x, body.max.y)));
+    bui.spacing_mut().scroll = strip_scroll_style();
+    let strip = Rect::from_min_max(pos2(rect.max.x - 1.0 - SCROLL_BAR_W, body.min.y), pos2(rect.max.x - 1.0, body.max.y));
+    ui.painter().rect_filled(strip, SCROLL_BAR_W / 2.0, t.tl_bg);
+    app.auto.add("effectControls.scrollStrip", strip, "scroll bar");
     let scroll_out = egui::ScrollArea::vertical().id_salt("ec-scroll").auto_shrink([false, false]).show(&mut bui, |bui| {
         for (clip, it, kind) in &clips {
             let clip = *clip;
@@ -519,7 +527,16 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
         && let Some(pos) = sresp.interact_pointer_pos()
     {
         let f = lane.frac(pos.x);
-        let tk = rate.snap_nearest(it.start + Tick((f * it.duration.0 as f64) as i64));
+        let mut tk = rate.snap_nearest(it.start + Tick((f * it.duration.0 as f64) as i64));
+        // VixL: with Shift held, onto the keyframe shown nearest the pointer
+        if ui.input(|i| i.modifiers.shift)
+            && let Some((time, x)) = keys.nearest_keyframe(pos.x)
+        {
+            tk = time;
+            let guide = Rect::from_min_max(pos2(x - 1.0, lane_rect.min.y), pos2(x + 1.0, lane_rect.max.y));
+            ui.painter().line_segment([guide.center_top(), guide.center_bottom()], Stroke::new(1.0, t.accent));
+            app.auto.add("effectControls.playheadSnap", guide, &time.0.to_string());
+        }
         app.stop_for_scrub();
         app.session.set_playhead(tk);
     }
@@ -550,6 +567,24 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     selection_menu(app, ui, &panel_bg, rect, &keys, &mut actions);
     keys.finish(app, ui);
     run(app, ui.ctx(), actions);
+}
+
+/// VixL: the rows' scroll bar: [`SCROLL_BAR_W`] wide whether hovered or not, in its strip at the
+/// panel's right edge, right of the keyframe area. egui's own bar widened over the area's right
+/// end on hover and took the clicks and drags meant for the keyframes at the end of the clip.
+fn strip_scroll_style() -> egui::style::ScrollStyle {
+    // the handle in the theme's text colour, half strength until hovered: the theme's widget fill
+    // (egui's thin bars) is the track's colour in the dark themes
+    egui::style::ScrollStyle {
+        bar_width: SCROLL_BAR_W,
+        floating_width: SCROLL_BAR_W,
+        bar_outer_margin: 1.0,
+        foreground_color: true,
+        dormant_handle_opacity: 0.45,
+        active_handle_opacity: 0.7,
+        interact_handle_opacity: 0.9,
+        ..egui::style::ScrollStyle::thin()
+    }
 }
 
 /// VixL: whether Effect Controls can move effect `e` among the others: a standard effect (the

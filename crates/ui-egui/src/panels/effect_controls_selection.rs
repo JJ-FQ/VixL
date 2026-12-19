@@ -78,6 +78,9 @@ fn limits(app: &FilmcraftApp, keys: &[KeyframeRef]) -> Option<(i64, i64)> {
     (low <= high).then_some((low, high))
 }
 
+/// How near (screen points) a Shift drag snaps to a keyframe or the playhead.
+const SNAP_PX: f32 = 8.0;
+
 fn update(group: &mut Group, points: &[Point], pos: Pos2, shift: bool, playhead: Tick, rate: FrameRate) {
     let offset = f64::from(pos.x - group.press.x) * group.ticks_per_pixel;
     if !offset.is_finite() {
@@ -89,7 +92,7 @@ fn update(group: &mut Group, points: &[Point], pos: Pos2, shift: bool, playhead:
     if !shift {
         return;
     }
-    let mut closest = 8.0;
+    let mut closest = f64::from(SNAP_PX);
     for point in points.iter().filter(|p| group.keys.contains(&p.key)) {
         for target in std::iter::once(playhead).chain(points.iter().filter(|p| !group.keys.contains(&p.key)).map(|p| p.time)) {
             let distance = ((target - point.time - requested).0 as f64 * point.pixels_per_tick).abs();
@@ -215,6 +218,16 @@ impl Interaction {
 
     /// VixL: the interpolation every selected keyframe drawn this pass shares, if they share one
     /// (none drawn, or a mix, gives `None`).
+    /// VixL: the keyframe shown nearest `x` (screen) within [`SNAP_PX`]: its timeline time and its
+    /// x. Where a Shift scrub of the playhead on the ruler snaps to.
+    pub(crate) fn nearest_keyframe(&self, x: f32) -> Option<(Tick, f32)> {
+        self.points
+            .iter()
+            .map(|p| (p.time, p.rect.center().x))
+            .filter(|(_, px)| (px - x).abs() <= SNAP_PX)
+            .min_by(|a, b| (a.1 - x).abs().total_cmp(&(b.1 - x).abs()))
+    }
+
     pub(crate) fn shared_interpolation(&self, selected: &[KeyframeRef]) -> Option<Interpolation> {
         let mut interps = self.points.iter().filter(|p| selected.contains(&p.key)).map(|p| p.interp);
         let first = interps.next()?;
