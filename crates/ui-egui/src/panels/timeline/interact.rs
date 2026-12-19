@@ -269,17 +269,17 @@ fn scrub_playhead(app: &mut FilmcraftApp, seq: &Sequence, layout: &Layout, p: Po
     app.session.set_playhead(tt);
 }
 
-/// Wheel input over the Timeline, as in Premiere Pro on macOS (checked in 26.5.2): the wheel
-/// moves the tracks under the pointer, Cmd + wheel the Timeline sideways, Option + wheel
-/// zooms about the pointer.
+/// Wheel input over the Timeline, as in Premiere Pro with Timeline Mouse Scrolling set to
+/// Horizontal (VixL's default): the wheel moves the Timeline sideways, Ctrl (Cmd) + wheel the
+/// tracks under the pointer, Alt (Option) + wheel zooms about the pointer.
 fn wheel_scroll(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect, layout: &Layout, seq: &Sequence) {
     let ctx = ui.ctx().clone();
-    // ---- wheel, as in Premiere Pro on macOS (checked in 26.5.2):
-    //   wheel            the tracks under the pointer, up and down
-    //   Cmd + wheel      the Timeline, sideways
-    //   Option + wheel   zoom about the pointer
-    // Settings ▸ Timeline ▸ Timeline Mouse Scrolling "Horizontal" swaps the first two. A sideways
-    // gesture (trackpad swipe, tilt wheel, Shift + wheel) always scrolls sideways; a pinch zooms.
+    // ---- wheel (VixL default, Settings ▸ Timeline ▸ Timeline Mouse Scrolling "Horizontal"):
+    //   wheel                 the Timeline, sideways
+    //   Ctrl / Cmd + wheel    the tracks under the pointer, up and down
+    //   Alt / Option + wheel  zoom about the pointer
+    // "Vertical" (Premiere's default on macOS) swaps the first two. A sideways gesture (trackpad
+    // swipe, tilt wheel, Shift + wheel) always scrolls sideways; a pinch zooms.
     if ui.rect_contains_pointer(rect)
         && let Some(p) = ctx.pointer_hover_pos()
     {
@@ -1123,7 +1123,7 @@ fn drop_targets(app: &mut FilmcraftApp, ui: &mut egui::Ui, seq: &Sequence, layou
             }
         }
     }
-    // preview of OS files being dragged over the Timeline: a placeholder where the drop would start
+    // preview of OS files being dragged over the Timeline: where the drop would start
     if let Some((count, p, viewport)) = app.file_drag_hover
         && viewport == ui.ctx().viewport_id()
         && layout.content.contains(p)
@@ -1132,13 +1132,68 @@ fn drop_targets(app: &mut FilmcraftApp, ui: &mut egui::Ui, seq: &Sequence, layou
         let row = layout.row_at(p.y).cloned().or_else(|| layout.rows.iter().find(|r| r.kind == TrackKind::Video).cloned());
         if let Some(row) = row {
             let t = snap(app, seq, layout, rate.snap_nearest(layout.tick_at(p.x).max(Tick::ZERO)), &[]);
-            let x = layout.x_of(t);
-            let r = Rect::from_min_max(pos2(x, row.rect.min.y + 1.0), pos2((x + 120.0).min(layout.content.max.x), row.rect.max.y - 1.0));
-            ui.painter().rect_filled(r, 3.0, Color32::from_white_alpha(40));
-            ui.painter().rect_stroke(r, 3.0, Stroke::new(1.5, Color32::WHITE), StrokeKind::Inside);
+            file_drop_preview(app, ui, seq, layout, &row, t, count);
+        }
+    }
+}
+
+/// VixL: what OS files dragged over the Timeline would place, end to end: their total length and
+/// how many video and audio tracks they fill, read from the files (in the background: `None`
+/// until every file is read, or when one is not media the Timeline can place, such as a folder).
+fn file_drop_extent(app: &mut FilmcraftApp, rate: filmcraft_time::FrameRate, count: usize) -> Option<(Tick, usize, usize)> {
+    let paths = app.file_drag_paths.clone();
+    if paths.is_empty() || paths.len() != count {
+        return None;
+    }
+    let still = app.session.prefs.timeline.still_duration(rate);
+    let (mut total, mut vlanes, mut alanes) = (Tick::ZERO, 0, 0);
+    for path in &paths {
+        let info = filmcraft_engine::media_browser::probe_background(&mut app.session, path)??;
+        let is_still = info.kind == filmcraft_media::MediaKind::Still;
+        let dur = if is_still || info.duration.0 <= 0 { still } else { info.duration };
+        total += dur;
+        if info.video.is_some() {
+            vlanes = 1;
+        }
+        // one audio clip per stream, as `timeline.place` lays a newly imported file out
+        alanes = alanes.max(info.audio_streams.len().min(filmcraft_media::MAX_AUDIO_STREAMS));
+    }
+    (vlanes + alanes > 0).then_some((total, vlanes, alanes))
+}
+
+/// VixL: the preview of `count` OS files dragged over the Timeline, starting at `t` with `row`
+/// under the pointer: a box as long as the files on every track the drop fills (the picture's and
+/// the sound's), as for a Project item. Until the files are read, or when they can't be, a
+/// placeholder box that names how many files there are.
+fn file_drop_preview(app: &mut FilmcraftApp, ui: &egui::Ui, seq: &Sequence, layout: &Layout, row: &super::layout::Row, t: Tick, count: usize) {
+    let paint = |r: Rect| {
+        ui.painter().rect_filled(r, 3.0, Color32::from_white_alpha(40));
+        ui.painter().rect_stroke(r, 3.0, Stroke::new(1.5, Color32::WHITE), StrokeKind::Inside);
+    };
+    let label = if count == 1 { tl!("1 file").to_string() } else { tlf!("{n} files", n = count) };
+    let x = layout.x_of(t);
+    let Some((dur, vlanes, alanes)) = file_drop_extent(app, seq.settings.frame_rate, count) else {
+        let r = Rect::from_min_max(pos2(x, row.rect.min.y + 1.0), pos2((x + 120.0).min(layout.content.max.x), row.rect.max.y - 1.0));
+        paint(r);
+        app.auto.add("timeline.fileDropPreview", r, "tracks");
+        ui.painter().text(r.left_top() + vec2(4.0, 2.0), Align2::LEFT_TOP, label, Tokens::ui(10.0), Color32::WHITE);
+        return;
+    };
+    let name = app.file_drag_paths.first().filter(|_| count == 1).and_then(|p| std::path::Path::new(p).file_name()).map(|n| n.to_string_lossy().into_owned());
+    for (k, (band, id)) in drop_preview_bands(seq, layout, (vlanes, alanes), Some(row), None).iter().enumerate() {
+        let r = Rect::from_min_max(pos2(x, band.min.y + 1.0), pos2(layout.x_of(t + dur).max(x + 2.0), band.max.y - 1.0));
+        paint(r);
+        app.auto.add(id, r, "tracks");
+        if k == 0 {
             app.auto.add("timeline.fileDropPreview", r, "tracks");
-            let label = if count == 1 { tl!("1 file").to_string() } else { tlf!("{n} files", n = count) };
-            ui.painter().text(r.left_top() + vec2(4.0, 2.0), Align2::LEFT_TOP, label, Tokens::ui(10.0), Color32::WHITE);
+            let text = name.clone().unwrap_or_else(|| label.clone());
+            ui.painter().with_clip_rect(r.intersect(ui.clip_rect())).text(
+                r.left_top() + vec2(4.0, 2.0),
+                Align2::LEFT_TOP,
+                text,
+                Tokens::ui(10.0),
+                Color32::WHITE,
+            );
         }
     }
 }

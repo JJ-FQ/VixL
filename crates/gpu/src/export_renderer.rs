@@ -581,8 +581,9 @@ mod tests {
         }
     }
 
-    /// Frames inside a Push transition (forward and reversed), which plans as a GPU composite,
-    /// export on the GPU and match the CPU; a transition it cannot draw stays a CPU frame.
+    /// Frames inside a Push or Cross Dissolve transition (forward and reversed), which plan as a GPU
+    /// composite, export on the GPU and match the CPU, also with the incoming clip at 40 % opacity;
+    /// a transition it cannot draw stays a CPU frame.
     #[test]
     fn transition_frames_export_on_the_gpu() {
         let Some(mut r) = ExportRenderer::new() else {
@@ -619,7 +620,11 @@ mod tests {
             p.sequence_mut(seq).unwrap().video_tracks[0].items.push(it);
         }
         let opts = RenderOptions::default();
-        for (id, reverse) in [("push", false), ("push", true)] {
+        let cases =
+            [("push", false, 100.0), ("push", true, 100.0), ("cross_dissolve", false, 100.0), ("cross_dissolve", true, 40.0), ("cross_dissolve", false, 40.0)];
+        for (id, reverse, incoming) in cases {
+            let (_, it) = p.sequence_mut(seq).unwrap().find_item_mut(ids[1]).unwrap();
+            it.effect_mut("opacity").unwrap().param_mut("opacity").unwrap().value = filmcraft_project::ParamValue::Float(incoming);
             p.sequence_mut(seq).unwrap().video_tracks[0].transitions = vec![filmcraft_project::Transition {
                 id: filmcraft_project::TransitionId(1),
                 effect: filmcraft_project::find_effect(id).unwrap().instance(),
@@ -636,7 +641,11 @@ mod tests {
                 let before = r.compositor.gpu_transitions;
                 let gpu = r.render(&p, seq, t, opts, &m).expect("GPU transition frame");
                 assert_eq!(r.compositor.gpu_transitions, before + 1, "{id}: drawn on the GPU");
-                assert_parity(&filmcraft_render::render_sequence(&p, seq, t, opts, &m), &gpu, &format!("{id} reverse={reverse} frame {f}"));
+                assert_parity(
+                    &filmcraft_render::render_sequence(&p, seq, t, opts, &m),
+                    &gpu,
+                    &format!("{id} reverse={reverse} incoming {incoming} % frame {f}"),
+                );
                 let (w8, h8, gpu8) = r.render_rgba8(&p, seq, t, opts, &m).expect("GPU transition RGBA8 frame");
                 assert_eq!(r.compositor.gpu_transitions, before + 2, "{id}: render_rgba8 drawn on the GPU");
                 assert_eq!((w8, h8), (gpu.w, gpu.h));

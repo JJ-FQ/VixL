@@ -98,6 +98,68 @@ pub(crate) fn graphic_source(p: &mut filmcraft_project::Project, w: u32, h: u32,
 
 /// Place a new graphic clip holding `layer` at the playhead: on the first video track above the
 /// topmost clip at the playhead that is free for the duration (a track is added if needed).
+/// VixL: the definition of a text layer property that is part of its look, which a new text takes
+/// from another text: the font and text settings and the appearance (fill, strokes, background,
+/// shadow), not its words, name, box or place, nor Ligatures (a Settings choice).
+fn text_look_def(id: &str) -> Option<&'static filmcraft_project::ParamDef> {
+    filmcraft_project::find_effect(graphic::TEXT_LAYER)
+        .and_then(|d| d.params.iter().find(|p| p.id == id))
+        .filter(|p| matches!(p.group, Some("Text" | "Appearance")) && !matches!(p.id, "box_width" | "box_height" | "vertical" | "ligatures"))
+}
+
+fn is_text_look(id: &str) -> bool {
+    text_look_def(id).is_some()
+}
+
+/// VixL: the look of a text layer ([`is_text_look`] properties at their static values).
+pub fn text_look(layer: &EffectInstance) -> std::collections::BTreeMap<String, ParamValue> {
+    layer.params.iter().filter(|(id, _)| is_text_look(id)).map(|(id, p)| (id.clone(), p.value.clone())).collect()
+}
+
+/// The text layer with uid `uid` in `clip`.
+fn text_layer_by_uid(s: &Session, clip: ClipId, uid: u64) -> Option<EffectInstance> {
+    let (_, it) = s.active_sequence()?.find_item(clip)?;
+    it.effects.iter().find(|e| e.effect == graphic::TEXT_LAYER && e.layer.as_ref().is_some_and(|x| x.uid == uid)).cloned()
+}
+
+/// The selected text layer of the selected graphic (the first, with several selected).
+fn selected_text_layer(s: &Session) -> Option<(ClipId, EffectInstance)> {
+    let seq = s.active_sequence()?;
+    let clip = s.state.selection.iter().copied().find(|c| is_graphic(s, seq, *c))?;
+    let (_, it) = seq.find_item(clip)?;
+    let idx = layer_indices(&it.effects);
+    s.state.graphic_layers.iter().filter_map(|l| idx.get(*l)).map(|i| &it.effects[*i]).find(|e| e.effect == graphic::TEXT_LAYER).map(|e| (clip, e.clone()))
+}
+
+/// VixL: the look a new text starts with: the saved one, else (with the preference on) that of the
+/// selected text layer, else of the text last created or selected.
+fn new_text_look(s: &Session) -> std::collections::BTreeMap<String, ParamValue> {
+    let gp = &s.prefs.graphics;
+    if !gp.new_text_style.is_empty() {
+        return gp.new_text_style.iter().filter(|(id, _)| is_text_look(id)).map(|(k, v)| (k.clone(), v.clone())).collect();
+    }
+    if !gp.new_text_uses_last_look {
+        return Default::default();
+    }
+    let last = || s.state.last_text.and_then(|(c, uid)| text_layer_by_uid(s, c, uid));
+    // only what was changed from the default look, so Settings ▸ Graphics (the default font) still
+    // decides the rest
+    let changed = |(id, v): &(String, ParamValue)| text_look_def(id).is_some_and(|d| d.default != *v);
+    selected_text_layer(s).map(|(_, e)| e).or_else(last).map(|e| text_look(&e).into_iter().filter(changed).collect()).unwrap_or_default()
+}
+
+/// VixL: remember the text layer `layer` (an index among `clip`'s layers) as the last text, if it
+/// is one.
+fn note_last_text(s: &mut Session, clip: ClipId, layer: usize) {
+    let uid = s.active_sequence().and_then(|q| q.find_item(clip)).and_then(|(_, it)| {
+        let e = layer_indices(&it.effects).get(layer).map(|i| &it.effects[*i])?;
+        (e.effect == graphic::TEXT_LAYER).then(|| e.layer.as_ref().map(|x| x.uid)).flatten()
+    });
+    if let Some(uid) = uid.filter(|u| *u != 0) {
+        s.state.last_text = Some((clip, uid));
+    }
+}
+
 fn new_graphic_clip(s: &mut Session, cmd: &str, layer: filmcraft_project::EffectInstance, name: &str, p: &Value) -> Result<ClipId> {
     let seconds = f64_p(p, "seconds").unwrap_or(5.0).max(0.01);
     // Here `seconds` is duration, not the generic time parser's placement alias.
@@ -325,14 +387,53 @@ fn set_props_on(
     merge: Option<&str>,
     keyframe: bool,
 ) -> Result<Vec<(String, usize)>> {
-    let props = props.clone();
+    let each: Vec<(ClipId, usize, serde_json::Map<String, Value>)> = targets.iter().map(|&(c, e)| (c, e, props.clone())).collect();
+    set_props_each(s, &each, tl, (label, merge), keyframe)
+}
+
+/// VixL: the values of layer `eidx` of `clip` after adding `by` (a number to a number property,
+/// `[dx, dy]` to a point) to its own values at timeline time `tl`; a property that is not that kind
+/// on this layer (a shape's two-number Size against a text's one) is left out.
+fn values_by(s: &Session, clip: ClipId, eidx: usize, by: &serde_json::Map<String, Value>, tl: Tick) -> serde_json::Map<String, Value> {
+    let Some((_, it)) = s.active_sequence().and_then(|q| q.find_item(clip)) else { return Default::default() };
+    let Some(e) = it.effects.get(eidx) else { return Default::default() };
+    let mt = it.source_time_at(tl.clamp(it.start, it.end() - Tick(1)));
+    let mut out = serde_json::Map::new();
+    for (k, d) in by {
+        let id = param_id(k);
+        let cur = e.params.get(id).map(|p| p.value_at(mt)).or_else(|| e.def().and_then(|d| d.param(id)).map(|d| d.default.clone()));
+        let v = match (cur, d) {
+            (Some(ParamValue::Float(a)), Value::Number(n)) => n.as_f64().map(|n| json!(a + n)),
+            (Some(ParamValue::Vec2(a)), Value::Array(n)) => match (n.first().and_then(Value::as_f64), n.get(1).and_then(Value::as_f64)) {
+                (Some(dx), Some(dy)) if a.x.is_finite() && a.y.is_finite() => Some(json!([a.x + dx, a.y + dy])),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(v) = v.filter(|v| v.as_f64().is_none_or(f64::is_finite)) {
+            out.insert(k.clone(), v);
+        }
+    }
+    out
+}
+
+/// [`set_props_on`] with values of its own for each layer (clip, effect index, properties), as one
+/// undo step; `(label, merge)` name the step and fold a drag into one.
+fn set_props_each(
+    s: &mut Session,
+    targets: &[(ClipId, usize, serde_json::Map<String, Value>)],
+    tl: Tick,
+    (label, merge): (&str, Option<&str>),
+    keyframe: bool,
+) -> Result<Vec<(String, usize)>> {
     let mut counts = Vec::new();
     s.edit_sequence_as(label, merge, |q, _, _| {
-        for (i, &(clip, eidx)) in targets.iter().enumerate() {
+        for (i, (clip, eidx, props)) in targets.iter().enumerate() {
+            let (clip, eidx) = (*clip, *eidx);
             let (_, it) = q.find_item_mut(clip).ok_or(filmcraft_edit::EditError::NoItem(clip))?;
             let mt = it.source_time_at(tl.clamp(it.start, it.end() - Tick(1)));
             let e = it.effects.get_mut(eidx).ok_or_else(|| bad("graphics.set", "no such layer"))?;
-            let c = apply_props(e, &props, mt, keyframe)?;
+            let c = apply_props(e, props, mt, keyframe)?;
             if i == 0 {
                 counts = c;
             }
@@ -1063,6 +1164,13 @@ pub fn commands() -> Vec<CommandSpec> {
                 if !gp.default_font.trim().is_empty() {
                     layer.params.insert("font".into(), Param::new(ParamValue::Text(gp.default_font.trim().into())));
                 }
+                // VixL: the saved look, or the last text's; a size or font given here still wins
+                for (id, v) in new_text_look(s) {
+                    layer.params.insert(id, Param::new(v));
+                }
+                if let Some(size) = f64_p(p, "size") {
+                    layer.params.insert("size".into(), Param::new(ParamValue::Float(size)));
+                }
                 for (k, id) in [("font", "font"), ("fontStyle", "font_style")] {
                     if let Some(v) = str_p(p, k) {
                         layer.params.insert(id.into(), Param::new(ParamValue::Text(v.into())));
@@ -1077,6 +1185,7 @@ pub fn commands() -> Vec<CommandSpec> {
                         (new_graphic_clip(s, "graphics.newText", layer, &name, p)?, 0)
                     }
                 };
+                note_last_text(s, clip, layer_i);
                 Ok(json!({"clip": clip.0, "layer": layer_i}))
             },
         ),
@@ -1141,7 +1250,7 @@ pub fn commands() -> Vec<CommandSpec> {
             "Set Graphic Properties",
             &[],
             None,
-            r##"{"clip":id?,"clips":[id]? (instead of `clip`: the same props on that layer of each listed graphic clip, as one undo step),"layer":n|name?,"props":{"font":"Inter","font_style":"Bold","size":120,"align":"center","tracking":50,"leading":0,"fill_color":"#ffcc00","stroke":true,"stroke_width":6,"background":true,"shadow":true,"position":[x,y],"scale":100,"rotation":0,"opacity":100,…},"time":ticks? (timeline time, default the playhead: a property that is already animated gets or changes a keyframe there, any other changes its fixed value),"keyframe":bool? (true: every property in `props` gets a keyframe at `time` and becomes animated; the result lists each one's keyframe count),"merge":bool?,"begin":bool?}"##,
+            r##"{"clip":id?,"clips":[id]? (instead of `clip`: the same props on that layer of each listed graphic clip, as one undo step),"layer":n|name?,"layers":[n]? (instead of `layer`: these layers of the one clip, as one undo step),"by":{"size":10,"position":[dx,dy],…}? (number and point properties changed by these amounts, each layer from its own value),"props":{"font":"Inter","font_style":"Bold","size":120,"align":"center","tracking":50,"leading":0,"fill_color":"#ffcc00","stroke":true,"stroke_width":6,"background":true,"shadow":true,"position":[x,y],"scale":100,"rotation":0,"opacity":100,…},"time":ticks? (timeline time, default the playhead: a property that is already animated gets or changes a keyframe there, any other changes its fixed value),"keyframe":bool? (true: every property in `props` gets a keyframe at `time` and becomes animated; the result lists each one's keyframe count),"merge":bool?,"begin":bool?}"##,
             has_graphic,
             |s, p| {
                 // `clips`: several selected text clips take a property change together (#4625)
@@ -1157,8 +1266,27 @@ pub fn commands() -> Vec<CommandSpec> {
                 } else {
                     vec![target_clip(s, p).ok_or_else(|| bad("graphics.set", "no graphic clip"))?]
                 };
-                let targets = clips.iter().map(|&c| layer_effect_index(s, c, p).map(|(_, ei)| (c, ei))).collect::<Result<Vec<_>>>()?;
-                let props = p.get("props").and_then(Value::as_object).ok_or_else(|| bad("graphics.set", "need `props`"))?.clone();
+                // VixL: `layers`: several layers of one graphic take the change together
+                let targets = match p.get("layers").and_then(Value::as_array).filter(|_| clips.len() == 1) {
+                    Some(layers) => {
+                        let clip = clips[0];
+                        let idx = s.active_sequence().and_then(|q| q.find_item(clip)).map(|(_, it)| layer_indices(&it.effects)).unwrap_or_default();
+                        let mut seen = std::collections::HashSet::new();
+                        layers
+                            .iter()
+                            .filter_map(Value::as_u64)
+                            .filter(|l| seen.insert(*l))
+                            .map(|l| idx.get(l as usize).map(|ei| (clip, *ei)).ok_or_else(|| bad("graphics.set", format!("no layer {l}"))))
+                            .collect::<Result<Vec<_>>>()?
+                    }
+                    None => clips.iter().map(|&c| layer_effect_index(s, c, p).map(|(_, ei)| (c, ei))).collect::<Result<Vec<_>>>()?,
+                };
+                let by = p.get("by").and_then(Value::as_object).cloned().unwrap_or_default();
+                let props = match p.get("props").and_then(Value::as_object) {
+                    Some(props) => props.clone(),
+                    None if !by.is_empty() => serde_json::Map::new(),
+                    None => return Err(bad("graphics.set", "need `props`")),
+                };
                 let tl = time_p(s, p, "").unwrap_or_else(|| s.playhead());
                 // `merge`: a drag of a property is one undo step; `begin` starts a new one (#201)
                 let key = targets.iter().map(|(c, ei)| format!("{}:{ei}", c.0)).collect::<Vec<_>>().join(",");
@@ -1167,7 +1295,16 @@ pub fn commands() -> Vec<CommandSpec> {
                     s.history.merge_key = None;
                 }
                 let keyframe = bool_p(p, "keyframe").unwrap_or(false);
-                let counts = set_props_on(s, &targets, &props, tl, "Change Graphic Property", merge.as_deref(), keyframe)?;
+                // VixL: `by` changes each layer from its own value by the same amount
+                let each: Vec<_> = targets
+                    .iter()
+                    .map(|&(c, ei)| {
+                        let mut all = props.clone();
+                        all.extend(values_by(s, c, ei, &by, tl));
+                        (c, ei, all)
+                    })
+                    .collect();
+                let counts = set_props_each(s, &each, tl, ("Change Graphic Property", merge.as_deref()), keyframe)?;
                 // unchanged for a call without `keyframe`: nothing to report
                 if keyframe {
                     Ok(json!({"keyframes": counts.into_iter().map(|(k, n)| (k, json!(n))).collect::<serde_json::Map<_, _>>()}))
@@ -1213,7 +1350,42 @@ pub fn commands() -> Vec<CommandSpec> {
             let layers: Vec<usize> =
                 p.get("layers").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_u64).map(|v| v as usize).collect()).unwrap_or_default();
             s.state.selection = vec![clip];
+            if let Some(l) = layers.first() {
+                note_last_text(s, clip, *l);
+            }
             s.state.graphic_layers = layers;
+            Ok(Value::Null)
+        }),
+        spec(
+            "graphics.saveTextStyle",
+            "Save as Default Look for New Text",
+            &[],
+            None,
+            r#"{"clip":id?,"layer":n?} (a text layer; by default the selected one)"#,
+            has_graphic,
+            |s, p| {
+                const CMD: &str = "graphics.saveTextStyle";
+                let layer = match (target_clip(s, p), u64_p(p, "layer")) {
+                    (Some(c), Some(l)) => s
+                        .active_sequence()
+                        .and_then(|q| q.find_item(c))
+                        .and_then(|(_, it)| layer_indices(&it.effects).get(l as usize).map(|i| it.effects[*i].clone())),
+                    _ => selected_text_layer(s).map(|(_, e)| e),
+                };
+                let layer = layer.filter(|e| e.effect == graphic::TEXT_LAYER).ok_or_else(|| bad(CMD, "select a text layer"))?;
+                let mut prefs = s.prefs.clone();
+                prefs.graphics.new_text_style = text_look(&layer);
+                let n = prefs.graphics.new_text_style.len();
+                s.set_prefs(prefs).map_err(|e| EngineError::Other(format!("saving preferences: {e}")))?;
+                Ok(json!({"saved": n}))
+            },
+        ),
+        spec("graphics.clearTextStyle", "Clear Default Look for New Text", &[], None, "{}", has_seq, |s, _| {
+            if !s.prefs.graphics.new_text_style.is_empty() {
+                let mut prefs = s.prefs.clone();
+                prefs.graphics.new_text_style.clear();
+                s.set_prefs(prefs).map_err(|e| EngineError::Other(format!("saving preferences: {e}")))?;
+            }
             Ok(Value::Null)
         }),
         spec("graphics.deleteLayer", "Delete Graphic Layer", &[], None, r#"{"clip":id?,"layer":n?}"#, has_graphic, |s, p| {

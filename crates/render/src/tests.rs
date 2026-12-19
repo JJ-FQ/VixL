@@ -263,6 +263,72 @@ fn push_plan_preserves_reference_track_order_and_reverse() {
     }
 }
 
+/// Cross Dissolve into a clip that is not fully opaque: a clip split in two with the second half at
+/// 30 % opacity faded in steps in the reference renderer, but the planned (GPU) frame kept the
+/// outgoing half at full strength under the incoming one until the transition ended and then lost
+/// it in one frame. The planned frame matches the reference, also over a lower track, with either
+/// side partly transparent, reversed, and fading to nothing.
+#[test]
+fn cross_dissolve_plan_fades_a_partly_transparent_side_as_the_reference_does() {
+    let (mut p, red, ocean, seq, map) = setup();
+    let rate = FrameRate::FPS_24;
+    // the split: the same footage, the second half starting in the source where the first ends
+    let a = place(&mut p, seq, 1, red, 0, 24);
+    let second = p.make_track_item(red, TrackKind::Video, rate.tick_of(24), TimeRange::new(rate.tick_of(24), rate.tick_of(24)), rate).unwrap();
+    let b = second.id;
+    {
+        let s = p.sequence_mut(seq).unwrap();
+        s.video_tracks[1].items.push(second);
+        s.video_tracks[1].sort();
+        s.video_tracks[1].transitions.push(filmcraft_project::Transition {
+            id: filmcraft_project::TransitionId(997),
+            effect: filmcraft_project::find_effect("cross_dissolve").unwrap().instance(),
+            start: rate.tick_of(18),
+            duration: rate.tick_of(12),
+            from: Some(a),
+            to: Some(b),
+            align: Default::default(),
+            reverse: false,
+        });
+    }
+    let set_opacity = |p: &mut Project, clip, v: f64| {
+        let (_, it) = p.sequence_mut(seq).unwrap().find_item_mut(clip).unwrap();
+        it.effect_mut("opacity").unwrap().param_mut("opacity").unwrap().value = ParamValue::Float(v);
+    };
+    let planned = |p: &Project, f: i64| plan::execute_cpu(&plan::plan_frame(p, seq, rate.tick_of(f), RenderOptions::default(), plan::DeviceCaps::ALL, &map));
+    let diff = |x: &Image, y: &Image| x.px.iter().zip(&y.px).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+
+    // the reported case: nothing below, the incoming half at 30 %. Each frame of the dissolve
+    // moves the picture a step of the 70 % it loses, never all of it at once.
+    set_opacity(&mut p, b, 30.0);
+    let frames: Vec<Image> = (16..=32).map(|f| planned(&p, f)).collect();
+    let step = 0.7 / 12.0;
+    for (f, pair) in (16..).zip(frames.windows(2)) {
+        let d = diff(&pair[0], &pair[1]);
+        assert!(d < step * 1.5, "frame {f} → {}: the picture jumped by {d}, a dissolve step is {step}", f + 1);
+    }
+    assert!(diff(&frames[0], &frames[16]) > 0.6, "and it did fade from full to 30 %");
+
+    // with a lower track, either side partly transparent, reversed, and fading to nothing
+    place(&mut p, seq, 0, ocean, 0, 48);
+    for (op_a, op_b) in [(100.0, 30.0), (30.0, 100.0), (60.0, 45.0)] {
+        set_opacity(&mut p, a, op_a);
+        set_opacity(&mut p, b, op_b);
+        for reverse in [false, true] {
+            for missing in [false, true] {
+                let tr = &mut p.sequence_mut(seq).unwrap().video_tracks[1].transitions[0];
+                tr.reverse = reverse;
+                tr.to = if missing { None } else { Some(b) };
+                for f in [18, 21, 24, 29] {
+                    let reference = render_sequence(&p, seq, rate.tick_of(f), RenderOptions::default(), &map);
+                    let d = diff(&planned(&p, f), &reference);
+                    assert!(d < 1e-3, "A {op_a} %, B {op_b} %, reverse {reverse}, missing {missing}, frame {f}: {d}");
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn morph_cut_frames_render_on_the_cpu_with_the_morph() {
     // the GPU compositor can only cross-fade layers: a Morph Cut frame is planned whole on the

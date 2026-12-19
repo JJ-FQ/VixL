@@ -109,6 +109,7 @@ impl FilmcraftApp {
             pending_timeline_drop: None,
             clip_mismatch: None,
             file_drag_hover: None,
+            file_drag_paths: Vec::new(),
             window_files: Vec::new(),
             native_timeline_drops: VecDeque::new(),
             timeline_view_last: None,

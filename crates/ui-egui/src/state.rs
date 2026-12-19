@@ -456,6 +456,21 @@ pub struct GfxStackUi {
     pub new_preset: Option<String>,
 }
 
+/// VixL: what Effect Controls' keyframe area shows of clip `clip`: from `from` to `to`, fractions
+/// of the clip's duration (0 to 1 is all of it).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EffectControlsView {
+    pub clip: u64,
+    pub from: f64,
+    pub to: f64,
+}
+
+impl Default for EffectControlsView {
+    fn default() -> Self {
+        Self { clip: 0, from: 0.0, to: 1.0 }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct UiState {
     #[serde(default)]
@@ -497,6 +512,10 @@ pub struct UiState {
     /// share of the panel). Dragging the divider sets it (#643).
     #[serde(default)]
     pub effect_controls_split: f32,
+    /// VixL: the stretch of the selected clip that Effect Controls' keyframe area shows, set by
+    /// the zoom bar under it. Not kept between runs; another clip starts with all of it in view.
+    #[serde(skip)]
+    pub effect_controls_view: EffectControlsView,
     pub show_menu_bar: bool,
     /// The header bar (Home, Import, Edit, Export, workspaces). An app that embeds FilmCraft can hide it.
     #[serde(default = "shown")]
@@ -1061,6 +1080,7 @@ impl Default for UiState {
             lumetri_grid_folder: None,
             collapsed_fx: vec![],
             effect_controls_split: 0.0,
+            effect_controls_view: EffectControlsView::default(),
             show_menu_bar: true,
             show_header: true,
             show_status_bar: true,

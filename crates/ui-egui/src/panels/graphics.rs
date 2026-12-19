@@ -113,6 +113,60 @@ pub fn graphic_selected(app: &FilmcraftApp) -> bool {
     selected_graphic(app).is_some()
 }
 
+/// VixL: Copy, Cut and Paste while the Essential Graphics panel has the keyboard (and no text is
+/// being typed) act on its layer list, not on the graphic clip: the selected layers, groups and
+/// effects go to the layer clipboard (`graphics.copyEntries`, `graphics.cutEntries`), and Paste
+/// puts copies of them in front of the selected row (`graphics.pasteEntries`), selected. None when
+/// the command is not for the layer list (nothing selected there, nothing copied from it).
+pub(crate) fn layer_clipboard(app: &mut FilmcraftApp, ctx: &egui::Context, id: &str, params: &Value) -> Option<Result<Value, String>> {
+    let cmd = match id {
+        "edit.copy" => "graphics.copyEntries",
+        "edit.cut" => "graphics.cutEntries",
+        "edit.paste" => "graphics.pasteEntries",
+        _ => return None,
+    };
+    if app.ui.focused != crate::dock::PanelKind::EssentialGraphics
+        || ctx.text_edit_focused()
+        || app.ui.gfx_edit.is_some()
+        || params.as_object().is_some_and(|m| !m.is_empty())
+    {
+        return None;
+    }
+    let (clip, it) = selected_graphic(app)?;
+    let mut p = json!({"clip": clip.0});
+    if cmd == "graphics.pasteEntries" {
+        if app.session.state.graphic_clipboard.is_empty() {
+            return None;
+        }
+        if let Some(e) = stack_list::current_entry(app, clip, &it) {
+            p["above"] = json!(e);
+        }
+    } else {
+        let entries = stack_list::selected_entries(app, clip, &it);
+        if entries.is_empty() {
+            return None;
+        }
+        p["entries"] = json!(entries);
+    }
+    let r = app.session.execute(cmd, p).map_err(|e| e.to_string());
+    if let Ok(v) = &r
+        && cmd != "graphics.copyEntries"
+    {
+        // the list's own selection (groups and effects) by index is stale: the pasted groups and
+        // effects are selected instead (the pasted layers are selected in the engine)
+        let effects = app.session.active_sequence().and_then(|q| q.find_item(clip)).map(|(_, it)| it.effects.clone()).unwrap_or_default();
+        let rows: Vec<usize> = v["entries"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|e| e.as_u64().map(|e| e as usize))
+            .filter(|e| effects.get(*e).is_some_and(|x| !graphic::is_layer(x)))
+            .collect();
+        app.ui.gfx_stack.rows = (clip.0, rows);
+    }
+    Some(r)
+}
+
 #[cfg(test)]
 mod ime_byte_delete_tests {
     use super::{

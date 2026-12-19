@@ -234,6 +234,13 @@ pub struct GraphicsPrefs {
     pub caption_font: String,
     pub caption_monospace_only: bool,
     pub cea708_wide: bool,
+    /// VixL: "New text takes the look of the last text": a new text (a layer or a graphic clip)
+    /// starts with the font, size, fill, strokes, background and shadow of the text layer selected,
+    /// else the one last created or selected, unless a look is saved in `new_text_style`.
+    pub new_text_uses_last_look: bool,
+    /// VixL: the look saved with "Save as Default Look for New Text" (`graphics.saveTextStyle`):
+    /// text and appearance properties by id, which every new text then starts with. Empty: none.
+    pub new_text_style: std::collections::BTreeMap<String, filmcraft_project::ParamValue>,
 }
 
 impl Default for GraphicsPrefs {
@@ -256,6 +263,8 @@ impl Default for GraphicsPrefs {
             caption_font: "JetBrains Mono".into(),
             caption_monospace_only: true,
             cea708_wide: false,
+            new_text_uses_last_look: true,
+            new_text_style: Default::default(),
         }
     }
 }
@@ -352,7 +361,8 @@ pub struct TimelinePrefs {
     pub still_image_unit: String,
     /// "Timeline Playback Auto-Scrolling": `noScroll` | `pageScroll` | `smoothScroll`.
     pub auto_scroll: String,
-    /// "Timeline Mouse Scrolling": `vertical` | `horizontal`.
+    /// "Timeline Mouse Scrolling": `vertical` | `horizontal`. VixL defaults to `horizontal`: the
+    /// wheel moves the Timeline sideways and Ctrl (Cmd) + wheel moves the tracks up and down.
     pub mouse_scrolling: String,
     /// Default Audio Tracks per media type: `useFile` | `mono` | `stereo` | `5.1` | `adaptive`.
     pub mono_media_tracks: String,
@@ -385,7 +395,7 @@ impl Default for TimelinePrefs {
             still_image_duration: 5.0,
             still_image_unit: "seconds".into(),
             auto_scroll: "pageScroll".into(),
-            mouse_scrolling: "vertical".into(),
+            mouse_scrolling: "horizontal".into(),
             mono_media_tracks: "useFile".into(),
             stereo_media_tracks: "useFile".into(),
             surround_media_tracks: "useFile".into(),

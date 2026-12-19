@@ -387,6 +387,20 @@ impl EffectSel {
     }
 }
 
+/// VixL: where the effect at index `i` of a clip is once `effects.move` has moved the effect at
+/// `from` to `to` (the moved one is at `to`; the ones it passed shift by one towards `from`).
+pub fn effect_index_after_move(i: usize, from: usize, to: usize) -> usize {
+    if i == from {
+        to
+    } else if from < i && i <= to {
+        i - 1
+    } else if to <= i && i < from {
+        i + 1
+    } else {
+        i
+    }
+}
+
 /// Editing state that commands depend on (not project data, but headless-relevant).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct EditorState {
@@ -504,6 +518,14 @@ pub struct EditorState {
     /// ([`crate::clip_transfer`]); None after a Copy here.
     #[serde(skip)]
     pub clipboard_source: Option<u64>,
+    /// VixL: the layers, groups and effects copied from a graphic's layer list
+    /// (`graphics.copyEntries`), each group with what is in it, in list order.
+    #[serde(skip)]
+    pub graphic_clipboard: Vec<filmcraft_project::EffectInstance>,
+    /// VixL: the text layer last created or selected (clip, layer uid), whose look a new text
+    /// takes (see `GraphicsPrefs::new_text_uses_last_look`).
+    #[serde(skip)]
+    pub last_text: Option<(ClipId, u64)>,
     /// The last Edit ▸ Find… (Find Next continues it).
     #[serde(default)]
     pub find: Option<project_tools::FindState>,

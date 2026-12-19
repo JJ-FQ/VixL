@@ -4,15 +4,27 @@ use crate::widgets::ZoomThumbPart;
 
 /// The narrowest the zoom scroll bar's thumb gets: room for its two handles and a part between
 /// them to grab.
-const MIN_THUMB_W: f32 = 34.0;
+const MIN_THUMB_W: f32 = 44.0;
+
+/// VixL: the stretch of time the zoom scroll bar stands for (seconds): the sequence and a little
+/// room after it (a tenth of it, 2 s to 60 s), or as far as the view reaches past that. The view
+/// can still go ten minutes past the end ([`timeline_extent`], by the wheel or the keys), but a bar
+/// standing for those ten minutes left a short sequence a sliver of it: the thumb at its narrowest
+/// whatever was in view, and a handle drag zooming in big jumps.
+pub fn zoom_bar_extent(seq_seconds: f64, scroll: f64, vis: f64) -> f64 {
+    let seq = if seq_seconds.is_finite() { seq_seconds.max(0.0) } else { 0.0 };
+    let room = (seq * 0.1).clamp(2.0, 60.0);
+    let reach = if (scroll + vis).is_finite() { scroll + vis } else { 0.0 };
+    (seq + room).max(reach).min(timeline_extent(seq).max(vis))
+}
 
 /// Where the zoom scroll bar's thumb is: (left edge, width, seconds of scroll per point of thumb
-/// travel). The thumb is as wide as the share of the Timeline in view (never narrower than
-/// [`MIN_THUMB_W`]) and its travel covers the whole scroll range, so it reaches both ends of the
-/// bar and moves with the pointer when dragged.
+/// travel). The thumb is as wide as the share of [`zoom_bar_extent`] in view (never narrower than
+/// [`MIN_THUMB_W`]) and its travel covers that extent, so it reaches both ends of the bar and moves
+/// with the pointer when dragged.
 fn zoom_thumb(bar: Rect, seq_seconds: f64, scroll: f64, pps: f64) -> (f32, f32, f64) {
     let vis = bar.width() as f64 / pps.max(1e-9);
-    let total = timeline_extent(seq_seconds).max(vis);
+    let total = zoom_bar_extent(seq_seconds, scroll, vis).max(vis);
     let w = ((vis / total) as f32 * bar.width()).clamp(MIN_THUMB_W.min(bar.width()), bar.width());
     let travel = (bar.width() - w).max(0.0);
     let range = (total - vis).max(0.0);
@@ -27,7 +39,7 @@ pub(super) fn zoom_scrollbar(app: &mut FilmcraftApp, ui: &mut egui::Ui, bar: Rec
     p.rect_filled(bar, bar.height() / 2.0, t.separator);
     let v = &mut app.ui.timeline;
     let vis = bar.width() as f64 / v.pps;
-    let total = timeline_extent(seq_seconds).max(vis);
+    let total = zoom_bar_extent(seq_seconds, v.scroll, vis).max(vis);
     let (left, w, per_point) = zoom_thumb(bar, seq_seconds, v.scroll, v.pps);
     let thumb = Rect::from_min_max(pos2(left, bar.min.y), pos2(left + w, bar.max.y));
     let hover = ui.rect_contains_pointer(thumb);

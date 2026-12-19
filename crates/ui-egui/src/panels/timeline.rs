@@ -54,6 +54,7 @@ pub use layout::{Layout, Row, max_scroll, min_pps, scroll_to_reveal, timeline_ex
 pub(crate) use menus::{CLIP_MENU, EDIT_POINT_TYPES};
 use ruler::draw_top;
 pub use ruler::ruler_steps;
+pub use scrollbars::zoom_bar_extent;
 use scrollbars::{track_zoom_scrollbar, zoom_scrollbar};
 pub use snap::{hit_json, locate};
 pub(super) use snap::{snap, snap_caption};

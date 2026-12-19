@@ -15,9 +15,16 @@
 //!   effect.
 //! - `graphics.arrangeEntry {"clip"?, "entry":n, "to":"forward|backward|front|back"}`: one step
 //!   or all the way among the entries of its group.
+//! - `graphics.copyEntries {"clip"?, "entries":[n]?}` (VixL): copy entries (a group with its
+//!   members; by default the selected layers) to the layer clipboard; `graphics.cutEntries` also
+//!   removes them, as one undo step. Replies `{"copied"}`, how many entries the clipboard holds.
+//! - `graphics.pasteEntries {"clip"?, "above":n?}` (VixL): copies of the layer clipboard's entries
+//!   (new layers and groups, keeping their properties and keyframes) in front of entry `above`, in
+//!   its group, or at the front of the top level; they become the selected layers. Replies
+//!   `{"entries":[n]}`, the pasted entries that are not inside another pasted group.
 
 use filmcraft_project::graphic::{ensure_layer_uids, layer_indices};
-use filmcraft_project::graphic_stack::{self as stack, children, group_uid, in_stack, is_group, parents, set_group, subtree};
+use filmcraft_project::graphic_stack::{self as stack, children, group_of, group_uid, in_stack, is_group, parents, set_group, subtree};
 use filmcraft_project::{ClipId, EffectInstance};
 use serde_json::{Value, json};
 
@@ -283,6 +290,134 @@ fn arrange_entry(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"moved": true}))
 }
 
+/// The entries `entries` of a stack with everything in them (no entry twice), in list order.
+fn with_members(effects: &[EffectInstance], entries: &[usize]) -> Vec<usize> {
+    let pr = parents(effects);
+    let mut all: Vec<usize> = entries.iter().flat_map(|i| subtree(effects, &pr, *i)).collect();
+    all.sort_unstable();
+    all.dedup();
+    all
+}
+
+/// The entries a copy or cut takes: `entries`, else the selected layers of `clip`.
+fn copied_entries(s: &Session, p: &Value, clip: ClipId, effects: &[EffectInstance], cmd: &str) -> Result<Vec<usize>> {
+    let entries: Vec<usize> = match p.get("entries").and_then(Value::as_array) {
+        Some(a) => a
+            .iter()
+            .map(|v| {
+                v.as_u64()
+                    .and_then(|i| usize::try_from(i).ok())
+                    .filter(|i| effects.get(*i).is_some_and(in_stack))
+                    .ok_or_else(|| bad(cmd, format!("{v} is not a layer, group or effect of the graphic")))
+            })
+            .collect::<Result<_>>()?,
+        None if s.state.selection.contains(&clip) => {
+            let idx = layer_indices(effects);
+            s.state.graphic_layers.iter().filter_map(|l| idx.get(*l).copied()).collect()
+        }
+        None => Vec::new(),
+    };
+    if entries.is_empty() {
+        return Err(bad(cmd, "select the layers, groups or effects to copy"));
+    }
+    Ok(with_members(effects, &entries))
+}
+
+fn copy_entries(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "graphics.copyEntries";
+    let clip = target_clip(s, p).ok_or_else(|| bad(CMD, "no graphic clip"))?;
+    let effects = clip_effects(s, clip)?;
+    let entries = copied_entries(s, p, clip, &effects, CMD)?;
+    s.state.graphic_clipboard = entries.iter().map(|i| effects[*i].clone()).collect();
+    Ok(json!({"copied": entries.len()}))
+}
+
+fn cut_entries(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "graphics.cutEntries";
+    let clip = target_clip(s, p).ok_or_else(|| bad(CMD, "no graphic clip"))?;
+    let effects = clip_effects(s, clip)?;
+    let entries = copied_entries(s, p, clip, &effects, CMD)?;
+    s.state.graphic_clipboard = entries.iter().map(|i| effects[*i].clone()).collect();
+    edit_stack(s, clip, "Cut Layers", |fx| {
+        let mut i = 0;
+        fx.retain(|_| {
+            i += 1;
+            !entries.contains(&(i - 1))
+        });
+        Ok(())
+    })?;
+    if s.state.selection.contains(&clip) {
+        s.state.graphic_layers.clear();
+    }
+    if s.state.selected_effect.as_ref().is_some_and(|e| e.clip == clip) {
+        s.state.selected_effect = None;
+    }
+    Ok(json!({"copied": entries.len()}))
+}
+
+/// Copies of `copied` (a layer clipboard) put into the stack `fx`, in front of entry `above` (in
+/// its group) or at the front of the top level: the layers and groups get new uids, each copied
+/// member stays in its copied group, and the rest go in the group they are pasted into. Returns the
+/// pasted entries' uids, and those of the ones not inside another pasted group.
+fn paste_into(fx: &mut Vec<EffectInstance>, copied: &[EffectInstance], above: Option<usize>) -> (Vec<u64>, Vec<u64>) {
+    let moved = stack::place_unplaced(fx);
+    let above = above.and_then(|a| moved.get(a).copied()).filter(|a| fx.get(*a).is_some_and(in_stack));
+    let pr = parents(fx);
+    let parent = above.map_or(0, |a| parent_uid(fx, &pr, a));
+    let at = match above {
+        Some(a) => a + 1,
+        None => fx.iter().rposition(in_stack).map_or(fx.len(), |i| i + 1),
+    };
+    let mut next = fx.iter().chain(copied).filter_map(|e| e.layer.as_ref()).map(|x| x.uid).max().unwrap_or(0);
+    // old uid → new uid, for the copied layers and groups
+    let mut uids = std::collections::BTreeMap::new();
+    for e in copied.iter().filter(|e| stack::is_graphic_part(e)) {
+        if let Some(uid) = e.layer.as_ref().map(|x| x.uid).filter(|u| *u != 0) {
+            next += 1;
+            uids.insert(uid, next);
+        }
+    }
+    let (mut pasted, mut roots) = (Vec::new(), Vec::new());
+    let mut copies: Vec<EffectInstance> = Vec::with_capacity(copied.len());
+    for e in copied {
+        let mut c = e.clone();
+        let inner = uids.get(&group_of(e)).copied().filter(|_| copied.iter().any(|g| is_group(g) && group_uid(g) == group_of(e)));
+        set_group(&mut c, inner.unwrap_or(parent));
+        if let Some(x) = c.layer.as_mut()
+            && let Some(new) = uids.get(&x.uid).filter(|_| stack::is_graphic_part(e))
+        {
+            x.uid = *new;
+            pasted.push(*new);
+            if inner.is_none() {
+                roots.push(*new);
+            }
+        }
+        copies.push(c);
+    }
+    let at = at.min(fx.len());
+    fx.splice(at..at, copies);
+    stack::normalize(fx);
+    (pasted, roots)
+}
+
+fn paste_entries(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "graphics.pasteEntries";
+    let clip = target_clip(s, p).ok_or_else(|| bad(CMD, "no graphic clip"))?;
+    if s.state.graphic_clipboard.is_empty() {
+        return Err(bad(CMD, "copy layers, groups or effects of a graphic first"));
+    }
+    let effects = clip_effects(s, clip)?;
+    let above = if p.get("above").is_some() { Some(entry_p(&effects, p, "above", CMD)?) } else { None };
+    let copied = s.state.graphic_clipboard.clone();
+    let (pasted, roots) = edit_stack(s, clip, "Paste Layers", |fx| Ok(paste_into(fx, &copied, above)))?;
+    let after = clip_effects(s, clip)?;
+    if s.state.selection.contains(&clip) {
+        s.state.graphic_layers = layers_of(&after, &pasted);
+    }
+    let entries: Vec<usize> = after.iter().enumerate().filter(|(_, e)| roots.contains(&e.layer.as_ref().map_or(0, |x| x.uid))).map(|(i, _)| i).collect();
+    Ok(json!({"clip": clip.0, "entries": entries}))
+}
+
 fn spec(id: &'static str, label: &'static str, params: &'static str, run: fn(&mut Session, &Value) -> Result<Value>) -> CommandSpec {
     CommandSpec { id, label, menu: &[], shortcut: None, params, enabled: crate::commands::has_seq, run, journal: true, named: NamedKeys::NONE }
 }
@@ -294,6 +429,9 @@ pub(crate) fn commands() -> Vec<CommandSpec> {
         spec("graphics.moveEntry", "Move Layer", r#"{"clip":id?,"entry":n,"above":n?,"below":n?,"into":n?}"#, move_entry),
         spec("graphics.deleteEntry", "Delete Layer", r#"{"clip":id?,"entry":n}"#, delete_entry),
         spec("graphics.arrangeEntry", "Arrange Layer", r#"{"clip":id?,"entry":n,"to":"forward|backward|front|back"}"#, arrange_entry),
+        spec("graphics.copyEntries", "Copy Layers", r#"{"clip":id?,"entries":[n]?}"#, copy_entries),
+        spec("graphics.cutEntries", "Cut Layers", r#"{"clip":id?,"entries":[n]?}"#, cut_entries),
+        spec("graphics.pasteEntries", "Paste Layers", r#"{"clip":id?,"above":n?}"#, paste_entries),
     ]
 }
 
@@ -389,5 +527,50 @@ mod tests {
         assert!(listing(&s, clip).is_empty());
         s.undo();
         assert_eq!(listing(&s, clip).len(), 5);
+    }
+
+    /// VixL: copying a group in the layer list and pasting it pastes a new group with copies of
+    /// its layers, in front of the selected entry, not the whole graphic; the copies are new layers
+    /// (their own uids), selected, one undo step; a layer copied from one graphic pastes into
+    /// another; Cut removes what it copies.
+    #[test]
+    fn copied_layers_and_groups_paste_as_new_entries_of_the_graphic() {
+        let (mut s, clip) = fixture();
+        s.execute("graphics.group", json!({"clip": clip.0, "entries": [entry(&s, clip, "ONE"), entry(&s, clip, "TWO")]})).unwrap();
+        let before = listing(&s, clip);
+        let clips_before: usize = s.active_sequence().unwrap().video_tracks.iter().map(|t| t.items.len()).sum();
+        assert!(s.execute("graphics.copyEntries", json!({"clip": clip.0, "entries": []})).is_err(), "nothing to copy");
+        let r = s.execute("graphics.copyEntries", json!({"clip": clip.0, "entries": [entry(&s, clip, "Group 01")]})).unwrap();
+        assert_eq!(r["copied"], 3, "the group and its two layers");
+        assert_eq!(listing(&s, clip), before, "copying changes nothing");
+
+        let undo = s.history.undo.len();
+        let r = s.execute("graphics.pasteEntries", json!({"clip": clip.0, "above": entry(&s, clip, "THREE")})).unwrap();
+        assert_eq!(s.history.undo.len(), undo + 1, "one undo step");
+        let after = listing(&s, clip);
+        assert_eq!(after.len(), before.len() + 3);
+        let three = after.iter().position(|r| r.0 == "THREE").unwrap();
+        assert_eq!(&after[three - 3..three], [("Group 01".into(), 0), ("TWO".into(), 1), ("ONE".into(), 1)], "a copy of the group in front of THREE");
+        let clips_after: usize = s.active_sequence().unwrap().video_tracks.iter().map(|t| t.items.len()).sum();
+        assert_eq!(clips_after, clips_before, "no clip pasted on the Timeline");
+        let e = fx(&s, clip);
+        let uids: Vec<u64> = e.iter().filter(|x| stack::is_graphic_part(x)).filter_map(|x| x.layer.as_ref()).map(|x| x.uid).collect();
+        let mut unique = uids.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), uids.len(), "the copies are new layers and groups: {uids:?}");
+        assert_eq!(r["entries"].as_array().map(Vec::len), Some(1), "the pasted group");
+        assert!(is_group(&e[r["entries"][0].as_u64().unwrap() as usize]));
+        assert_eq!(s.state.graphic_layers.len(), 2, "the pasted layers are selected");
+        s.execute("edit.undo", json!({})).unwrap();
+        assert_eq!(listing(&s, clip), before);
+
+        // a layer cut from this graphic pastes into another one, at the front
+        let other = ClipId(s.execute("graphics.newText", json!({"text": "OTHER"})).unwrap()["clip"].as_u64().unwrap());
+        assert_ne!(other, clip);
+        s.execute("graphics.cutEntries", json!({"clip": clip.0, "entries": [entry(&s, clip, "THREE")]})).unwrap();
+        assert!(!listing(&s, clip).iter().any(|r| r.0 == "THREE"), "cut removes it");
+        s.execute("graphics.pasteEntries", json!({"clip": other.0})).unwrap();
+        assert_eq!(listing(&s, other), [("THREE".into(), 0), ("OTHER".into(), 0)]);
     }
 }

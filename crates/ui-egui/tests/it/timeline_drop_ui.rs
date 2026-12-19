@@ -348,3 +348,38 @@ fn a_floating_window_hidden_by_a_maximized_timeline_does_not_block_drops() {
     assert_eq!(point_on_row(&h, "timeline.track.V1.target"), at);
     assert!(hover_at(&mut h, at));
 }
+
+/// VixL: a file dragged over the Timeline from the OS previews what the drop places, as a Project
+/// item does: a box as long as the file, on the tracks it fills (a sound file's on an audio track,
+/// not on the video row under the pointer), and the drop then lands there at that length.
+#[test]
+fn a_hovering_sound_file_previews_its_length_on_an_audio_track() {
+    let mut h = harness();
+    let path = tone("hover_tone.wav");
+    let at = point_on_row(&h, "timeline.track.V1.target");
+    pointer_to(&mut h, at);
+    let find = |h: &Harness<'static, FilmcraftApp>, id: &str| h.state().auto.elements.iter().find(|e| e.id == id).map(|e| e.rect);
+    h.input_mut().hovered_files = vec![egui::HoveredFile { path: Some(path.clone()), mime: String::new() }];
+    // the file is read in the background: until then the preview is a placeholder
+    let mut audio = None;
+    for _ in 0..300 {
+        step(&mut h);
+        audio = find(&h, "timeline.dropPreview.A1");
+        if audio.is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let [x, _, w, _] = audio.expect("the sound file previews on audio track 1");
+    assert!(find(&h, "timeline.dropPreview.V1").is_none(), "a sound file fills no video track");
+    let half_second = h.state().ui.timeline.pps as f32 * 0.5;
+    assert!((w - half_second).abs() <= 2.0, "the box is as long as the 0.5 s file: {w} vs {half_second}");
+    assert!((x - at.x).abs() <= half_second, "and starts at the pointer: {x} vs {}", at.x);
+
+    h.input_mut().hovered_files.clear();
+    h.input_mut().dropped_files.push(std::sync::Arc::new(OsFile(path)));
+    step(&mut h);
+    h.input_mut().dropped_files.clear();
+    step(&mut h);
+    assert_eq!(clip_counts(&h), (0, 1), "the drop places the sound on an audio track: {}", h.state().ui.status);
+}

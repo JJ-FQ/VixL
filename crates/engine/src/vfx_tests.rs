@@ -242,3 +242,55 @@ fn transition_duration_is_clamped_to_what_the_cut_supports() {
         preview_transition(&s, &json!({"effect": "cross_dissolve", "clip": clips[1].0, "edge": "in", "frames": 5}), TrackKind::Video).unwrap_err().to_string();
     assert!(err.contains("no room for a transition"), "{err}");
 }
+
+/// VixL: `effects.move` changes the order the standard effects run in, as one undo step; the
+/// selected effect stays selected wherever it goes; fixed effects and indexes past the list refuse.
+#[test]
+fn effects_move_reorders_standard_effects() {
+    let mut s = demo();
+    let clip = first_v1_clip(&s);
+    for fx in ["gaussian_blur", "tint", "invert"] {
+        s.execute("effects.apply", json!({"clips": [clip], "effect": fx})).unwrap();
+    }
+    let order = |s: &Session| -> Vec<String> {
+        let (_, it) = s.active_sequence().unwrap().find_item(filmcraft_project::ClipId(clip)).unwrap();
+        it.effects
+            .iter()
+            .filter(|e| e.def().is_some_and(|d| !d.intrinsic))
+            .map(|e| e.effect.clone())
+            .filter(|id| ["gaussian_blur", "tint", "invert"].contains(&id.as_str()))
+            .collect()
+    };
+    let index = |s: &Session, id: &str| {
+        let (_, it) = s.active_sequence().unwrap().find_item(filmcraft_project::ClipId(clip)).unwrap();
+        it.effects.iter().position(|e| e.effect == id).unwrap()
+    };
+    assert_eq!(order(&s), ["gaussian_blur", "tint", "invert"]);
+    s.execute("effects.select", json!({"clip": clip, "effect": index(&s, "tint")})).unwrap();
+    let before = s.project.to_json();
+    // the last one to the top of the three, then the first one down past the next
+    s.execute("effects.move", json!({"clip": clip, "index": index(&s, "invert"), "to": index(&s, "gaussian_blur")})).unwrap();
+    assert_eq!(order(&s), ["invert", "gaussian_blur", "tint"]);
+    s.execute("effects.move", json!({"clip": clip, "index": index(&s, "invert"), "to": index(&s, "gaussian_blur")})).unwrap();
+    assert_eq!(order(&s), ["gaussian_blur", "invert", "tint"]);
+    let sel = s.state.selected_effect.clone().unwrap();
+    assert_eq!(sel.effect, "tint", "the selection followed its effect");
+    s.execute("edit.undo", json!({})).unwrap();
+    s.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(s.project.to_json(), before, "each move is one undo step");
+    // the fixed effects don't move, and nothing moves onto them or off the list
+    let motion = index(&s, "motion");
+    assert!(s.execute("effects.move", json!({"clip": clip, "index": motion, "to": index(&s, "tint")})).is_err());
+    assert!(s.execute("effects.move", json!({"clip": clip, "index": index(&s, "tint"), "to": motion})).is_err());
+    assert!(s.execute("effects.move", json!({"clip": clip, "index": index(&s, "tint"), "to": 999})).is_err());
+    assert_eq!(s.project.to_json(), before);
+    // and the index helper agrees with the move for every other effect
+    for (from, to) in [(1usize, 4usize), (4, 1), (2, 2)] {
+        let mut v: Vec<usize> = (0..6).collect();
+        let m = v.remove(from);
+        v.insert(to, m);
+        for (now, was) in v.iter().enumerate() {
+            assert_eq!(crate::effect_index_after_move(*was, from, to), now, "{from} → {to}");
+        }
+    }
+}

@@ -1,6 +1,12 @@
 use filmcraft_project::{EffectInstance, ParamValue};
 use wgpu::util::DeviceExt;
 
+/// Whether the transition stage draws transition `id` (the compositor draws any other on the CPU).
+pub(crate) fn on_gpu(id: &str) -> bool {
+    matches!(id, "push" | "cross_dissolve")
+}
+
+/// Push and Cross Dissolve between two isolated clip canvases.
 pub(crate) struct PushStage {
     pipeline: wgpu::RenderPipeline,
 }
@@ -51,7 +57,8 @@ impl PushStage {
         let blur = effect.f64_at("motion_blur", Default::default()) as f32;
         let blur = if blur.is_finite() { (blur / 100.0).clamp(0.0, 1.0) } else { 0.0 };
         let progress = if progress.is_finite() { progress.clamp(0.0, 1.0) } else { 0.0 };
-        let values = [size.0 as f32, size.1 as f32, progress, blur, direction as f32, 0.0, 0.0, 0.0];
+        let mode = if effect.effect == "cross_dissolve" { 1.0 } else { 0.0 };
+        let values = [size.0 as f32, size.1 as f32, progress, blur, direction as f32, mode, 0.0, 0.0];
         let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
         let uniform =
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("push-params"), contents: &bytes, usage: wgpu::BufferUsages::UNIFORM });

@@ -563,6 +563,66 @@ fn property_targets(app: &FilmcraftApp, clip: ClipId, it: &TrackItem, l: usize) 
     ids
 }
 
+/// VixL: Save as Default Look for New Text (`graphics.saveTextStyle`: the shown text's font, size,
+/// fill, strokes, background and shadow become what every new text starts with) and Clear Default
+/// Look (`graphics.clearTextStyle`, enabled while one is `saved`: new text then takes the look of
+/// the last text again). Only for a text layer.
+fn text_look_buttons(ui: &mut egui::Ui, saved: bool, cx: &mut Ctx<'_>) {
+    if cx.e.effect != graphic::TEXT_LAYER {
+        return;
+    }
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        ui.add_space(14.0);
+        let save = ui
+            .button(tl!("Save as Default Look for New Text"))
+            .on_hover_text(tl!("New text starts with this text's font, size, fill, strokes, background and shadow"));
+        cx.autos.push(("graphics.saveTextLook".into(), save.rect, "Save as Default Look for New Text".into()));
+        if save.clicked() {
+            cx.actions.push(("graphics.saveTextStyle".into(), json!({"clip": cx.clip.0, "layer": cx.layer})));
+        }
+        let clear = ui.add_enabled(saved, egui::Button::new(tl!("Clear Default Look")));
+        cx.autos.push(("graphics.clearTextLook".into(), clear.rect, "Clear Default Look".into()));
+        if clear.clicked() {
+            cx.actions.push(("graphics.clearTextStyle".into(), json!({})));
+        }
+    });
+}
+
+/// VixL: with several layers of the graphic selected (`layers`), a property change made on the
+/// layer shown (`l`, `e`) goes to all of them as one undo step: a number or a point by the amount
+/// it changed there, from each layer's own value, so their sizes and places keep their
+/// differences; anything else (a colour, a font, a switch) as set.
+fn to_selected_layers(actions: &mut [(String, Value)], e: &EffectInstance, l: usize, layers: &[usize], mt: Tick) {
+    if layers.len() < 2 || !layers.contains(&l) {
+        return;
+    }
+    for (_, p) in actions.iter_mut().filter(|(cmd, p)| cmd == "graphics.set" && p.get("layer") == Some(&json!(l))) {
+        let Some(props) = p.get("props").and_then(Value::as_object).cloned() else { continue };
+        let (mut by, mut rest) = (serde_json::Map::new(), serde_json::Map::new());
+        for (k, v) in props {
+            let step = match (pv(e, &k, mt), &v) {
+                (ParamValue::Float(a), Value::Number(n)) => n.as_f64().map(|n| json!(n - a)),
+                (ParamValue::Vec2(a), Value::Array(n)) if a.x.is_finite() && a.y.is_finite() => {
+                    n.first().and_then(Value::as_f64).zip(n.get(1).and_then(Value::as_f64)).map(|(x, y)| json!([x - a.x, y - a.y]))
+                }
+                _ => None,
+            };
+            match step {
+                Some(d) => by.insert(k, d),
+                None => rest.insert(k, v),
+            };
+        }
+        let Some(o) = p.as_object_mut() else { continue };
+        o.remove("layer");
+        o.insert("layers".into(), json!(layers));
+        o.insert("props".into(), Value::Object(rest));
+        if !by.is_empty() {
+            o.insert("by".into(), Value::Object(by));
+        }
+    }
+}
+
 pub fn properties(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     let t = app.tokens;
     let Some((clip, it)) = selected_graphic(app) else {
@@ -582,6 +642,14 @@ pub fn properties(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     let idx = layer_indices(&it.effects);
     let sel = app.session.state.graphic_layers.first().copied().filter(|l| *l < idx.len());
     let group = sel.map_or_else(Vec::new, |l| property_targets(app, clip, &it, l));
+    // VixL: every selected layer of this graphic, which a property change goes to (with several
+    // graphic clips selected, the change goes to the layer of each instead)
+    let selected_layers: Vec<usize> = {
+        let mut v: Vec<usize> = app.session.state.graphic_layers.iter().copied().filter(|l| *l < idx.len()).collect();
+        v.dedup();
+        v
+    };
+    let layer_targets: &[usize] = if group.len() > 1 { &[] } else { &selected_layers };
     let mut actions: Vec<(String, Value)> = Vec::new();
     let mut autos: Vec<(String, Rect, String)> = Vec::new();
     let mut bui = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(vec2(12.0, 6.0))).id_salt("gfx-props"));
@@ -814,6 +882,9 @@ pub fn properties(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
                 cx.number(ui, tl!("   Blur"), NumberField { id: "shadow_blur", speed: 0.5, range: (0.0, 1000.0), decimals: 0, unit: "" });
             }
         }
+        // VixL: this text's look as the one every new text starts with
+        text_look_buttons(ui, !app.session.prefs.graphics.new_text_style.is_empty(), &mut cx);
+        to_selected_layers(&mut cx.actions, e, l, layer_targets, mt);
         // a property change goes to the layer of every clip in the group (#4625); character styles
         // of a Type-tool selection stay on their own clip
         if group.len() > 1 {
@@ -844,8 +915,11 @@ pub fn properties(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
             p["begin"] = json!(begun != press);
             wrote = true;
         }
-        if let Err(e) = app.session.execute(&cmd, p) {
-            app.ui.status = e.to_string();
+        match app.session.execute(&cmd, p) {
+            Ok(_) if cmd == "graphics.saveTextStyle" => app.ui.status = tl!("New text will start with this look").to_string(),
+            Ok(_) if cmd == "graphics.clearTextStyle" => app.ui.status = tl!("New text will start with the look of the last text").to_string(),
+            Ok(_) => {}
+            Err(e) => app.ui.status = e.to_string(),
         }
     }
     if down && (wrote || begun.is_some()) {
@@ -920,6 +994,27 @@ mod tests {
     use filmcraft_project::graphic_design::{CharStyle, LayerExtra, apply_char_style};
 
     use super::*;
+
+    /// VixL: with two layers selected, a Font Size or Position change made on the shown layer goes
+    /// to both as the amount it changed by, and a colour as set; with one layer, as it was.
+    #[test]
+    fn a_change_with_several_layers_selected_goes_to_all_of_them_by_its_amount() {
+        let layer = graphic::new_text_layer("A", Vec2::new(300.0, 200.0), 100.0);
+        let change = || {
+            vec![("graphics.set".to_string(), json!({"clip": 1, "layer": 0, "props": {"size": 130.0, "position": [310.0, 190.0], "fill_color": "#ff0000"}}))]
+        };
+        let mut one = change();
+        to_selected_layers(&mut one, &layer, 0, &[0], Tick::ZERO);
+        assert_eq!(one, change(), "one layer: unchanged");
+        let mut both = change();
+        to_selected_layers(&mut both, &layer, 0, &[0, 2], Tick::ZERO);
+        let p = &both[0].1;
+        assert_eq!(p["layers"], json!([0, 2]));
+        assert!(p.get("layer").is_none());
+        assert_eq!(p["by"]["size"], json!(30.0), "the size by the amount it changed");
+        assert_eq!(p["by"]["position"], json!([10.0, -10.0]));
+        assert_eq!(p["props"], json!({"fill_color": "#ff0000"}), "the colour as set");
+    }
 
     /// With text selected, the Properties controls show the selected characters' own style, not the
     /// layer's (which an edit with a selection leaves unchanged), so the Fill colour and the RGB

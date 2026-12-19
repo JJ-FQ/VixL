@@ -392,6 +392,9 @@ pub struct FilmcraftApp {
     clip_mismatch: Option<(String, serde_json::Value)>,
     /// Files being dragged over a window from the OS (count, pointer, viewport): the Timeline previews where they would land.
     file_drag_hover: Option<(usize, egui::Pos2, egui::ViewportId)>,
+    /// VixL: the paths of the files in `file_drag_hover`, where the OS gives them while hovering:
+    /// the Timeline's preview reads their length and streams from them.
+    file_drag_paths: Vec<String>,
     /// Files dropped on the dock's floating windows last frame; the dock area reports them after
     /// the panels have drawn, so they are imported next frame.
     window_files: Vec<craft_ui::runtime::drag::OsFile>,

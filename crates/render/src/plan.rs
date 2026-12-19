@@ -415,8 +415,17 @@ fn push_tracks(sc: Scene, layers: &mut PlanStack) {
             let p = trn.progress(t) as f32;
             let a = trn.from.and_then(|id| tr.item(id)).filter(|i| i.enabled);
             let b = trn.to.and_then(|id| tr.item(id)).filter(|i| i.enabled);
+            // A Cross Dissolve between two clips mixes their pictures, as the reference renderer
+            // does. Drawing B over a full-strength A is the same only while B covers the whole
+            // frame opaquely: a B with lower opacity, an alpha channel or a smaller size kept A at
+            // full strength until the transition ended and then lost it in one frame.
+            let mixes = match trn.effect.effect.as_str() {
+                "push" => true,
+                "cross_dissolve" => a.is_some() && b.is_some(),
+                _ => false,
+            };
             match trn.effect.effect.as_str() {
-                "push" => {
+                _ if mixes => {
                     let mut inputs = [Vec::new(), Vec::new()];
                     for (slot, item) in inputs.iter_mut().zip([a, b]) {
                         if let Some(item) = item {
@@ -446,9 +455,9 @@ fn push_tracks(sc: Scene, layers: &mut PlanStack) {
                     }
                 }
                 _ => {
-                    // cross dissolve: A at full, B over it at p (premultiplied over == linear mix when A is opaque)
+                    // a cross dissolve from or to nothing: the one clip fades out or in
                     if let Some(it) = a {
-                        push_item(sc, it, 1.0 - if b.is_none() { p } else { 0.0 }, Some(Blend::Normal), layers);
+                        push_item(sc, it, 1.0 - p, Some(Blend::Normal), layers);
                     }
                     if let Some(it) = b {
                         push_item(sc, it, p, Some(Blend::Normal), layers);

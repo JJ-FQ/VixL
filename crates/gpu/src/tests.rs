@@ -259,12 +259,13 @@ fn gpu_push_matches_cpu_with_alpha_and_surrounding_blends() {
     assert_eq!(c.gpu_transitions, 4 * 3 * 6);
     assert_eq!(c.cpu_transitions, 0);
     eprintln!("Push 72 cases: worst p99 {}, mean {}", worst.0, worst.1);
+    // a transition without a GPU stage is drawn on the CPU
     let fallback = FramePlan::Composite {
         width: w,
         height: h,
         steps: vec![PlanStep::Transition {
             inputs: [vec![layer(0)], vec![layer(1)]],
-            effect: filmcraft_project::find_effect("cross_dissolve").unwrap().instance(),
+            effect: filmcraft_project::find_effect("film_dissolve").unwrap().instance(),
             progress: 0.37,
             scale: 1.0,
         }],

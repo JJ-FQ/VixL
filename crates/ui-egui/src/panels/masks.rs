@@ -39,7 +39,7 @@ pub(crate) fn effect_rows(
     e: &EffectInstance,
     mt: Tick,
     actions: &mut Vec<(String, Value)>,
-    lane: &Rect,
+    lane: &crate::panels::effect_controls::Lane,
     lx: &dyn Fn(Tick) -> f32,
     it: &TrackItem,
     keys: &mut crate::panels::effect_controls::Interaction,
@@ -47,7 +47,7 @@ pub(crate) fn effect_rows(
     let t = app.tokens;
     // creation tools: ellipse, 4-point polygon, free-draw Bézier
     let (r, _) = ui.allocate_exact_size(vec2(body.width(), ROW_H), Sense::hover());
-    crate::panels::effect_controls::row_line(ui, r, lane, &t);
+    crate::panels::effect_controls::row_line(ui, r, &lane.rect, &t);
     let pen_on = app.ui.mask_pen.as_ref().is_some_and(|p| p.clip == clip.0 && p.effect == idx);
     for (i, (icon, kind, tip)) in [
         (Icon::Ellipse, "ellipse", tl!("Create ellipse mask")),
@@ -88,7 +88,7 @@ pub(crate) fn effect_rows(
         } else if resp.hovered() {
             ui.painter().rect_filled(crate::panels::effect_controls::row_fill(r), 0.0, t.hover);
         }
-        crate::panels::effect_controls::row_line(ui, r, lane, &t);
+        crate::panels::effect_controls::row_line(ui, r, &lane.rect, &t);
         let tw = Rect::from_center_size(pos2(r.min.x + 26.0, r.center().y), vec2(10.0, 10.0));
         icons::paint(ui.painter(), tw, if open { Icon::ChevronDown } else { Icon::ChevronRight }, t.text_dim);
         let twresp = ui.interact(tw.expand(3.0), egui::Id::unique(("mask-twirl", clip.0, idx, k)), Sense::click());
@@ -165,7 +165,7 @@ pub(crate) fn effect_rows(
         }
         // Inverted
         let (r, _) = ui.allocate_exact_size(vec2(body.width(), ROW_H), Sense::hover());
-        crate::panels::effect_controls::row_line(ui, r, lane, &t);
+        crate::panels::effect_controls::row_line(ui, r, &lane.rect, &t);
         ui.painter().text(pos2(r.min.x + 40.0, r.center().y), Align2::LEFT_CENTER, tl!("Inverted"), Tokens::ui(12.0), t.text);
         let cr = Rect::from_min_size(pos2(r.min.x + (r.width() * 0.5).max(150.0), r.min.y + 2.0), vec2(20.0, ROW_H - 4.0));
         let mut cui = ui.new_child(egui::UiBuilder::new().max_rect(cr).layout(egui::Layout::left_to_right(egui::Align::Center)));

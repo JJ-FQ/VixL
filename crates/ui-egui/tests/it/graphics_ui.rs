@@ -881,3 +881,75 @@ fn the_layer_list_shows_effects_and_groups_layers() {
     let blur = fx.iter().find(|e| e.effect == "gaussian_blur").unwrap();
     assert_eq!(filmcraft_project::graphic_stack::group_of(blur), uid, "the effect is in the group");
 }
+
+/// The graphic clip `clip`'s effects.
+fn graphic_effects(d: &Driver, clip: u64) -> Vec<filmcraft_project::EffectInstance> {
+    d.harness.state().session.active_sequence().unwrap().find_item(filmcraft_project::ClipId(clip)).unwrap().1.effects.clone()
+}
+
+/// How many clips the active sequence holds.
+fn clip_count(d: &Driver) -> usize {
+    let q = d.harness.state().session.active_sequence().unwrap();
+    q.video_tracks.iter().chain(&q.audio_tracks).map(|t| t.items.len()).sum()
+}
+
+/// VixL: Copy and Paste with a layer selected in the Essential Graphics layer list copy that layer
+/// into the graphic, not the whole graphic clip onto the Timeline.
+#[test]
+fn copy_and_paste_in_the_layer_list_copies_the_layer_not_the_clip() {
+    let mut d = Driver::open(demo_session(), with_shots(builder().with_step_dt(1.0 / 60.0)));
+    d.ok("ui.set", json!({"workspace": "Captions and Graphics"}));
+    let clip = d.exec("graphics.newText", json!({"text": "ONE"}))["clip"].as_u64().unwrap();
+    d.exec("graphics.newText", json!({"clip": clip, "text": "TWO"}));
+    d.exec("timeline.select", json!({"clips": [clip]}));
+    d.ok("ui.panel.show", json!({"panel": "EssentialGraphics"}));
+    d.frames(4);
+    let layers = |d: &Driver| graphic_effects(d, clip).iter().filter(|e| filmcraft_project::graphic::is_layer(e)).count();
+    let clips = clip_count(&d);
+    d.ok("ui.click", json!({"id": "graphics.layers.0"}));
+    d.frames(2);
+    d.ok("ui.key", json!({"key": "Cmd+C"}));
+    d.frames(2);
+    d.ok("ui.key", json!({"key": "Cmd+V"}));
+    d.frames(3);
+    assert_eq!(layers(&d), 3, "a copy of the layer in the graphic: {}", d.harness.state().ui.status);
+    assert_eq!(clip_count(&d), clips, "no clip pasted on the Timeline");
+    let texts: Vec<String> = graphic_effects(&d, clip)
+        .iter()
+        .filter(|e| filmcraft_project::graphic::is_layer(e))
+        .filter_map(|e| match e.params.get("text").map(|p| &p.value) {
+            Some(filmcraft_project::ParamValue::Text(t)) => Some(t.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(texts.iter().filter(|t| *t == "ONE").count(), 2, "{texts:?}");
+}
+
+/// VixL: with two layers of a graphic selected, dragging Font Size in the panel changes both by the
+/// same amount (each from its own size), as one undo step, not only the first selected layer.
+#[test]
+fn a_size_drag_with_two_layers_selected_changes_both_by_the_same_amount() {
+    let mut d = Driver::open(demo_session(), with_shots(builder().with_step_dt(1.0 / 60.0)));
+    d.ok("ui.set", json!({"workspace": "Captions and Graphics"}));
+    let clip = d.exec("graphics.newText", json!({"text": "ONE", "size": 100}))["clip"].as_u64().unwrap();
+    d.exec("graphics.newText", json!({"clip": clip, "text": "TWO", "size": 60}));
+    d.exec("timeline.select", json!({"clips": [clip]}));
+    d.exec("graphics.selectLayer", json!({"clip": clip, "layers": [0, 1]}));
+    d.frames(4);
+    let size = |d: &Driver, l: usize| {
+        let fx = graphic_effects(d, clip);
+        let i = filmcraft_project::graphic::layer_indices(&fx)[l];
+        fx[i].params.get("size").and_then(|p| p.value.as_f64()).unwrap()
+    };
+    let (a, b) = (size(&d, 0), size(&d, 1));
+    let n = d.harness.state().session.history.undo.len();
+    d.reveal("graphics.prop.size");
+    let r = d.rect("graphics.prop.size");
+    let y = r[1] + r[3] / 2.0;
+    d.ok("ui.drag", json!({"from": {"x": r[0] + r[2] / 2.0, "y": y}, "to": {"x": r[0] + r[2] / 2.0 + 60.0, "y": y}, "steps": 8}));
+    d.frames(3);
+    let (da, db) = (size(&d, 0) - a, size(&d, 1) - b);
+    assert!(da.abs() > 0.5, "the drag changed the size");
+    assert!((da - db).abs() < 1e-6, "both layers by the same amount: {da} vs {db}");
+    assert_eq!(d.harness.state().session.history.undo.len(), n + 1, "one undo step");
+}

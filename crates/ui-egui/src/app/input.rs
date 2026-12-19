@@ -9,6 +9,7 @@ impl FilmcraftApp {
         // While files hover, the OS sends no cursor events: poll the cursor each frame to draw the Timeline preview.
         let hovering = ctx.input(|i| i.raw.hovered_files.len());
         self.file_drag_hover = None;
+        self.file_drag_paths = ctx.input(hovered_paths);
         if hovering > 0 && to_timeline {
             ctx.request_repaint();
             self.file_drag_hover = self.drop_pointer(ctx, egui::ViewportId::ROOT, None).map(|p| (hovering, p, egui::ViewportId::ROOT));
@@ -67,6 +68,7 @@ impl FilmcraftApp {
         let viewport = ctx.viewport_id();
         let hovering = ui.input(|input| input.raw.hovered_files.len());
         if hovering > 0 {
+            self.file_drag_paths = ui.input(hovered_paths);
             let pointer = WindowHost::of(ctx).pointer_in(viewport).or_else(|| ui.input(|i| i.pointer.latest_pos()));
             self.file_drag_hover = pointer.filter(|pos| rect.contains(*pos)).map(|pos| (hovering, pos, viewport));
         }
@@ -195,6 +197,12 @@ fn is_project_file(path: &str) -> bool {
 fn screen_px_to_ui(px: (i32, i32), pixels_per_point: f32, content_min: egui::Pos2) -> egui::Pos2 {
     let ppp = if pixels_per_point.is_finite() && pixels_per_point > 0.0 { pixels_per_point } else { 1.0 };
     egui::pos2(px.0 as f32 / ppp - content_min.x, px.1 as f32 / ppp - content_min.y)
+}
+
+/// VixL: the paths of the files dragged over a window from the OS, where the OS gives them while
+/// hovering (some report only a type until the drop).
+fn hovered_paths(i: &egui::InputState) -> Vec<String> {
+    i.raw.hovered_files.iter().filter_map(|f| f.path.as_ref()).map(|p| p.to_string_lossy().into_owned()).collect()
 }
 
 #[cfg(test)]

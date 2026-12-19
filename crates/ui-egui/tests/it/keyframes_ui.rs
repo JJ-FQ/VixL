@@ -948,3 +948,71 @@ fn the_keyframe_interpolation_panel_applies_and_creates_curve_presets() {
     assert_eq!((again.keyframes[1].out_rise, again.keyframes[2].in_rise), (after.keyframes[0].out_rise, after.keyframes[1].in_rise), "the same curve");
     d.exec("keyframePresets.delete", json!({"name": "My Snap"}));
 }
+
+/// VixL: the zoom bar under Effect Controls' keyframe area shows a slice of the clip: dragging its
+/// right handle in spreads the keyframes out (a keyframe sits further from the area's left edge),
+/// and a double-click on the bar shows the whole clip again.
+#[test]
+fn the_effect_controls_zoom_bar_shows_a_slice_of_the_clip() {
+    let (mut d, clip) = Driver::demo();
+    d.seek(1.0);
+    d.exec("effects.addKeyframe", json!({"clip": clip.id, "effect": "motion", "param": "scale"}));
+    let time = d.scale(&clip).0[0];
+    let key = format!("effectControls.motion.scale.keyframe.{time}");
+    d.reveal(&key);
+    let lane = d.rect("effectControls.lane");
+    let offset = |d: &mut Driver| {
+        let k = d.rect(&key);
+        k[0] + k[2] / 2.0 - lane[0]
+    };
+    let whole = offset(&mut d);
+    let bar = d.rect("effectControls.zoomBar");
+    let track = d.rect("effectControls.zoomBar.track");
+    assert!(bar[2] >= track[2] - 1.0, "the whole clip in view: the thumb fills its track");
+
+    // the right handle, dragged in to the bar's middle: about half the clip shows
+    let (y, right) = (bar[1] + bar[3] / 2.0, bar[0] + bar[2] - 2.0);
+    let middle = track[0] + track[2] / 2.0;
+    d.ok("ui.drag", json!({"from": {"x": right, "y": y}, "to": {"x": middle, "y": y}, "steps": 8}));
+    d.frames(3);
+    let thumb = d.rect("effectControls.zoomBar");
+    assert!(thumb[2] < track[2] * 0.75, "the thumb shrank to the slice shown: {thumb:?} in {track:?}");
+    let zoomed = offset(&mut d);
+    assert!(zoomed > whole * 1.5, "the keyframe moved right as the view zoomed in: {zoomed} vs {whole}");
+
+    // a double-click on the bar shows the whole clip again
+    d.ok("ui.click", json!({"x": thumb[0] + thumb[2] / 2.0, "y": y, "count": 2}));
+    d.frames(3);
+    assert!((offset(&mut d) - whole).abs() <= 1.0, "back to the whole clip");
+}
+
+/// VixL: dragging an effect's header in Effect Controls moves the effect above or below the
+/// others, which changes the order they run in, as Premiere's does.
+#[test]
+fn dragging_an_effect_header_reorders_the_effects() {
+    let (mut d, clip) = Driver::demo();
+    for fx in ["gaussian_blur", "tint"] {
+        d.exec("effects.apply", json!({"clips": [clip.id], "effect": fx}));
+    }
+    d.frames(3);
+    let order = |d: &Driver| -> Vec<String> {
+        let s = &d.harness.state().session;
+        let it = s.active_sequence().unwrap().find_item(ClipId(clip.id)).unwrap().1;
+        it.effects.iter().map(|e| e.effect.clone()).filter(|e| e == "gaussian_blur" || e == "tint").collect()
+    };
+    assert_eq!(order(&d), ["gaussian_blur", "tint"], "applied in this order");
+    d.reveal("effectControls.effect.tint");
+    let blur = d.rect("effectControls.effect.gaussian_blur");
+    let tint = d.rect("effectControls.effect.tint");
+    let x = tint[0] + tint[2] / 2.0;
+    d.ok("ui.drag", json!({"from": {"x": x, "y": tint[1] + tint[3] / 2.0}, "to": {"x": x, "y": blur[1] + 2.0}, "steps": 8}));
+    d.frames(3);
+    assert_eq!(order(&d), ["tint", "gaussian_blur"], "Tint now runs before Gaussian Blur");
+
+    // and back down below it
+    let blur = d.rect("effectControls.effect.gaussian_blur");
+    let tint = d.rect("effectControls.effect.tint");
+    d.ok("ui.drag", json!({"from": {"x": x, "y": tint[1] + tint[3] / 2.0}, "to": {"x": x, "y": blur[1] + blur[3] - 2.0}, "steps": 8}));
+    d.frames(3);
+    assert_eq!(order(&d), ["gaussian_blur", "tint"], "Tint dropped below Gaussian Blur");
+}

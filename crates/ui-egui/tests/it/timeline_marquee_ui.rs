@@ -222,12 +222,14 @@ fn scrolling_mid_drag_keeps_the_box_anchored_to_the_content() {
 }
 
 impl Driver {
+    /// A wheel turn that scrolls the tracks up or down: Ctrl/Cmd + wheel (VixL: the plain wheel
+    /// scrolls the Timeline sideways).
     fn wheel(&mut self, dy: f32) {
         self.send(egui::Event::MouseWheel {
             unit: egui::MouseWheelUnit::Point,
             source: egui::MouseWheelSource::Wheel,
             delta: egui::vec2(0.0, dy),
-            modifiers: egui::Modifiers::NONE,
+            modifiers: egui::Modifiers::COMMAND,
             phase: egui::TouchPhase::Move,
         });
     }

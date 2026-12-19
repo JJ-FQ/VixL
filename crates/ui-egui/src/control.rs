@@ -183,6 +183,19 @@ fn handle_ui_set(app: &mut FilmcraftApp, ctx: &egui::Context, p: &Value) -> Outc
     if let Some(q) = s("effectsSearch") {
         app.ui.effects_search = q.to_string();
     }
+    // VixL: the stretch of the selected clip Effect Controls' keyframe area shows, as its zoom bar
+    // sets it (`{"from": 0.25, "to": 0.5}`, fractions of the clip; 0 to 1 is all of it)
+    if let Some(v) = p.get("effectControlsView") {
+        let Some((clip, ..)) = crate::panels::effect_controls::selected_clips(app).into_iter().next() else {
+            return err("`effectControlsView` needs a selected clip");
+        };
+        let at = |k: &str| v.get(k).and_then(Value::as_f64);
+        let (Some(from), Some(to)) = (at("from"), at("to")) else {
+            return err("`effectControlsView` needs `from` and `to`");
+        };
+        let (from, to) = crate::panels::effect_controls::clamp_view(from, to, 0.0);
+        app.ui.effect_controls_view = crate::state::EffectControlsView { clip: clip.0, from, to };
+    }
     // Effect Controls keyframe selection (`[{clip, effect, param, mask?, time}]`), replaced;
     // references to missing keyframes are dropped by the panel
     if let Some(v) = p.get("keyframeSelection") {

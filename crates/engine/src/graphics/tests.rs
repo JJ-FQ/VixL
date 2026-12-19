@@ -992,3 +992,81 @@ fn applied_effects_render_the_same_before_or_after_the_intrinsic_ones() {
     }
     check(s, clip, "video clip");
 }
+
+/// The value of `param` of layer `layer` of `clip`.
+fn layer_param(s: &Session, clip: ClipId, layer: usize, param: &str) -> filmcraft_project::ParamValue {
+    let (_, it) = s.active_sequence().unwrap().find_item(clip).unwrap();
+    let i = layer_indices(&it.effects)[layer];
+    it.effects[i]
+        .params
+        .get(param)
+        .map(|p| p.value.clone())
+        .unwrap_or_else(|| filmcraft_project::find_effect(&it.effects[i].effect).unwrap().params.iter().find(|d| d.id == param).unwrap().default.clone())
+}
+
+/// VixL: a new text, as a layer of the graphic or as a new graphic clip, takes the look (font
+/// size, fill, stroke) of the text selected or last made, not the default look; a look saved with
+/// `graphics.saveTextStyle` wins over it until cleared; with the preference off, new text has the
+/// default look. Its own words and place stay its own.
+#[test]
+fn new_text_takes_the_look_of_the_last_text_or_the_saved_one() {
+    let mut s = demo();
+    let first = s.execute("graphics.newText", json!({"text": "ONE"})).unwrap();
+    let clip = ClipId(first["clip"].as_u64().unwrap());
+    let default_fill = layer_param(&s, clip, 0, "fill_color");
+    let look = json!({"fillColor": [0.9, 0.2, 0.1, 1.0], "size": 64, "stroke": true, "strokeWidth": 9, "strokeColor": [0.0, 0.0, 1.0, 1.0]});
+    s.execute("graphics.set", json!({"clip": clip.0, "layer": 0, "props": look})).unwrap();
+    let styled = ["fill_color", "size", "stroke", "stroke_width", "stroke_color"].map(|p| layer_param(&s, clip, 0, p));
+    assert_ne!(styled[0], default_fill, "the first text was restyled");
+
+    // a new layer of the same graphic
+    let r = s.execute("graphics.newText", json!({"clip": clip.0, "text": "TWO"})).unwrap();
+    let two = r["layer"].as_u64().unwrap() as usize;
+    assert_eq!(["fill_color", "size", "stroke", "stroke_width", "stroke_color"].map(|p| layer_param(&s, clip, two, p)), styled);
+    assert_eq!(text_of(&layers(&s, clip)[two]), "TWO", "with its own words");
+    // with nothing selected, a new graphic clip takes the look of the text last made
+    s.execute("timeline.select", json!({"clips": []})).unwrap();
+    let other = ClipId(s.execute("graphics.newText", json!({"text": "THREE", "newClip": true})).unwrap()["clip"].as_u64().unwrap());
+    assert_ne!(other, clip);
+    assert_eq!(layer_param(&s, other, 0, "fill_color"), styled[0]);
+    assert_eq!(layer_param(&s, other, 0, "size"), styled[1]);
+    // a size given to the command still wins
+    let r = s.execute("graphics.newText", json!({"clip": other.0, "text": "BIG", "size": 150})).unwrap();
+    assert_eq!(layer_param(&s, other, r["layer"].as_u64().unwrap() as usize, "size"), filmcraft_project::ParamValue::Float(150.0));
+
+    // a saved look wins over the last text's
+    s.execute("graphics.selectLayer", json!({"clip": other.0, "layers": [0]})).unwrap();
+    s.execute("graphics.saveTextStyle", json!({})).unwrap();
+    s.execute("graphics.set", json!({"clip": other.0, "layer": 0, "props": {"fillColor": [0.1, 0.8, 0.1, 1.0]}})).unwrap();
+    let r = s.execute("graphics.newText", json!({"clip": other.0, "text": "SAVED"})).unwrap();
+    assert_eq!(layer_param(&s, other, r["layer"].as_u64().unwrap() as usize, "fill_color"), styled[0], "the saved look, not the selected text's");
+    s.execute("graphics.clearTextStyle", json!({})).unwrap();
+
+    // the preference off: the default look
+    s.prefs.graphics.new_text_uses_last_look = false;
+    let plain = ClipId(s.execute("graphics.newText", json!({"text": "PLAIN", "newClip": true})).unwrap()["clip"].as_u64().unwrap());
+    assert_eq!(layer_param(&s, plain, 0, "fill_color"), default_fill);
+}
+
+/// VixL: `graphics.set` with `layers` and `by` changes several layers of one graphic as one undo
+/// step, each from its own value by the same amount: their sizes and places keep their differences.
+#[test]
+fn several_selected_layers_change_by_the_same_amount() {
+    let mut s = demo();
+    let clip = ClipId(s.execute("graphics.newText", json!({"text": "ONE", "size": 100, "position": [300, 300]})).unwrap()["clip"].as_u64().unwrap());
+    s.execute("graphics.newText", json!({"clip": clip.0, "text": "TWO", "size": 60, "position": [500, 700]})).unwrap();
+    let size = |s: &Session, l| layer_param(s, clip, l, "size").as_f64().unwrap();
+    let pos = |s: &Session, l| match layer_param(s, clip, l, "position") {
+        filmcraft_project::ParamValue::Vec2(v) => (v.x, v.y),
+        v => panic!("{v:?}"),
+    };
+    let (s0, s1, p0, p1) = (size(&s, 0), size(&s, 1), pos(&s, 0), pos(&s, 1));
+    let undo = s.history.undo.len();
+    s.execute("graphics.set", json!({"clip": clip.0, "layers": [0, 1], "by": {"size": 20, "position": [10, -5]}, "props": {"fill_color": "#ff0000"}})).unwrap();
+    assert_eq!(s.history.undo.len(), undo + 1, "one undo step");
+    assert_eq!((size(&s, 0) - s0, size(&s, 1) - s1), (20.0, 20.0), "both sizes grew by the same amount");
+    assert_eq!((pos(&s, 0).0 - p0.0, pos(&s, 1).1 - p1.1), (10.0, -5.0), "both layers moved by the same amount");
+    assert_eq!(layer_param(&s, clip, 0, "fill_color"), layer_param(&s, clip, 1, "fill_color"), "a colour is set on both");
+    s.execute("edit.undo", json!({})).unwrap();
+    assert_eq!((size(&s, 0), size(&s, 1)), (s0, s1));
+}

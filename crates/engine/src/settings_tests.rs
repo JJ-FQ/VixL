@@ -954,6 +954,21 @@ fn appearance_defaults_and_legacy_theme_migrate() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// VixL: the wheel scrolls the Timeline sideways by default. A file from before held the old
+/// Vertical default and moves to Horizontal once; Vertical chosen after that is kept.
+#[test]
+fn timeline_mouse_scrolling_moves_to_horizontal_once() {
+    let dir = tmp_dir("prefs-mouse-scrolling-migrate");
+    let path = dir.join("preferences.json");
+    std::fs::write(&path, json!({"version": 2, "timeline": {"mouseScrolling": "vertical", "stillImageDuration": 3.0}}).to_string()).unwrap();
+    let p = Preferences::load(&path);
+    assert_eq!(p.timeline.mouse_scrolling, "horizontal");
+    assert_eq!(p.timeline.still_image_duration, 3.0, "the rest of the section is kept");
+    std::fs::write(&path, json!({"version": settings::PREFS_VERSION, "timeline": {"mouseScrolling": "vertical"}}).to_string()).unwrap();
+    assert_eq!(Preferences::load(&path).timeline.mouse_scrolling, "vertical", "a choice made since is kept");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn appearance_choices_validate_and_legacy_theme_still_selects() {
     let mut s = Session::default();

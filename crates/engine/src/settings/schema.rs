@@ -393,6 +393,7 @@ pub(super) static CATEGORIES: &[Category] = &[
                     f("graphics.textLineCap", "Stroke line cap", Kind::Choice(CAP), false),
                     f("graphics.backgroundFill", "Background fill", Kind::Choice(BG_FILL), false),
                     f("graphics.defaultFont", "Default subtitle and text font", Kind::Font, true),
+                    b("graphics.newTextUsesLastLook", "New text takes the look of the last text", true),
                     f("graphics.missingFontReplacement", "Missing font replacement", Kind::Font, false),
                     f("graphics.emojiFont", "Default Emoji font", Kind::Font, false),
                 ],
@@ -722,6 +723,18 @@ pub fn migrate(v: &mut Value) {
         // (filled in from defaults by serde). The v1 "Auto Save" dialog wrote integer seconds for
         // pre/postroll; v2 stores them as reals, which serde reads either way.
         m.insert("version".into(), json!(2));
+    }
+    if ver < 3 {
+        // VixL: the wheel scrolls the Timeline sideways by default (Ctrl / Cmd + wheel moves the
+        // tracks). Files from before wrote out the old Vertical default with every other value, so
+        // it cannot be told apart from a choice: move them to the new default once. Choosing
+        // Vertical again in Settings is kept from then on.
+        if let Some(t) = m.get_mut("timeline").and_then(Value::as_object_mut)
+            && t.get("mouseScrolling").and_then(Value::as_str) == Some("vertical")
+        {
+            t.insert("mouseScrolling".into(), json!("horizontal"));
+        }
+        m.insert("version".into(), json!(3));
     }
     // Files from before appearance modes had one Color Theme: keep showing it, as a fixed Dark or
     // Light mode, instead of switching established users to another theme or to Auto.

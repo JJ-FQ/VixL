@@ -3820,6 +3820,45 @@ fn build() -> Vec<CommandSpec> {
             }
             Ok(Value::Null)
         }),
+        // VixL: Effect Controls' drag of an effect above or below another changes the order the
+        // standard effects run in (top to bottom, the fixed Motion / Opacity / Time Remapping after
+        // them, as before). `to` is the index the effect has afterwards; both ends must be standard
+        // effects, and a graphic's layers in between stay where they are, so it can't cross them.
+        cmd!("effects.move", "Move Effect", [], None, r#"{"clip":id,"index":n,"to":n}"#, has_seq, |s, p| {
+            let c = clip_p(p, "clip").ok_or_else(|| bad("effects.move", "need `clip`"))?;
+            let idx = u64_p(p, "index").ok_or_else(|| bad("effects.move", "need `index`"))? as usize;
+            let to = u64_p(p, "to").ok_or_else(|| bad("effects.move", "need `to`"))? as usize;
+            let effects =
+                s.active_sequence().and_then(|q| q.find_item(c)).map(|(_, it)| it.effects.clone()).ok_or_else(|| bad("effects.move", "no such clip"))?;
+            let movable =
+                |i: usize| effects.get(i).is_some_and(|e| e.def().is_some_and(|d| !d.intrinsic) && !filmcraft_project::graphic_stack::is_graphic_part(e));
+            if !movable(idx) || !movable(to) {
+                return Err(bad("effects.move", "only standard effects move, among standard effects"));
+            }
+            let (lo, hi) = (idx.min(to), idx.max(to));
+            if effects.get(lo..=hi).is_none_or(|r| r.iter().any(filmcraft_project::graphic_stack::is_graphic_part)) {
+                return Err(bad("effects.move", "an effect can't move past a graphic's layers"));
+            }
+            if idx == to {
+                return Ok(json!({"index": to}));
+            }
+            let sel = s.state.selected_effect.clone().filter(|e| e.clip == c).and_then(|e| e.index(&effects));
+            let mut after = effects;
+            let moved = after.remove(idx);
+            after.insert(to, moved);
+            s.edit_sequence("Move Effect", |q, _, _| {
+                let (_, it) = q.find_item_mut(c).ok_or(filmcraft_edit::EditError::NoItem(c))?;
+                if it.effects.len() > hi {
+                    let moved = it.effects.remove(idx);
+                    it.effects.insert(to, moved);
+                }
+                Ok(())
+            })?;
+            if let Some(i) = sel {
+                s.state.selected_effect = crate::EffectSel::of(c, &after, crate::effect_index_after_move(i, idx, to));
+            }
+            Ok(json!({"index": to}))
+        }),
         CommandSpec {
             id: "effects.select",
             label: "Select Effect",

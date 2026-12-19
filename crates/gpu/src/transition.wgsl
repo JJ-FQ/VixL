@@ -1,3 +1,4 @@
+// image: width, height, progress, motion blur; direction: Push direction, mode (0 Push, 1 Cross Dissolve)
 struct Params { image: vec4<f32>, direction: vec4<f32> }
 @group(0) @binding(0) var a: texture_2d<f32>;
 @group(0) @binding(1) var b: texture_2d<f32>;
@@ -44,6 +45,11 @@ fn fs(@builtin(position) at: vec4<f32>) -> @location(0) vec4<f32> {
     let p = params.image.z;
     if p <= 0.0 { return pixel(0u,vec2<u32>(at.xy)); }
     if p >= 1.0 { return pixel(1u,vec2<u32>(at.xy)); }
+    // Cross Dissolve: the premultiplied mix of the two clips (CPU `masked` with a constant p).
+    if params.direction.y > 0.5 {
+        let i = vec2<u32>(at.xy);
+        return pixel(0u,i)*(1.0-p)+pixel(1u,i)*p;
+    }
     var direction = vec2(0.0,1.0);
     switch u32(params.direction.x) { case 1u: { direction=vec2(-1.0,0.0); } case 2u: { direction=vec2(0.0,-1.0); } case 3u: { direction=vec2(1.0,0.0); } default: {} }
     let travel = max(dot(abs(direction),params.image.xy),1.0);

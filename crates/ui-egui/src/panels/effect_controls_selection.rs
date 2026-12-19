@@ -151,7 +151,7 @@ impl Interaction {
         ui: &egui::Ui,
         key: KeyframeRef,
         it: &TrackItem,
-        lane: Rect,
+        lane: &super::Lane,
         rect: Rect,
         response: &Response,
         interp: Interpolation,
@@ -169,7 +169,7 @@ impl Interaction {
             }
         }
         let time = super::timeline_time_of(it, key.time);
-        let pixels_per_tick = f64::from(lane.width().max(1.0)) / it.duration.0.max(1) as f64;
+        let pixels_per_tick = lane.points_per_tick(it.duration);
         // A disabled row's keyframes (Scale Width under Uniform Scale) can't be marquee-selected either.
         if ui.is_enabled() && self.area.contains(rect.center()) && ui.clip_rect().contains(rect.center()) {
             self.points.push(Point { key: key.clone(), rect, time, pixels_per_tick, interp });
