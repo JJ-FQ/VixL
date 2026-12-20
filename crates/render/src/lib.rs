@@ -31,6 +31,7 @@ pub mod plan;
 pub mod preview;
 pub mod remix;
 pub mod scene;
+mod still_layers;
 mod stretch;
 pub mod track;
 pub mod transitions;
@@ -597,6 +598,11 @@ pub(crate) fn item_layer_ex(
     // VixL: a graphic's standard effects apply where they sit in its layer stack (Essential
     // Graphics), so its layers are composed with them below rather than all at once here
     let stacked = opts.effects && matches!(pi.kind, ItemKind::Graphic { .. }) && item.has_standard_effects();
+    // VixL: such a graphic that looks the same on every frame is composed once (`still_layers`)
+    let still = if stacked && allow_region { still_layers::key(item, seq, opts, src_size) } else { None };
+    if let Some(hit) = still.and_then(still_layers::get) {
+        return Some(hit);
+    }
     let mut layer = match fetched {
         Some((src, frame, n)) => media_image(project, seq, item, t, MediaFrame { src: &src, frame: &frame, n }, want),
         None if stacked => Image::new(((src_size.0 as f32 * want).ceil() as usize).max(1), ((src_size.1 as f32 * want).ceil() as usize).max(1)),
@@ -644,9 +650,19 @@ pub(crate) fn item_layer_ex(
         }
     }
     mask::apply_opacity_masks(&mut layer, item, mt, mask_scale);
-    let placed = if layer.w == w && layer.h == h && identity_placement(&m) { layer } else { layer.transformed(w, h, &m) };
     let (op, bl) = opacity_blend(item, mt);
-    Some(Layer::Full { image: placed, opacity: op, blend: bl, opaque: false })
+    let placed_as_is = layer.w == w && layer.h == h && identity_placement(&m);
+    if !allow_region || (placed_as_is && !stacked) {
+        let placed = if placed_as_is { layer } else { layer.transformed(w, h, &m) };
+        return Some(Layer::Full { image: placed, opacity: op, blend: bl, opaque: false });
+    }
+    // VixL: only the rectangle the layer covers (a picture-in-picture, a title), not an image the
+    // size of the output that is transparent around it: less to mix, and less to upload to the GPU
+    let (image, x, y) = if placed_as_is { still_layers::crop_to_alpha(layer) } else { layer.transformed_region(w, h, &m) };
+    if let Some(key) = still {
+        still_layers::put(key, &image, (x, y), op, bl);
+    }
+    Some(Layer::Region { image, x, y, opacity: op, blend: bl })
 }
 
 /// The layer of a plain media frame (see [`item_layer_ex`]): only the part with alpha when the frame

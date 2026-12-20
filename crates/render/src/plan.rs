@@ -653,10 +653,21 @@ fn push_item(sc: Scene, item: &TrackItem, extra_opacity: f32, blend: Option<Blen
             return;
         }
     }
-    // CPU-rendered layer (standard effects): drawn by the GPU as a pre-rendered canvas image.
+    // CPU-rendered layer (standard effects): drawn by the GPU as a pre-rendered image, only the
+    // rectangle it covers where it does not fill the output (VixL: less to convert and upload)
     let tc = filmcraft_time::format_time(t, seq.settings.frame_rate, seq.settings.drop_frame, filmcraft_time::TimeDisplay::Timecode, 48_000);
-    if let Some((img, op2, _)) = crate::item_layer(project, seq, item, t, opts, sources, &tc) {
-        out.push(PlanLayer::new(cpu_frame(img), Affine::IDENTITY, op2 * extra_opacity, bl));
+    match crate::item_layer_ex(project, seq, item, t, opts, sources, crate::LayerWant { tc: &tc, allow_region: true }) {
+        Some(crate::Layer::Region { image, x, y, opacity, .. }) => {
+            if image.w > 0 && image.h > 0 {
+                out.push(PlanLayer::new(cpu_frame(image), Affine::translate(x as f64, y as f64), opacity * extra_opacity, bl));
+            }
+        }
+        Some(layer) => {
+            let (w, h) = output_size(seq, opts.scale);
+            let (img, op2, _) = layer.into_full(w, h);
+            out.push(PlanLayer::new(cpu_frame(img), Affine::IDENTITY, op2 * extra_opacity, bl));
+        }
+        None => {}
     }
 }
 

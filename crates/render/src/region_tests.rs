@@ -286,14 +286,27 @@ fn which_layers_take_a_shortcut() {
         Some(Layer::Region { image, .. }) => assert_eq!((image.w, image.h, image.px.len()), (0, 0, 0)),
         _ => panic!("a transparent banner is an empty region"),
     }
-    // an effect or a move keeps the clip on the general path
-    for spec in [Spec { effect: Some("brightness_contrast"), ..Spec::new(camera(W, H)) }, Spec { motion_scale: Some(50.0), ..Spec::new(camera(W, H)) }] {
-        let (p, seq, map) = scene(&[spec]);
+    // an effect keeps the clip on the general path
+    {
+        let (p, seq, map) = scene(&[Spec { effect: Some("brightness_contrast"), ..Spec::new(camera(W, H)) }]);
         let s = p.sequence(seq).expect("sequence");
         assert!(matches!(
             item_layer_ex(&p, s, s.video_tracks[0].item_at(t).expect("clip"), t, opts, &map, LayerWant { tc: "", allow_region: true }),
             Some(Layer::Full { opaque: false, .. })
         ));
+    }
+    // VixL: a move takes the general path too, and answers with only the rectangle the clip
+    // covers: the same picture as the whole layer
+    let (p, seq, map) = scene(&[Spec { motion_scale: Some(50.0), ..Spec::new(camera(W, H)) }]);
+    let s = p.sequence(seq).expect("sequence");
+    let moved = |allow_region: bool| item_layer_ex(&p, s, s.video_tracks[0].item_at(t).expect("clip"), t, opts, &map, LayerWant { tc: "", allow_region });
+    match (moved(true), moved(false)) {
+        (Some(Layer::Region { image, x, y, .. }), Some(Layer::Full { image: whole, opaque: false, .. })) => {
+            assert!(image.w < W && image.h < H, "smaller than the output: {}x{}", image.w, image.h);
+            let (padded, ..) = Layer::Region { image, x, y, opacity: 1.0, blend: Blend::Normal }.into_full(W, H);
+            same_bits(&padded, &whole, "a moved clip's rectangle");
+        }
+        _ => panic!("a moved clip should be its rectangle, and a whole image without permission"),
     }
 }
 
@@ -368,4 +381,64 @@ fn hdr_media_is_planned_for_the_gpu_with_its_colour_management() {
         let max = got.px.iter().zip(&reference.px).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
         assert!(max < 1e-4, "{name}: plan differs from the reference by {max}");
     }
+}
+
+/// VixL: a title with effects that does not change is composed once (`still_layers`): a later
+/// frame shows the same picture as one composed afresh, only its rectangle, and an edit shows at
+/// once; one that changes over time is never kept.
+#[test]
+fn a_still_title_is_composed_once_and_edits_show() {
+    use filmcraft_project::graphic::new_text_layer;
+    let mut p = Project::new("titles");
+    let seq = p.new_sequence("s", SequenceSettings { width: W as u32, height: H as u32, frame_rate: FPS, ..Default::default() }, 1, 1, None);
+    let g = p.add_item("T", Label::Rose, ItemKind::Graphic { width: W as u32, height: H as u32, rate: FPS }, None);
+    let mut clip = p.make_track_item(g, TrackKind::Video, Tick::ZERO, TimeRange::new(Tick::ZERO, FPS.tick_of(48)), FPS).expect("clip");
+    clip.effects.push(new_text_layer("7120", filmcraft_geom::Vec2::new(8.0, 30.0), 24.0));
+    clip.effects.push(find_effect("four_color_gradient").expect("gradient").instance());
+    assert!(still_layers::is_still(&clip));
+    if let Some(t) = p.sequence_mut(seq).and_then(|s| s.video_tracks.get_mut(0)) {
+        t.items.push(clip);
+    }
+    let map = SourceMap::default();
+    let picture = |p: &Project, f: i64| {
+        let s = p.sequence(seq).expect("sequence");
+        let t = FPS.tick_of(f);
+        let clip = s.video_tracks[0].item_at(t).expect("clip");
+        let opts = RenderOptions::default();
+        let fresh = item_layer_ex(p, s, clip, t, opts, &map, LayerWant { tc: "", allow_region: false });
+        match (item_layer_ex(p, s, clip, t, opts, &map, LayerWant { tc: "", allow_region: true }), fresh) {
+            (Some(Layer::Region { image, x, y, .. }), Some(Layer::Full { image: whole, .. })) => {
+                assert!(image.w * image.h < W * H, "only the title's rectangle: {}x{}", image.w, image.h);
+                let (padded, ..) = Layer::Region { image, x, y, opacity: 1.0, blend: Blend::Normal }.into_full(W, H);
+                same_bits(&padded, &whole, &format!("frame {f}"));
+                whole
+            }
+            _ => panic!("a title with effects should be its rectangle"),
+        }
+    };
+    let first = picture(&p, 3);
+    same_bits(&picture(&p, 30), &first, "a later frame");
+    // an edit
+    let edit = |p: &mut Project, text: &str| {
+        let item = p.sequence_mut(seq).and_then(|s| s.video_tracks[0].items.first_mut()).expect("clip");
+        item.effects.iter_mut().find(|e| filmcraft_project::graphic::is_layer(e)).and_then(|e| e.params.get_mut("text")).expect("text").value =
+            ParamValue::Text(text.into());
+    };
+    edit(&mut p, "1");
+    let edited = picture(&p, 30);
+    assert!(edited.px.iter().zip(&first.px).any(|(a, b)| a != b), "the edit shows");
+    // a keyframed title moves: it is never kept
+    let item = p.sequence(seq).and_then(|s| s.video_tracks[0].items.first()).expect("clip").clone();
+    let mut moving = item.clone();
+    if let Some(e) = moving.effects.iter_mut().find(|e| filmcraft_project::graphic::is_layer(e)) {
+        e.params.get_mut("position").expect("position").keyframes = vec![
+            filmcraft_project::Keyframe::new(Tick::ZERO, ParamValue::Vec2(filmcraft_geom::Vec2::new(0.0, 30.0))),
+            filmcraft_project::Keyframe::new(FPS.tick_of(24), ParamValue::Vec2(filmcraft_geom::Vec2::new(40.0, 30.0))),
+        ];
+    }
+    assert!(!still_layers::is_still(&moving));
+    // and neither is one with an effect that changes over time
+    let mut noisy = item;
+    noisy.effects.push(find_effect("noise").expect("noise").instance());
+    assert!(!still_layers::is_still(&noisy));
 }

@@ -148,6 +148,50 @@ impl Image {
     }
 
     /// Half-size box downsample.
+    /// VixL: [`Image::transformed`] allocated and filled over only the rectangle the transformed
+    /// image can reach: that rectangle and its top-left corner (x, y) in the `w`×`h` output. Every
+    /// pixel of `transformed` outside it is transparent, and inside it is the same, so mixing the
+    /// rectangle at (x, y) mixes the same picture in, without a full-size image for a small layer.
+    pub fn transformed_region(&self, w: usize, h: usize, m: &Affine) -> (Image, usize, usize) {
+        if self.w == 0 || self.h == 0 || w == 0 || h == 0 {
+            return (Image::new(0, 0), 0, 0);
+        }
+        let Some(inv) = m.inverse() else { return (Image::new(0, 0), 0, 0) };
+        let sx = (m.a * m.a + m.b * m.b).sqrt();
+        let sy = (m.c * m.c + m.d * m.d).sqrt();
+        let minify = 1.0 / sx.min(sy).max(1e-6);
+        if minify >= 2.0 && self.w >= 4 && self.h >= 4 {
+            let half = self.downsample2();
+            let m2 = m.then_apply(&Affine::scale(2.0, 2.0));
+            return half.transformed_region(w, h, &m2);
+        }
+        let b = m.bounds(&filmcraft_geom::Rect::new(0.0, 0.0, self.w as f64, self.h as f64));
+        let y0 = (b.y.floor().max(0.0) as usize).min(h);
+        let y1 = (b.bottom().ceil().max(0.0) as usize).min(h);
+        let x0 = (b.x.floor().max(0.0) as usize).min(w);
+        let x1 = (b.right().ceil().max(0.0) as usize).min(w);
+        let (rw, rh) = (x1.saturating_sub(x0), y1.saturating_sub(y0));
+        if rw == 0 || rh == 0 {
+            return (Image::new(0, 0), 0, 0);
+        }
+        let mut out = Image::new(rw, rh);
+        let axis_aligned = m.b == 0.0 && m.c == 0.0;
+        out.px.par_chunks_mut(rw * 4).enumerate().for_each(|(ry, row)| {
+            let py = (y0 + ry) as f64 + 0.5;
+            for rx in 0..rw {
+                let px = (x0 + rx) as f64 + 0.5;
+                let (u, v) =
+                    if axis_aligned { (inv.a * px + inv.e, inv.d * py + inv.f) } else { (inv.a * px + inv.c * py + inv.e, inv.b * px + inv.d * py + inv.f) };
+                if u < -1.0 || v < -1.0 || u > self.w as f64 + 1.0 || v > self.h as f64 + 1.0 {
+                    continue;
+                }
+                let s = self.sample_bilinear(u as f32, v as f32);
+                row[rx * 4..rx * 4 + 4].copy_from_slice(&s);
+            }
+        });
+        (out, x0, y0)
+    }
+
     pub fn downsample2(&self) -> Image {
         if self.w == 0 || self.h == 0 {
             return Image::new(0, 0);

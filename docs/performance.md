@@ -157,6 +157,31 @@ sessions (the HEVC availability probe and one per export) and invalidated every 
 and the framework's at release); the test that exports at other frame rates, cancels an export
 from another thread and exports again created 6 and invalidated 12.
 
+## Results (VixL: still titles composed once, effect layers as rectangles, before → after)
+
+A clip with standard effects the GPU compositor does not run (a title with Transform and a 4-Color
+Gradient, a picture-in-picture camera with a drop shadow) was rendered on the CPU for every frame
+as an image the size of the sequence, then converted and uploaded whole, although a title covers a
+corner of it and does not change. Now such a layer is only the rectangle it covers (placed by the
+GPU with a translation, mixed with `composite_at` on the CPU), and a graphic clip whose effects
+and layers have no keyframes, no roll and only effects that depend on their parameters alone is
+composed once (`crates/render/src/still_layers.rs`).
+
+`vixl-1440` bench scenario (2560×1440 at 60 fps: two game clips with Lumetri and a cross dissolve,
+a camera at 30% with Crop and Drop Shadow, a stroked title with Transform and 4-Color Gradient, a
+caption), decoded pictures cached, so this is the frame workers' layer work alone. A 4-core cloud
+container with a software Vulkan device, 2026-12-20; per frame, mean of 90 frames.
+
+| Preview resolution | Plan (layers) | Prepare (GPU upload) |
+|---|---|---|
+| Full | 136.6 → 28.8 ms | 26.3 → 2.1 ms |
+| 1/2 | 37.4 → 9.1 ms | 6.0 → 0.7 ms |
+| 1/8 | 6.8 → 5.9 ms | 0.5 → 0.07 ms |
+
+The title alone went from 89 to 0.1 ms a frame at Full (7.9 to 0.03 ms at 1/2); the camera with its
+drop shadow, still on the CPU, from 48.6 to 24.9 ms. The CPU reference render of the same frame
+(exports with GPU rendering off) went from 376 to 261 ms at Full.
+
 ## Results (CPU compositor: layer rectangles, an opaque bottom layer and recycled images, before → after)
 
 The CPU compositor is what export runs. In a profile of a 9:29 export it took about a third of the
@@ -212,9 +237,10 @@ Every Auto row rendered all its frames on the GPU, without fallbacks.
 
 On a plain clip the export is decoding- and encoding-bound and both take the same time; with
 layers and effects the GPU is 2.4× (1080p) to 3.2× (4K) faster, with a third to a quarter of the
-CPU. GPU rendering is nevertheless **Off by default** (opt-in per export) until it has been
-measured on Windows and macOS: the GPU result matches the CPU within the compositor's parity
-tolerance, not bit for bit, and Off keeps exports byte-reproducible on every machine. (The 4K row used the same scene with the sequence, clip and positions scaled to 4K.)
+CPU. GPU rendering is nevertheless **Off by default** in `ExportSettings::default()`: the GPU result
+matches the CPU within the compositor's parity tolerance, not bit for bit, and Off keeps exports
+byte-reproducible on every machine. (VixL: the app's built-in presets turn it and hardware
+encoding on; a 46 s 1080×1920 short took a quarter of an hour with both off.) (The 4K row used the same scene with the sequence, clip and positions scaled to 4K.)
 
 ### On a laptop with integrated and discrete graphics
 
