@@ -637,6 +637,8 @@ fn parse_args() -> Args {
                     .map(|r| match r {
                         "half" => ("half".to_string(), 0.5),
                         "quarter" => ("quarter".to_string(), 0.25),
+                        "eighth" => ("eighth".to_string(), 0.125),
+                        "sixteenth" => ("sixteenth".to_string(), 0.0625),
                         _ => ("full".to_string(), 1.0),
                     })
                     .collect()
@@ -664,6 +666,139 @@ fn parse_args() -> Args {
             .collect();
     }
     a
+}
+
+/// A clip of `item` on video track `track` of `seq`: `len` seconds from `start` on the timeline,
+/// from `source_in` in the media, at `scale` % (and `pos`), with standard effects and their
+/// parameters.
+#[allow(clippy::too_many_arguments)]
+fn vixl_clip(
+    p: &mut Project,
+    seq: ItemId,
+    track: usize,
+    item: ItemId,
+    (start, source_in, len): (f64, f64, f64),
+    scale: f64,
+    pos: Option<(f64, f64)>,
+    fx: &[(&str, &[(&str, f64)])],
+) {
+    let q = p.sequence(seq).expect("seq");
+    let (rate, frame) = (q.settings.frame_rate, (q.settings.width, q.settings.height));
+    let at = |x: f64| rate.snap(Tick::from_seconds_f64(x));
+    let size = match p.item(item).map(|i| &i.kind) {
+        Some(filmcraft_project::ItemKind::Media(m)) => m.info.video.as_ref().map(|v| (v.width, v.height)).unwrap_or(frame),
+        _ => frame,
+    };
+    let mut v = p.make_track_item(item, TrackKind::Video, at(start), TimeRange::new(at(source_in), at(len)), rate).expect("track item");
+    for e in &mut v.effects {
+        resolve_auto_points(e, frame, size);
+    }
+    if let Some(m) = v.effect_mut("motion") {
+        if let Some(x) = m.params.get_mut("scale") {
+            x.value = ParamValue::Float(scale);
+        }
+        if let (Some(x), Some((px, py))) = (m.params.get_mut("position"), pos) {
+            x.value = ParamValue::Vec2(filmcraft_geom::Vec2::new(px, py));
+        }
+    }
+    for (k, (id, params)) in fx.iter().enumerate() {
+        let mut e = find_effect(id).unwrap_or_else(|| panic!("effect {id}")).instance();
+        resolve_auto_points(&mut e, frame, size);
+        for (name, val) in params.iter() {
+            if let Some(x) = e.params.get_mut(*name) {
+                x.value = ParamValue::Float(*val);
+            }
+        }
+        v.effects.insert(k, e);
+    }
+    p.sequence_mut(seq).expect("seq").video_tracks[track].items.push(v);
+}
+
+/// VixL: an edit of the kind the editor is used for, at 60 fps. `vixl-1440` (2560 × 1440): game
+/// footage on V1 cut at 4.5 s with a one-second Cross Dissolve and Lumetri Color on both pieces, a
+/// camera inset on V2 with Crop and Drop Shadow, a title on V3 with a stroke, Transform and 4-Color
+/// Gradient, and a caption with stroke and shadow on V4. `vixl-shorts` (1080 × 1920): the footage
+/// blown up and blurred on V1 behind a fitted, graded copy on V2 (cut with a dissolve), the same
+/// title and caption on V3 and V4.
+fn vixl_sequence(s: &mut Session, shorts: bool) -> Option<ItemId> {
+    let game = import(s, &fixture("g1440p60.mp4")?);
+    let cam = import(s, &fixture("cam1080p60.mp4")?);
+    let rate = FrameRate::FPS_60;
+    let (w, h) = if shorts { (1080u32, 1920u32) } else { (2560, 1440) };
+    let (wf, hf) = (w as f64, h as f64);
+    let grade: (&str, &[(&str, f64)]) = ("lumetri", &[("temperature", 18.0), ("contrast", 22.0), ("saturation", 115.0)]);
+    let seq = s
+        .edit("vixl bench", |p, st| {
+            let settings = SequenceSettings { width: w, height: h, frame_rate: rate, ..SequenceSettings::default() };
+            let seq = p.new_sequence("VixL bench", settings, 4, 1, None);
+            let main_track = if shorts {
+                vixl_clip(p, seq, 0, game, (0.0, 0.0, 10.0), 150.0, None, &[("gaussian_blur", &[("blurriness", 60.0)])]);
+                1
+            } else {
+                vixl_clip(
+                    p,
+                    seq,
+                    1,
+                    cam,
+                    (0.0, 0.0, 10.0),
+                    30.0,
+                    Some((wf * 0.84, hf * 0.8)),
+                    &[("crop", &[("left", 8.0), ("right", 8.0)]), ("drop_shadow", &[("distance", 12.0), ("softness", 30.0)])],
+                );
+                0
+            };
+            let fit = if shorts { 100.0 * wf / 2560.0 } else { 100.0 };
+            vixl_clip(p, seq, main_track, game, (0.0, 0.0, 4.5), fit, None, &[grade]);
+            vixl_clip(p, seq, main_track, game, (4.5, 6.0, 5.5), fit, None, &[grade]);
+            st.active_sequence = Some(seq);
+            st.open_sequences = vec![seq];
+            st.playheads.insert(seq, Tick::ZERO);
+            Ok(seq)
+        })
+        .ok()?;
+    let main_track = usize::from(shorts);
+    let first = s.project.sequence(seq)?.video_tracks[main_track].items.first()?.id;
+    s.execute("effects.apply", json!({"effect": "cross_dissolve", "clip": first.0, "edge": "out", "frames": 60})).ok()?;
+    let text = |s: &mut Session, text: &str, size: f64, track: usize, y: f64| -> Option<filmcraft_project::ClipId> {
+        let r = s
+            .execute("graphics.newText", json!({"text": text, "size": size, "track": track, "time": 0, "seconds": 10, "position": [wf * 0.5, hf * y]}))
+            .ok()?;
+        Some(filmcraft_project::ClipId(r["clip"].as_u64()?))
+    };
+    let title = text(s, "7120", if shorts { 180.0 } else { 220.0 }, 2, 0.3)?;
+    let caption = text(s, "SUBSCRIBE FOR MORE", if shorts { 70.0 } else { 90.0 }, 3, 0.85)?;
+    s.edit("vixl bench titles", |p, _| {
+        let q = p.sequence_mut(seq).expect("seq");
+        for tr in &mut q.video_tracks {
+            for it in &mut tr.items {
+                let (is_title, is_caption) = (it.id == title, it.id == caption);
+                if !(is_title || is_caption) {
+                    continue;
+                }
+                for e in it.effects.iter_mut().filter(|e| filmcraft_project::graphic::is_layer(e)) {
+                    let mut set = |k: &str, v: ParamValue| {
+                        e.params.insert(k.into(), filmcraft_project::Param::new(v));
+                    };
+                    set("stroke", ParamValue::Bool(true));
+                    set("stroke_width", ParamValue::Float(10.0));
+                    set("stroke_color", ParamValue::Color([1.0, 1.0, 1.0, 1.0]));
+                    if is_caption {
+                        set("shadow", ParamValue::Bool(true));
+                    }
+                }
+                if is_title {
+                    for id in ["transform", "four_color_gradient"] {
+                        let mut e = find_effect(id).expect("effect").instance();
+                        resolve_auto_points(&mut e, (w, h), (w, h));
+                        it.effects.push(e);
+                    }
+                }
+            }
+        }
+        Ok(())
+    })
+    .ok()?;
+    Some(seq)
 }
 
 /// Build the session for a scenario (None when its fixtures are unavailable).
@@ -759,6 +894,8 @@ pub fn scenario_session(name: &str) -> Option<(Session, ItemId)> {
             s.execute("file.openDemoProject", json!({})).ok()?;
             s.state.active_sequence?
         }
+        "vixl-1440" => vixl_sequence(&mut s, false)?,
+        "vixl-shorts" => vixl_sequence(&mut s, true)?,
         _ => {
             eprintln!("unknown scenario {name}");
             return None;

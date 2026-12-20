@@ -463,6 +463,93 @@ pub fn timeline(o: &Opts) -> Vec<Value> {
     rows
 }
 
+/// VixL: the whole app while its Program monitor plays a `vixl-1440` / `vixl-shorts` edit at
+/// 1/2 and 1/8 resolution with the title clip selected (Effect Controls lists its effects and
+/// keyframe lanes): the UI pass (update: layout and painting, monitor compositing included) and
+/// tessellation per frame at a 60 Hz pace, and the frames the monitor showed and dropped.
+pub fn ui_play(o: &Opts) -> Vec<Value> {
+    let gpu = o.gpu && Display::new(true).gpu_available();
+    let mut rows = Vec::new();
+    for name in ["vixl-1440", "vixl-shorts"] {
+        for res in ["1/2", "1/8"] {
+            let Some((mut s, seq)) = playback::scenario_session(name) else {
+                eprintln!("ui-play: {name} skipped (fixtures unavailable)");
+                continue;
+            };
+            let title = s.project.sequence(seq).and_then(|q| q.video_tracks.get(2)).and_then(|t| t.items.first()).map(|c| c.id.0);
+            if let Some(c) = title {
+                let _ = s.execute("timeline.select", json!({"clips": [c]}));
+            }
+            let (tx, rx) = std::sync::mpsc::channel();
+            let mut app = filmcraft_ui_egui::FilmcraftApp::new(s).with_control(rx);
+            // timing only: the accessibility checks have their own tests
+            let mut b = egui_kittest::Harness::builder().with_size(egui::vec2(1920.0, 1080.0)).with_max_steps(100_000).with_accessibility_check(false);
+            if gpu {
+                b = b.wgpu();
+            }
+            let harness = b.build_eframe(move |cc| {
+                filmcraft_ui_egui::framework::install_headless(&cc.egui_ctx);
+                // the Program monitor composites on the GPU, as in the app
+                if let Some(rs) = cc.wgpu_render_state.clone() {
+                    app.set_wgpu(rs);
+                }
+                app
+            });
+            let mut ui = Ui { harness, tx };
+            for _ in 0..8 {
+                ui.frame();
+            }
+            ui.call("ui.set", json!({"playbackRes": res}));
+            // let the paused frame, thumbnails and waveforms arrive
+            let settle = Instant::now();
+            while settle.elapsed() < Duration::from_millis(1500) {
+                ui.frame();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            ui.call("ui.playback", json!({"action": "play"}));
+            let (mut upd, mut tess) = (Vec::new(), Vec::new());
+            let period = Duration::from_secs_f64(1.0 / 60.0);
+            let start = Instant::now();
+            let mut next = start;
+            while start.elapsed() < Duration::from_secs(if o.quick { 3 } else { 6 }) {
+                let t0 = Instant::now();
+                ui.frame();
+                upd.push(ms(t0.elapsed()));
+                let out = ui.harness.output();
+                let t1 = Instant::now();
+                let _ = ui.harness.ctx.tessellate(out.shapes.clone(), out.pixels_per_point);
+                tess.push(ms(t1.elapsed()));
+                next += period;
+                if let Some(wait) = next.checked_duration_since(Instant::now()) {
+                    std::thread::sleep(wait);
+                }
+            }
+            let stats = ui.call("perf.stats", json!({}));
+            let st = &stats["result"];
+            let pb = &st["playback"];
+            let fr = &st["frames"];
+            eprintln!(
+                "ui-play {name} {res}: update p50 {:.2} ms, p95 {:.2} ms; tess p50 {:.2}; shown {} dropped {}; render cost {:.1} ms",
+                pct(&upd, 0.5),
+                pct(&upd, 0.95),
+                pct(&tess, 0.5),
+                pb["shown"],
+                pb["dropped"],
+                fr["renderCostMs"].as_f64().unwrap_or(0.0)
+            );
+            ui.call("ui.playback", json!({"action": "stop"}));
+            rows.push(json!({
+                "scenario": name, "res": res, "gpu": gpu, "frames": upd.len(),
+                "update_p50_ms": pct(&upd, 0.5), "update_p95_ms": pct(&upd, 0.95),
+                "tess_p50_ms": pct(&tess, 0.5),
+                "shown": pb["shown"], "dropped": pb["dropped"], "slowest": pb["slowest"],
+                "render_cost_ms": fr["renderCostMs"], "load": load_avg(),
+            }));
+        }
+    }
+    rows
+}
+
 // ------------------------------------------------------------------------------------ export
 
 /// Export throughput of a 1080p H.264 sequence (clip with AAC audio) to H.264 + AAC and ProRes.

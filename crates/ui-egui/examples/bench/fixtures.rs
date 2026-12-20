@@ -31,6 +31,7 @@ struct Spec {
 }
 
 const X264: &[&str] = &["-c:v", "libx264", "-preset", "fast", "-crf", "20", "-pix_fmt", "yuv420p"];
+const X264_G120: &[&str] = &["-c:v", "libx264", "-preset", "fast", "-crf", "20", "-pix_fmt", "yuv420p", "-g", "120"];
 const X265: &[&str] = &["-c:v", "libx265", "-preset", "fast", "-crf", "22", "-pix_fmt", "yuv420p", "-tag:v", "hvc1", "-x265-params", "log-level=error"];
 const VP9: &[&str] = &["-c:v", "libvpx-vp9", "-deadline", "realtime", "-cpu-used", "8", "-b:v", "0", "-crf", "32", "-row-mt", "1", "-pix_fmt", "yuv420p"];
 const AV1: &[&str] = &["-c:v", "libsvtav1", "-preset", "10", "-crf", "35", "-pix_fmt", "yuv420p", "-svtav1-params", "keyint=48"];
@@ -63,6 +64,9 @@ const SPECS: &[Spec] = &[
     Spec { name: "hevc2160.mp4", src: "testsrc2=s=3840x2160:r=24000/1001:d=10,noise=alls=6:allf=t", secs: 10, audio: false, codec: X265 },
     Spec { name: "vp92160.webm", src: "testsrc2=s=3840x2160:r=24000/1001:d=10,noise=alls=6:allf=t", secs: 10, audio: false, codec: VP9 },
     Spec { name: "av12160.mp4", src: "testsrc2=s=3840x2160:r=24000/1001:d=10,noise=alls=6:allf=t", secs: 10, audio: false, codec: AV1 },
+    // VixL: 60 fps screen-recording sizes (a keyframe every 2 s, as recorders write them).
+    Spec { name: "g1440p60.mp4", src: "testsrc2=s=2560x1440:r=60:d=12,noise=alls=6:allf=t", secs: 12, audio: true, codec: X264_G120 },
+    Spec { name: "cam1080p60.mp4", src: "smptehdbars=s=1920x1080:r=60:d=12,noise=alls=10:allf=t+u", secs: 12, audio: false, codec: X264_G120 },
     // Decode-speed matrix: 1080p (5 s) and 2160p (3 s) per codec, same picture content (ProRes
     // 2 s / 1 s: intra-only, every frame costs the same, and the files are large).
     Spec { name: "dec_h264_1080.mp4", src: "testsrc2=s=1920x1080:r=24000/1001:d=5,noise=alls=6:allf=t", secs: 5, audio: false, codec: X264 },

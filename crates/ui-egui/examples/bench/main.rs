@@ -90,6 +90,8 @@ fn run_section(name: &str, o: &Opts) -> Value {
         "timeline" => sections::timeline(o),
         "export" => sections::export(o),
         "project" => sections::project(o),
+        // VixL: opt-in (`--section ui-play`), not part of the default suite
+        "ui-play" => sections::ui_play(o),
         _ => panic!("unknown section {name} (one of {})", SECTIONS.join(", ")),
     };
     json!({"section": name, "rows": rows, "wall_s": t0.elapsed().as_secs_f64(), "load_before": load0, "load_after": playback::load_avg()})
