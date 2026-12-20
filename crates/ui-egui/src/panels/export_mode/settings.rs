@@ -322,7 +322,8 @@ pub(super) fn settings_column(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: R
                 if let Some(i) = combo_why(ui, &mut reg, "export.format", ex.settings.format.label(), &labels, ui.available_width() - 4.0) {
                     let f = Format::ALL[i];
                     if f != ex.settings.format {
-                        // a format switch starts from that format's defaults (keeping size / rate / range)
+                        // a format switch starts from that format's defaults (keeping size / rate / range,
+                        // and whether the hardware encoder and the GPU may be used)
                         let keep = ex.settings.clone();
                         ex.settings = ExportSettings {
                             format: f,
@@ -330,6 +331,8 @@ pub(super) fn settings_column(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: R
                             frame_rate: keep.frame_rate,
                             effects: keep.effects,
                             metadata: keep.metadata,
+                            hardware_encoding: keep.hardware_encoding,
+                            gpu_rendering: keep.gpu_rendering,
                             ..Default::default()
                         };
                     }

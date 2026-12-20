@@ -290,6 +290,9 @@ impl FilmcraftApp {
         if !self.ui.kf_presets_placed {
             self.place_keyframe_presets_panel();
         }
+        if !self.ui.export.fast_exports {
+            self.ui.export.turn_on_fast_exports();
+        }
         self.frames.set_context(ctx);
         self.frames.pump(std::time::Duration::from_millis(if self.playback.playing { 24 } else { 40 }));
         self.session.poll_persistence();

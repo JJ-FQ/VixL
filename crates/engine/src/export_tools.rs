@@ -89,21 +89,40 @@ impl ExportPresetLibrary {
 
     /// Built-in and user presets (user presets shadow built-ins of the same name).
     pub fn all(&self) -> Vec<ExportPreset> {
-        let mut v: Vec<ExportPreset> =
-            filmcraft_export::builtin_presets().into_iter().filter(|b| !self.user.iter().any(|u| preset_key(&u.name) == preset_key(&b.name))).collect();
+        let mut v: Vec<ExportPreset> = filmcraft_export::builtin_presets()
+            .into_iter()
+            .filter(|b| !self.user.iter().any(|u| preset_key(&u.name) == preset_key(&b.name)))
+            .map(fast_by_default)
+            .collect();
         v.extend(self.user.iter().cloned());
         v
     }
 
     pub fn find(&self, name: &str) -> Option<ExportPreset> {
         let k = preset_key(name);
-        self.user.iter().find(|p| preset_key(&p.name) == k).cloned().or_else(|| filmcraft_export::presets::find_builtin(name))
+        self.user.iter().find(|p| preset_key(&p.name) == k).cloned().or_else(|| builtin_preset(name))
     }
 
     pub fn is_favorite(&self, name: &str) -> bool {
         let k = preset_key(name);
         self.favorites.iter().any(|f| preset_key(f) == k)
     }
+}
+
+/// A built-in export preset as this app offers it: [`fast_by_default`].
+pub fn builtin_preset(name: &str) -> Option<ExportPreset> {
+    filmcraft_export::presets::find_builtin(name).map(fast_by_default)
+}
+
+/// VixL: built-in presets export with the machine's hardware encoder and on its GPU
+/// (`HardwareEncoding::Auto`, `GpuRendering::Auto`). Each falls back per export, to the software
+/// encoder where there is no hardware encoder or it does not take the settings, and to the CPU
+/// renderer for frames the GPU cannot render. Off in the export crate's own defaults keeps its
+/// exports byte-reproducible; a user preset keeps what was saved in it.
+fn fast_by_default(mut preset: ExportPreset) -> ExportPreset {
+    preset.settings.hardware_encoding = HardwareEncoding::Auto;
+    preset.settings.gpu_rendering = GpuRendering::Auto;
+    preset
 }
 
 fn file_bytes(presets: &[ExportPreset], favorites: &[String]) -> Vec<u8> {

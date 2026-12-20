@@ -619,6 +619,24 @@ fn h264_presets_hit_their_bitrates() {
     }
 }
 
+/// VixL: the built-in presets export on the machine's hardware encoder and GPU (each falls back to
+/// the software path per export); turning either off, in the export or in a saved preset, sticks.
+#[test]
+fn builtin_presets_use_the_hardware_encoder_and_the_gpu() {
+    use filmcraft_export::{GpuRendering, HardwareEncoding};
+    let mut s = demo();
+    let resolved = |s: &Session, p: Value| {
+        let (_, st) = crate::export_tools::settings_from_params(s, &p, "file.exportMedia").unwrap();
+        (st.hardware_encoding == HardwareEncoding::Auto, st.gpu_rendering == GpuRendering::Auto)
+    };
+    let default = filmcraft_export::presets::DEFAULT_PRESET;
+    assert_eq!(resolved(&s, json!({"path": "x.mp4", "preset": default})), (true, true));
+    assert!(s.export_presets.all().iter().all(|p| p.settings.hardware_encoding == HardwareEncoding::Auto && p.settings.gpu_rendering == GpuRendering::Auto));
+    assert_eq!(resolved(&s, json!({"path": "x.mp4", "preset": default, "hardwareEncoding": "off", "gpuRendering": "off"})), (false, false));
+    s.execute("export.presets.save", json!({"name": "Software only", "from": default, "hardwareEncoding": "off", "gpuRendering": "off"})).unwrap();
+    assert_eq!(resolved(&s, json!({"path": "x.mp4", "preset": "Software only"})), (false, false));
+}
+
 #[test]
 fn user_presets_persist_with_favourites_import_and_export() {
     let dir = Scratch::new("library");

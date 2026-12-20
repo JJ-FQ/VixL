@@ -83,11 +83,31 @@ pub struct ExportUi {
     /// Range follows them again (Source In/Out with marks set, else Entire Source; #2749). Part of
     /// the state, so a `ui.set` of other export fields keeps it (and a chosen Range stays).
     pub range_for: Option<(u64, Option<i64>, Option<i64>)>,
+    /// VixL: hardware encoding and GPU rendering have been turned on for these settings. Settings
+    /// saved before both became the default get them once ([`ExportUi::turn_on_fast_exports`]);
+    /// turned off after that, they stay off.
+    #[serde(default = "saved_before_fast_exports")]
+    pub fast_exports: bool,
+}
+
+/// Export state saved before [`ExportUi::fast_exports`] existed.
+fn saved_before_fast_exports() -> bool {
+    false
+}
+
+impl ExportUi {
+    /// VixL: turn on the hardware encoder and GPU rendering, once, for export settings saved
+    /// while both were off by default (a 46 s short took a quarter of an hour on the CPU).
+    pub fn turn_on_fast_exports(&mut self) {
+        self.fast_exports = true;
+        self.settings.hardware_encoding = filmcraft_engine::export::HardwareEncoding::Auto;
+        self.settings.gpu_rendering = filmcraft_engine::export::GpuRendering::Auto;
+    }
 }
 
 impl Default for ExportUi {
     fn default() -> Self {
-        let preset = filmcraft_engine::export::presets::find_builtin(DEFAULT_PRESET).map(|p| p.settings).unwrap_or_default();
+        let preset = filmcraft_engine::export_tools::builtin_preset(DEFAULT_PRESET).map(|p| p.settings).unwrap_or_default();
         ExportUi {
             preset: DEFAULT_PRESET.into(),
             settings: preset,
@@ -103,6 +123,7 @@ impl Default for ExportUi {
             quick_path: String::new(),
             quick_preset: String::new(),
             range_for: None,
+            fast_exports: true,
         }
     }
 }
