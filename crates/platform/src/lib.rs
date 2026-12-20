@@ -4,7 +4,7 @@
 //! [`register`] puts the platform's hardware decoder factory in front of FilmCraft's own decoders
 //! (`filmcraft_codecs::register_video_decoder`). Today that is VideoToolbox on macOS for H.264
 //! (`avcC`) and HEVC (`hvcC`) streams, 8- and 10-bit, 4:2:0 and 4:2:2; Media Foundation / DXVA on
-//! Windows; NVDEC ([`nvdec`], NVIDIA's driver) and VA-API ([`vaapi`]) on Linux for H.264 and HEVC; on other systems (and on
+//! Windows, with NVDEC behind it for the H.264 / HEVC streams it declines; NVDEC ([`nvdec`], NVIDIA's driver) and VA-API ([`vaapi`]) on Linux for H.264 and HEVC; on other systems (and on
 //! Linux with neither) registration does nothing and reports [`Availability::Unavailable`]. It also registers a
 //! hardware H.264 encoder factory (`filmcraft_export::register_encoder`) that only acts when an
 //! export asks for it (`ExportSettings::hardware_encoding` = `Auto`), see [`hardware_encode`]; on
@@ -40,7 +40,7 @@ pub mod hardware_encode;
 pub mod hybrid;
 #[cfg(target_os = "windows")]
 pub mod media_foundation;
-#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+#[cfg(all(any(target_os = "linux", target_os = "windows"), target_pointer_width = "64"))]
 pub mod nvdec;
 #[cfg(any(target_os = "windows", all(target_os = "linux", target_pointer_width = "64")))]
 pub mod nvenc;
@@ -107,8 +107,25 @@ pub fn register() -> Availability {
         // Export ▸ Hardware encoding (NVENC H.264): in front of the software encoder, taking an
         // export only when asked for and when NVENC can do it
         ENCODERS.call_once(|| filmcraft_export::register_encoder(nvenc::export::factory));
+        // NVDEC (the NVIDIA GPU's own decoder) goes behind Media Foundation, which decodes on the
+        // display adapter: it takes the H.264 / HEVC streams Media Foundation declines (HEVC without
+        // the system's HEVC extension, no DXVA profile for the stream) before the software decoders do.
+        // Only the driver libraries are looked for here; the GPU is woken by the first stream it takes.
+        #[cfg(target_pointer_width = "64")]
+        let nvidia = match nvdec::cuvid::libraries() {
+            Ok(()) => {
+                filmcraft_codecs::register_video_decoder(nvdec_factory);
+                true
+            }
+            Err(why) => {
+                log::info!("no NVDEC hardware decoding: {why}");
+                false
+            }
+        };
+        #[cfg(not(target_pointer_width = "64"))]
+        let nvidia = false;
         filmcraft_codecs::register_video_decoder(media_foundation_factory);
-        filmcraft_codecs::hw::set_hw_backend("Media Foundation");
+        filmcraft_codecs::hw::set_hw_backend(if nvidia { "Media Foundation, NVDEC" } else { "Media Foundation" });
         Availability::Available("Media Foundation")
     }
     #[cfg(target_os = "linux")]
@@ -180,7 +197,14 @@ pub fn hardware_decoder_for(entry: &filmcraft_isobmff::SampleEntry) -> bool {
     }
     #[cfg(target_os = "windows")]
     {
-        media_foundation::stream_info(entry).is_some_and(|info| media_foundation::MfDecoder::new(info).is_ok())
+        if media_foundation::stream_info(entry).is_some_and(|info| media_foundation::MfDecoder::new(info).is_ok()) {
+            return true;
+        }
+        #[cfg(target_pointer_width = "64")]
+        if filmcraft_codecs::hw::NalStreamInfo::from_entry(entry).and_then(|r| r.ok()).is_some_and(|info| nvdec::NvDecoder::new(info).is_ok()) {
+            return true;
+        }
+        false
     }
     #[cfg(target_os = "linux")]
     {
@@ -230,6 +254,11 @@ pub fn media_foundation_factory(entry: &filmcraft_isobmff::SampleEntry) -> Optio
         Ok(mf) => Some(Ok(Box::new(HybridDecoder::new(Box::new(mf), entry.clone(), info)))),
         Err(why) => {
             log::info!("hardware decoding declined for {} video: {why}", entry.codec.name());
+            // with NVDEC behind this factory, that one counts the decline (or takes the stream)
+            #[cfg(target_pointer_width = "64")]
+            if filmcraft_codecs::video_decoder_registered(nvdec_factory) {
+                return None;
+            }
             filmcraft_codecs::hw::note_hw_declined();
             None
         }
@@ -256,8 +285,9 @@ pub fn vaapi_factory(entry: &filmcraft_isobmff::SampleEntry) -> Option<filmcraft
 }
 
 /// The NVDEC factory: a [`HybridDecoder`] around [`nvdec::NvDecoder`] for H.264 and HEVC streams
-/// this system's NVIDIA GPU decodes, `None` otherwise (VA-API and the software decoders keep those).
-#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+/// this system's NVIDIA GPU decodes, `None` otherwise (VA-API on Linux and the software decoders keep
+/// those). On Windows it sits behind Media Foundation and sees only what that declined.
+#[cfg(all(any(target_os = "linux", target_os = "windows"), target_pointer_width = "64"))]
 pub fn nvdec_factory(entry: &filmcraft_isobmff::SampleEntry) -> Option<filmcraft_codecs::Result<Box<dyn filmcraft_codecs::VideoDecoder>>> {
     if !filmcraft_codecs::hw::hardware_decoding() {
         return None;
@@ -268,9 +298,11 @@ pub fn nvdec_factory(entry: &filmcraft_isobmff::SampleEntry) -> Option<filmcraft
         Err(why) => {
             log::info!("NVDEC declined {} video: {why}", entry.codec.name());
             // with VA-API behind this factory, that one counts the decline (or takes the stream)
-            if !filmcraft_codecs::video_decoder_registered(vaapi_factory) {
-                filmcraft_codecs::hw::note_hw_declined();
+            #[cfg(target_os = "linux")]
+            if filmcraft_codecs::video_decoder_registered(vaapi_factory) {
+                return None;
             }
+            filmcraft_codecs::hw::note_hw_declined();
             None
         }
     }

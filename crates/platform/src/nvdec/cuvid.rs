@@ -1,6 +1,6 @@
 //! Synchronous NVDEC parser callbacks and CUDA readback. All driver handles stay here.
 use std::cell::Cell;
-use std::ffi::c_void;
+use std::ffi::{c_ulong, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
 
@@ -14,7 +14,7 @@ use super::ffi::{
     cudaVideoCodec_HEVC, cudaVideoCreate_PreferCUVID, cudaVideoDeinterlaceMode_Weave, cudaVideoSurfaceFormat_NV12, cudaVideoSurfaceFormat_P016,
 };
 use crate::biplanar::{Biplanar, Geometry, to_frame};
-use crate::nvenc::device::Device;
+use crate::nvenc::device::CudaDevice as Device;
 
 const MAX_SURFACES: u32 = 64;
 const MAX_FRAME_BYTES: usize = 256 * 1024 * 1024;
@@ -38,7 +38,7 @@ impl Api {
         // SAFETY: symbols have the signatures in NVIDIA's public headers. The caller
         // retains the returned library until all handles using these pointers are destroyed.
         unsafe {
-            let library = libloading::Library::new("libnvcuvid.so.1").map_err(|e| format!("no NVIDIA NVDEC library: {e}"))?;
+            let library = crate::nvenc::device::driver_library("libnvcuvid.so.1", "nvcuvid.dll").map_err(|e| format!("no NVIDIA NVDEC library: {e}"))?;
             let api = Self {
                 caps: *library.get(b"cuvidGetDecoderCaps\0").map_err(|e| e.to_string())?,
                 create_decoder: *library.get(b"cuvidCreateDecoder\0").map_err(|e| e.to_string())?,
@@ -150,13 +150,13 @@ impl State {
         }
         // SAFETY: plain C data (integers and pointers) permits an all-zero initialization.
         let mut info: CUVIDDECODECREATEINFO = unsafe { std::mem::zeroed() };
-        info.ulWidth = u64::from(self.coded.0);
-        info.ulHeight = u64::from(self.coded.1);
-        info.ulNumDecodeSurfaces = u64::from(surfaces);
+        info.ulWidth = c_ulong::from(self.coded.0);
+        info.ulHeight = c_ulong::from(self.coded.1);
+        info.ulNumDecodeSurfaces = c_ulong::from(surfaces);
         info.CodecType = self.codec;
         info.ChromaFormat = cudaVideoChromaFormat_420;
         info.ulCreationFlags = cudaVideoCreate_PreferCUVID;
-        info.bitDepthMinus8 = u64::from(self.geometry.bits.saturating_sub(8));
+        info.bitDepthMinus8 = c_ulong::from(self.geometry.bits.saturating_sub(8));
         info.ulMaxWidth = info.ulWidth;
         info.ulMaxHeight = info.ulHeight;
         let right = i16::try_from(self.coded.0).map_err(|_| "NVDEC width overflows")?;
@@ -431,7 +431,7 @@ impl Session {
         }
         Ok(())
     }
-    fn parse(&mut self, payload: &[u8], pts: i64, flags: u64) -> Result<Vec<(i64, VideoFrame)>, String> {
+    fn parse(&mut self, payload: &[u8], pts: i64, flags: c_ulong) -> Result<Vec<(i64, VideoFrame)>, String> {
         if let Some(error) = &self.state().error {
             return Err(error.clone());
         }
@@ -442,7 +442,7 @@ impl Session {
         let _current = self.device.push_current()?;
         let mut packet = CUVIDSOURCEDATAPACKET {
             flags,
-            payload_size: u64::try_from(payload.len()).map_err(|_| "NVDEC packet length overflows")?,
+            payload_size: c_ulong::try_from(payload.len()).map_err(|_| "NVDEC packet length overflows")?,
             payload: if payload.is_empty() { ptr::null() } else { payload.as_ptr() },
             timestamp: pts,
         };
@@ -555,12 +555,19 @@ impl Drop for Session {
         }
     }
 }
+/// Whether both driver libraries load, without starting CUDA (which wakes a sleeping GPU).
+pub fn libraries() -> Result<(), String> {
+    let (_api, _library) = Api::load()?;
+    // SAFETY: NVIDIA's CUDA driver library; loading it runs no CUDA call.
+    unsafe { crate::nvenc::device::driver_library("libcuda.so.1", "nvcuda.dll") }.map(drop).map_err(|e| format!("no NVIDIA CUDA driver: {e}"))
+}
+
 /// Load both drivers and retain a primary context; does not create a decoder or parse video.
 pub fn probe() -> Result<String, String> {
     let (_api, _library) = Api::load()?;
     let device = Device::new()?;
     let _current = device.push_current()?;
-    Ok("NVDEC (libnvcuvid, first CUDA device)".into())
+    Ok("NVDEC (nvcuvid, first CUDA device)".into())
 }
 
 #[cfg(test)]

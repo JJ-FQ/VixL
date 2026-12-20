@@ -1,10 +1,35 @@
-//! Devices passed to nvEncOpenEncodeSessionEx. Public APIs are safe; handles stay in this module.
+//! Devices passed to nvEncOpenEncodeSessionEx, and the CUDA context NVDEC decodes on. Public APIs
+//! are safe; handles stay in this module.
 use std::ffi::c_void;
 
 #[cfg(target_os = "linux")]
 pub use cuda::Device;
+/// The CUDA driver's primary context: NVENC's device on Linux, NVDEC's on Linux and Windows.
+#[cfg(target_pointer_width = "64")]
+pub use cuda::Device as CudaDevice;
 #[cfg(target_os = "windows")]
 pub use directx::Device;
+
+/// An NVIDIA driver library: by its soname on Linux, and on Windows only from System32 (where the
+/// driver installs it), never from the working or application directory.
+///
+/// # Safety
+/// Loading runs the library's initialisers: call it only for NVIDIA's own driver libraries.
+#[cfg(target_pointer_width = "64")]
+pub(crate) unsafe fn driver_library(linux: &str, windows: &str) -> Result<libloading::Library, libloading::Error> {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = linux;
+        // SAFETY: the caller's contract; System32 is searched alone.
+        unsafe { libloading::os::windows::Library::load_with_flags(windows, libloading::os::windows::LOAD_LIBRARY_SEARCH_SYSTEM32) }.map(Into::into)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = windows;
+        // SAFETY: the caller's contract.
+        unsafe { libloading::Library::new(linux) }
+    }
+}
 
 #[cfg(target_os = "windows")]
 mod directx {
@@ -64,7 +89,7 @@ mod directx {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(target_pointer_width = "64")]
 mod cuda {
     use super::c_void;
     use std::marker::PhantomData;
@@ -94,12 +119,13 @@ mod cuda {
     }
 
     impl Device {
+        #[cfg(target_os = "linux")]
         pub const KIND: u32 = super::super::ffi::NV_ENC_DEVICE_TYPE_CUDA;
         pub fn new() -> Result<Self, String> {
             // SAFETY: CUDA driver API signatures from NVIDIA's public Driver API reference.
             // Resolve all symbols before retaining; keep the library alive until after release.
             unsafe {
-                let library = libloading::Library::new("libcuda.so.1").map_err(|e| format!("no NVIDIA CUDA driver: {e}"))?;
+                let library = super::driver_library("libcuda.so.1", "nvcuda.dll").map_err(|e| format!("no NVIDIA CUDA driver: {e}"))?;
                 let init: libloading::Symbol<Init> = library.get(b"cuInit\0").map_err(|e| e.to_string())?;
                 let get: libloading::Symbol<GetDevice> = library.get(b"cuDeviceGet\0").map_err(|e| e.to_string())?;
                 let retain: libloading::Symbol<Retain> = library.get(b"cuDevicePrimaryCtxRetain\0").map_err(|e| e.to_string())?;
@@ -125,6 +151,7 @@ mod cuda {
                 Ok(Self { context, ordinal, release, _library: library })
             }
         }
+        #[cfg(target_os = "linux")]
         pub fn as_raw(&self) -> *mut c_void {
             self.context
         }

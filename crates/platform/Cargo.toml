@@ -56,6 +56,9 @@ windows = { version = "0.62", features = [
     "Win32_System_LibraryLoader",
     "Win32_UI_WindowsAndMessaging",
 ] }
+# NVDEC (nvcuvid.dll) and the CUDA driver (nvcuda.dll) are loaded at run time from System32, as on
+# Linux (ISC; already in the lockfile through wgpu).
+libloading = "0.8"
 
 # Linux: libva (VA-API) is loaded at run time with libloading (ISC; already in the lockfile through
 # wgpu), so building needs no libva headers and a system without libva simply decodes in software.

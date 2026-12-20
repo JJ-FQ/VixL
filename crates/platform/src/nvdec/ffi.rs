@@ -24,7 +24,9 @@
 //
 
 //! NVDEC declarations transcribed from NVIDIA's MIT headers (NVDEC API 13.1).
-//! Linux LP64 only; C `tcu_ulong` is an unsigned long, not a u32.
+//! 64-bit Linux (LP64) and Windows (LLP64): C `tcu_ulong` is an unsigned long, 8 bytes on Linux and
+//! 4 on Windows, as `c_ulong` is (`abi_tests` checks both layouts). `CUDAAPI` is `__stdcall` on
+//! Windows, which x86-64 and AArch64 treat as the C convention.
 #![allow(non_snake_case, non_camel_case_types, non_upper_case_globals, dead_code)]
 use std::ffi::{c_int, c_uint, c_ulong, c_void};
 pub const cudaVideoCodec_H264: c_int = 4;

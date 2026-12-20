@@ -1,10 +1,11 @@
-//! Hardware decoding through NVDEC (Linux, NVIDIA's proprietary driver).
+//! Hardware decoding through NVDEC (NVIDIA's driver; 64-bit Linux and Windows).
 //!
-//! Unlike VA-API, NVDEC brings its own stream parser (`libnvcuvid`): [`cuvid::Session`] is fed
+//! Unlike VA-API, NVDEC brings its own stream parser (`libnvcuvid.so.1` / `nvcuvid.dll`, with the
+//! CUDA driver `libcuda.so.1` / `nvcuda.dll`; on Windows both only from System32): [`cuvid::Session`] is fed
 //! Annex B access units and returns pictures in presentation order, read back from the GPU through
 //! the CUDA driver. Both libraries are loaded at run time; without them there is no NVDEC decoder,
 //! never a failure to start. H.264 8-bit and HEVC 8- / 10-bit, 4:2:0 progressive; everything else
-//! stays with VA-API or in software.
+//! stays with VA-API or in software. On Windows it takes the streams Media Foundation declines.
 //!
 //! The FFI is in [`ffi`] (declarations) and [`cuvid`] (calls); the rest of this module is safe code.
 
