@@ -34,6 +34,44 @@ pub struct PlaybackDetails {
     /// How many times a second the window is drawn.
     pub window_fps: f64,
     pub slowest: Option<Slowest>,
+    /// The pictures decoded since the play started, and by what.
+    pub decoding: DecodeCounts,
+}
+
+/// VixL: the decoders' process-wide counters ([`filmcraft_codecs::gop_stats`],
+/// [`filmcraft_codecs::hw::hw_stats`]); two snapshots subtract to what a play decoded.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DecodeCounts {
+    /// Pictures output by any decoder.
+    pub pictures: u64,
+    /// Of those, the hardware decoders' pictures.
+    pub hardware: u64,
+    /// Streams the hardware decoder declined (they decode in software).
+    pub declined: u64,
+    /// Hardware decoders that failed and went on in software.
+    pub fallbacks: u64,
+}
+
+impl DecodeCounts {
+    pub fn now() -> Self {
+        let hw = filmcraft_codecs::hw::hw_stats();
+        Self { pictures: filmcraft_codecs::gop_stats().frames, hardware: hw.frames, declined: hw.declined, fallbacks: hw.fallbacks }
+    }
+
+    /// What was decoded between `start` and `self`.
+    pub fn since(self, start: Self) -> Self {
+        Self {
+            pictures: self.pictures.saturating_sub(start.pictures),
+            hardware: self.hardware.saturating_sub(start.hardware),
+            declined: self.declined.saturating_sub(start.declined),
+            fallbacks: self.fallbacks.saturating_sub(start.fallbacks),
+        }
+    }
+
+    /// Pictures the software decoders output.
+    pub fn software(self) -> u64 {
+        self.pictures.saturating_sub(self.hardware)
+    }
 }
 
 /// How much of a frame's time a step may take before it counts as too slow: the frame workers'
@@ -73,6 +111,7 @@ pub fn playback_details(app: &FilmcraftApp, target: Option<crate::frames::Target
         workers,
         window_fps,
         slowest: slowest_step(fps, decode, effects, workers, window_fps),
+        decoding: DecodeCounts::now().since(app.playback.decode_start),
     }
 }
 
@@ -90,6 +129,15 @@ pub fn stats(app: &FilmcraftApp) -> Value {
         "draftDecode": app.session.prefs.playback.draft_decode,
         // VixL: the step the Program monitor's playback details name as too slow (last play)
         "slowest": app.playback.details.and_then(|d| d.slowest).map(|s| format!("{s:?}").to_lowercase()),
+        // VixL: the pictures the last play decoded, in hardware (which backend) and in software
+        "decoding": app.playback.details.map(|d| json!({
+            "hardware": d.decoding.hardware,
+            "software": d.decoding.software(),
+            "declined": d.decoding.declined,
+            "fallbacks": d.decoding.fallbacks,
+            "backend": filmcraft_codecs::hw::hw_backend(),
+            "hardwareDecoding": filmcraft_codecs::hw::hardware_decoding(),
+        })),
     });
     #[cfg(not(target_arch = "wasm32"))]
     {

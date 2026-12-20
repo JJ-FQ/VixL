@@ -267,7 +267,45 @@ fn details_lines(d: &crate::perf::PlaybackDetails) -> Vec<String> {
         None if d.dropped > 0 => tl!("No step is too slow on its own: frames were late at the start of play or after a jump"),
         None => tl!("Keeping up with the frame rate"),
     };
-    vec![first, costs, verdict.to_string()]
+    let mut lines = vec![first, costs];
+    lines.extend(decoder_line(d.decoding, filmcraft_codecs::hw::hw_backend(), filmcraft_codecs::hw::hardware_decoding()));
+    lines.push(verdict.to_string());
+    lines
+}
+
+/// VixL: which decoders the play used: the system's hardware decoder (`backend`) or FilmCraft's
+/// software decoders, and why not hardware when it can tell. None when nothing was decoded (every
+/// picture came from the cache).
+fn decoder_line(d: crate::perf::DecodeCounts, backend: Option<&str>, hardware_on: bool) -> Option<String> {
+    let software = d.software();
+    if d.pictures == 0 {
+        return None;
+    }
+    let backend = backend.unwrap_or("");
+    let mut line = if software == 0 {
+        tlf!("Decoded in hardware ({backend})", backend)
+    } else if d.hardware == 0 {
+        tl!("Decoded in software").to_string()
+    } else {
+        tlf!("Decoded {hardware} pictures in hardware ({backend}), {software} in software", hardware = d.hardware, backend, software)
+    };
+    if software > 0 {
+        let why = if !hardware_on {
+            Some(tl!("hardware decoding is off in Settings > Playback"))
+        } else if backend.is_empty() {
+            Some(tl!("no hardware decoder on this system"))
+        } else if d.fallbacks > 0 {
+            Some(tl!("a hardware decoder failed and went on in software"))
+        } else if d.declined > 0 {
+            Some(tl!("the hardware decoder declined some footage"))
+        } else {
+            None
+        };
+        if let Some(why) = why {
+            line = format!("{line}: {why}");
+        }
+    }
+    Some(line)
 }
 
 /// The monitor's settings as drawn: cinema mode shows the finished picture, and the saved settings
@@ -1447,6 +1485,20 @@ mod tests {
 
     use super::*;
     use crate::frames::Rgba;
+
+    /// VixL: the playback details say whether a play decoded in hardware, and why not when it can.
+    #[test]
+    fn the_decoder_line_says_hardware_or_why_not() {
+        use crate::perf::DecodeCounts;
+        let hw = DecodeCounts { pictures: 120, hardware: 120, ..Default::default() };
+        assert!(decoder_line(hw, Some("Media Foundation"), true).is_some_and(|l| l.contains("hardware") && l.contains("Media Foundation")));
+        let sw = DecodeCounts { pictures: 120, ..Default::default() };
+        let off = decoder_line(sw, Some("Media Foundation"), false).unwrap_or_default();
+        assert!(off.contains("software") && off.contains("Settings"), "{off}");
+        let declined = decoder_line(DecodeCounts { declined: 1, ..sw }, Some("Media Foundation"), true).unwrap_or_default();
+        assert!(declined.contains("declined"), "{declined}");
+        assert!(decoder_line(DecodeCounts::default(), Some("Media Foundation"), true).is_none(), "nothing decoded, nothing to say");
+    }
 
     fn flat(w: usize, h: usize, rgba: [u8; 4]) -> Rgba {
         Rgba { w, h, px: rgba.iter().copied().cycle().take(w * h * 4).collect() }

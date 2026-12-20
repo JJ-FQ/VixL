@@ -44,6 +44,7 @@ impl FilmcraftApp {
         // A loop restart keeps counting into the same meter.
         if !self.playback.playing || self.playback.speed != speed {
             self.playback.meter.start(speed);
+            self.playback.decode_start = crate::perf::DecodeCounts::now();
         }
         self.playback.playing = true;
         self.playback.speed = speed;

@@ -172,6 +172,8 @@ pub struct Playback {
     pub meter: frames::PlaybackMeter,
     /// VixL: what the current (or last) play of the Program monitor cost, for its playback details.
     pub details: Option<perf::PlaybackDetails>,
+    /// VixL: the decoders' counters when the current (or last) play started.
+    pub decode_start: perf::DecodeCounts,
     /// Waiting for the first frames before starting the clock: when the wait began (monotonic host time,
     /// s; negative = not yet stamped), and whether the Program monitor has them ready.
     pub preroll: Option<f64>,

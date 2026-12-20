@@ -29,6 +29,8 @@ filmcraft-text = { workspace = true }
 filmcraft-captions = { workspace = true }
 filmcraft-audio-dsp = { workspace = true }
 filmcraft-engine = { workspace = true }
+# the playback details name the decoder a play used (hardware or software)
+filmcraft-codecs = { workspace = true }
 filmcraft-export = { workspace = true }
 filmcraft-gpu = { workspace = true }
 filmcraft-scopes = { workspace = true }
@@ -55,7 +57,6 @@ cpu-time = "1"
 [dev-dependencies]
 pollster = "1"
 filmcraft-audio-dsp = { workspace = true, features = ["test-util"] }
-filmcraft-codecs = { workspace = true }
 # the bench registers OS hardware decoders as the desktop app does (dev-dependency only: ui-egui
 # itself stays OS-independent and web-portable)
 filmcraft-platform = { workspace = true }
