@@ -562,6 +562,43 @@ fn keyframed_effects_follow_time() {
     }
 }
 
+/// VixL: Transform with its own shutter angle, moving, keeps its motion blur on the GPU (the mean
+/// of its time samples, `FxOp::MotionResample`), alone and between other effects, and matches the
+/// CPU there.
+#[test]
+fn transform_motion_blur_matches_the_cpu() {
+    let Some((dev, q)) = device() else {
+        eprintln!("no GPU adapter; skipping");
+        return;
+    };
+    let mut c = GpuCompositor::new(&dev, &q);
+    let (w, h) = (64u32, 40u32);
+    let px = picture(w, h);
+    let frame = VideoFrame::rgba_f32(w, h, px.clone());
+    let mut tr = effect("transform", &[("shutter_override", ParamValue::Bool(true)), ("shutter_angle", fl(360.0)), ("opacity", fl(80.0))]);
+    let p = tr.params.get_mut("position").expect("position");
+    p.put_keyframe(Tick::ZERO, pt(10.0, 12.0));
+    p.put_keyframe(Tick::from_seconds_f64(0.5), pt(54.0, 30.0));
+    let r = tr.params.get_mut("rotation").expect("rotation");
+    r.put_keyframe(Tick::ZERO, fl(0.0));
+    r.put_keyframe(Tick::from_seconds_f64(0.5), fl(40.0));
+    let cx = cx(Tick::from_seconds_f64(0.2), 1.0);
+    let blur = effect("gaussian_blur", &[("blurriness", fl(6.0))]);
+    let bc = effect("brightness_contrast", &[("brightness", fl(20.0))]);
+    for chain in [vec![&tr], vec![&blur, &tr, &bc], vec![&tr, &tr]] {
+        let ops: Vec<FxOp> = chain.iter().map(|e| FxOp::eval(e, &cx, w as usize, h as usize).expect("GPU op")).collect();
+        assert!(ops.iter().all(FxOp::gpu_ok));
+        assert!(ops.iter().any(|op| matches!(op, FxOp::MotionResample(v) if v.len() > 1)), "the motion is blurred");
+        let mut cpu = filmcraft_render::Image { w: w as usize, h: h as usize, px: px.clone() };
+        for op in &ops {
+            op.apply(&mut cpu);
+        }
+        let (_, _, gpu) = c.effect_image(&frame, &LayerFx { size: (w, h), decimation: 1, turns: 0, ops }).expect("effect image");
+        let (worst, flips) = compare(&cpu.px, &gpu);
+        assert!(worst < EXACT && flips == 0.0, "{} effects: {worst}, {flips}", chain.len());
+    }
+}
+
 /// Hostile values: non-finite parameters stay on the CPU (`gpu_ok` is false), huge radii and
 /// sizes are capped as on the CPU and run in bounded time on the GPU.
 #[test]

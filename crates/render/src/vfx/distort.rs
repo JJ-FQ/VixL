@@ -235,14 +235,48 @@ pub fn rotate_3d(img: &mut Image, e: &EffectInstance, cx: &FxCtx) {
 
 /// Transform: affine place, with optional shutter-angle motion blur when the override is on.
 pub fn transform_fx(img: &mut Image, e: &EffectInstance, cx: &FxCtx) {
+    let samples = transform_samples(e, cx, img.w, img.h);
+    let place = |im: &mut Image, (m, op): &(Affine, f32)| {
+        affine_warp(im, m);
+        if *op < 1.0 - 1e-5 {
+            im.px.par_chunks_mut(4).for_each(|p| {
+                for v in p.iter_mut() {
+                    *v *= *op;
+                }
+            });
+        }
+    };
+    if let [one] = samples.as_slice() {
+        place(img, one);
+        return;
+    }
+    // the mean of the picture placed at each time sample (motion blur)
+    let src = img.clone();
+    let parts: Vec<Image> = samples
+        .par_iter()
+        .map(|s| {
+            let mut c = src.clone();
+            place(&mut c, s);
+            c
+        })
+        .collect();
+    let inv = 1.0 / parts.len() as f32;
+    img.px.par_iter_mut().enumerate().for_each(|(i, v)| *v = parts.iter().map(|p| p.px[i]).sum::<f32>() * inv);
+}
+
+/// VixL: Transform's placement of a `w`×`h` picture (the map and its Opacity) at each time sample
+/// of its motion blur: seven spread over its own shutter angle (one sequence frame at 360°), or
+/// one without it. One too when nothing it animates changes within the shutter: the seven would
+/// be the same picture, so a still Transform costs one placement (and stays on the GPU).
+pub(crate) fn transform_samples(e: &EffectInstance, cx: &FxCtx, w: usize, h: usize) -> Vec<(Affine, f32)> {
     let fps = cx.frame_rate.max(1.0);
     let angle = fv(e, "shutter_angle", cx);
     let n = if bv(e, "shutter_override") && angle > 0.5 { 7 } else { 1 };
     let span = (angle as f64 / 360.0) / fps;
-    motion_blurred(img, n, |im, k| {
-        let t = cx.t + Tick::from_seconds_f64(k * span);
+    let probe = Image { w, h, px: Vec::new() };
+    let at = |k: f64| {
         let cx2 = FxCtx {
-            t,
+            t: cx.t + Tick::from_seconds_f64(k * span),
             px_scale: cx.px_scale,
             mask_scale: cx.mask_scale,
             seconds: cx.seconds + k * span,
@@ -253,8 +287,8 @@ pub fn transform_fx(img: &mut Image, e: &EffectInstance, cx: &FxCtx) {
             frame_rate: cx.frame_rate,
             working: cx.working,
         };
-        let anchor = crate::effects::point(e, "anchor", &cx2, im);
-        let pos = crate::effects::point(e, "position", &cx2, im);
+        let anchor = crate::effects::point(e, "anchor", &cx2, &probe);
+        let pos = crate::effects::point(e, "position", &cx2, &probe);
         let sh = crate::effects::f(e, "scale_height", &cx2) as f64 / 100.0;
         let sw = if crate::effects::b(e, "uniform_scale") { sh } else { crate::effects::f(e, "scale_width", &cx2) as f64 / 100.0 };
         let rot = crate::effects::f(e, "rotation", &cx2) as f64;
@@ -268,15 +302,16 @@ pub fn transform_fx(img: &mut Image, e: &EffectInstance, cx: &FxCtx) {
             .then_apply(&sk)
             .then_apply(&Affine::scale(sw, sh))
             .then_apply(&Affine::translate(-anchor.x, -anchor.y));
-        affine_warp(im, &m);
-        if op < 1.0 - 1e-5 {
-            im.px.par_chunks_mut(4).for_each(|p| {
-                for v in p.iter_mut() {
-                    *v *= op;
-                }
-            });
-        }
-    });
+        (m, op)
+    };
+    if n == 1 {
+        return vec![at(0.0)];
+    }
+    let v: Vec<(Affine, f32)> = (0..n).map(|i| at(i as f64 / (n - 1) as f64 - 0.5)).collect();
+    if v.iter().all(|s| *s == v[0]) {
+        return vec![v[n / 2]];
+    }
+    v
 }
 
 /// Grow / Shrink: scale animated across the clip from Scale From to Scale To.

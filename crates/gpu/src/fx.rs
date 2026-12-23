@@ -57,6 +57,7 @@ const OP_BOKEH_BOOST: u32 = 33;
 const OP_BOKEH: u32 = 34;
 const OP_BOKEH_UP: u32 = 35;
 const OP_THREE_WAY: u32 = 36;
+const OP_RESAMPLE_SUM: u32 = 37;
 
 type Target = (wgpu::Texture, wgpu::TextureView);
 
@@ -105,6 +106,17 @@ struct Step {
     /// Bokeh Blur's gather: its kernel (`filmcraft_render::vfx::bokeh_kernel`), read as the aux
     /// texture.
     kernel: Vec<(i32, i32, f32)>,
+    /// VixL: a time sample of a motion blur: reads the image before the blur (kept while its
+    /// samples run) and adds to the sum of the samples before it, the first one starting it.
+    motion: Option<Sample>,
+}
+
+/// Where a motion-blur pass is among its samples.
+#[derive(Clone, Copy, PartialEq)]
+enum Sample {
+    First,
+    Next,
+    Last,
 }
 
 fn step(code: u32, i1: [u32; 4], p: &[f32]) -> Step {
@@ -112,7 +124,7 @@ fn step(code: u32, i1: [u32; 4], p: &[f32]) -> Step {
     for (d, s) in q.iter_mut().zip(p) {
         *d = *s;
     }
-    Step { run: false, code, i1, p: q, combine: false, unsharp_blur: false, kernel: Vec::new() }
+    Step { run: false, code, i1, p: q, combine: false, unsharp_blur: false, kernel: Vec::new(), motion: None }
 }
 
 /// Texels a row of a kernel texture holds.
@@ -235,6 +247,27 @@ fn steps(op: &FxOp, w: u32, h: u32) -> Vec<Step> {
             match &r.inv {
                 Some(m) => out.push(step(OP_RESAMPLE, r.rect, &[m.a as f32, m.b as f32, m.c as f32, m.d as f32, m.e as f32, m.f as f32, op, 1.0])),
                 None => out.push(step(OP_RESAMPLE, [0; 4], &[0.0; 8])),
+            }
+        }
+        FxOp::MotionResample(v) => {
+            // the mean, as running sums: each sample adds its share of it
+            let share = 1.0 / v.len().max(1) as f32;
+            for (k, r) in v.iter().enumerate() {
+                let first = if k == 0 { 1.0 } else { 0.0 };
+                let mut s = match &r.inv {
+                    Some(m) => {
+                        step(OP_RESAMPLE_SUM, r.rect, &[m.a as f32, m.b as f32, m.c as f32, m.d as f32, m.e as f32, m.f as f32, r.opacity * share, 1.0, first])
+                    }
+                    None => step(OP_RESAMPLE_SUM, [0; 4], &[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, first]),
+                };
+                s.motion = Some(if k == 0 {
+                    Sample::First
+                } else if k + 1 == v.len() {
+                    Sample::Last
+                } else {
+                    Sample::Next
+                });
+                out.push(s);
             }
         }
         FxOp::HFlip => out.push(step(OP_HFLIP, [0; 4], &[])),
@@ -481,24 +514,36 @@ impl FxStage {
             return None;
         }
         let all: Vec<Step> = fx.ops.iter().flat_map(|op| steps(op, w, h)).collect();
-        let n = if all.iter().any(|s| s.combine) { 3 } else { 2 };
+        let n = if all.iter().any(|s| s.combine || s.motion.is_some()) { 3 } else { 2 };
         let targets = self.targets(device, (w, h), n);
         let views: Vec<wgpu::TextureView> = targets.iter().map(|t| t.1.clone()).collect();
         let mut dispatches = Vec::with_capacity(all.len());
         let mut cur = 0usize;
         // Unsharp: the image its blur started from (kept while its blur passes run)
         let mut orig: Option<usize> = None;
+        // VixL: a motion blur's image before the blur (kept while its samples run)
+        let mut before: Option<usize> = None;
         for s in &all {
             // (an Unsharp without blur passes, radius 0, combines the original with itself)
             if (s.unsharp_blur || s.combine) && orig.is_none() {
                 orig = Some(cur);
             }
-            let keep = if s.unsharp_blur || s.combine { orig } else { None };
+            if s.motion == Some(Sample::First) {
+                before = Some(cur);
+            }
+            let keep = if s.unsharp_blur || s.combine { orig } else { before.filter(|_| s.motion.is_some()) };
             let dst = (0..n).find(|k| *k != cur && Some(*k) != keep)?;
             let kernel = (!s.kernel.is_empty()).then(|| kernel_texture(device, queue, &s.kernel));
-            let aux = match (s.combine, orig, &kernel) {
-                (true, Some(o), _) => views.get(o)?,
-                (_, _, Some(k)) => k,
+            // a motion sample reads the image before the blur, and the sum so far as aux
+            let (src, sum) = match (s.motion, before) {
+                (Some(Sample::First), Some(b)) => (b, None),
+                (Some(_), Some(b)) => (b, Some(cur)),
+                _ => (cur, None),
+            };
+            let aux = match (s.combine, orig, &kernel, sum) {
+                (_, _, _, Some(k)) => views.get(k)?,
+                (true, Some(o), _, _) => views.get(o)?,
+                (_, _, Some(k), _) => k,
                 _ => dummy,
             };
             let mut bytes = Vec::with_capacity(128);
@@ -520,7 +565,7 @@ impl FxStage {
                 layout: &self.bgl,
                 entries: &[
                     wgpu::BindGroupEntry { binding: 0, resource: buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(views.get(cur)?) },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(views.get(src)?) },
                     wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(views.get(dst)?) },
                     wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(aux) },
                 ],
@@ -535,6 +580,9 @@ impl FxStage {
             cur = dst;
             if s.combine {
                 orig = None;
+            }
+            if matches!(s.motion, Some(Sample::Last)) {
+                before = None;
             }
         }
         Some(FxJob {

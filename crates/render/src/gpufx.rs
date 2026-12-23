@@ -144,6 +144,9 @@ pub enum FxOp {
         feather: f32,
     },
     Resample(Resample),
+    /// VixL: Transform's motion blur: the mean of the image resampled at each time sample (each
+    /// with its Opacity), as `vfx::distort::transform_fx` blurs it.
+    MotionResample(Vec<Resample>),
     HFlip,
     VFlip,
     Mirror {
@@ -260,6 +263,27 @@ pub const GPU_EFFECTS: &[&str] = &[
     "video_limiter",
     "lumetri",
 ];
+
+/// VixL: the most time samples a [`FxOp::MotionResample`] the GPU runs (Transform takes seven).
+pub const MAX_MOTION_SAMPLES: usize = 16;
+
+/// Whether the GPU can run `r` (not the CPU's mip path, finite).
+fn resample_ok(r: &Resample) -> bool {
+    r.rect[0] != u32::MAX
+        && r.opacity.is_finite()
+        && r.inv.as_ref().is_none_or(|m| [m.a, m.b, m.c, m.d, m.e, m.f].iter().all(|v| v.is_finite() && v.abs() < 1e7))
+}
+
+/// `img` resampled by `r` (the CPU reference of [`FxOp::Resample`]).
+fn resampled(img: &Image, r: &Resample) -> Image {
+    let mut out = match (&r.inv, r.rect[0]) {
+        (Some(m), u32::MAX) => img.transformed(img.w, img.h, m), // mip path (CPU only)
+        (Some(inv), _) => resample_cpu(img, inv, r.rect),
+        (None, _) => Image::new(img.w, img.h),
+    };
+    out.scale_alpha(r.opacity);
+    out
+}
 
 /// `Image::transformed` without the mip path: the destination rectangle it writes and the inverse.
 fn resample(w: usize, h: usize, m: &Affine, opacity: f32) -> Resample {
@@ -467,35 +491,22 @@ impl FxOp {
                 FxOp::crop_rect(w, h, 0.0, 0.0, 0.0, 0.0, amt)
             }
             "transform" => {
-                // With its own shutter angle the CPU blurs the motion over seven samples
-                // (`vfx::distort::transform_fx`, under the same condition); the GPU op places one
-                // picture, so this stays on the CPU rather than losing the blur
-                if crate::vfx::bv(e, "shutter_override") && crate::vfx::fv(e, "shutter_angle", cx) > 0.5 {
+                // VixL: with its own shutter angle, the mean of the picture placed at each time
+                // sample (`vfx::distort::transform_fx`); one placement when nothing moves within
+                // the shutter. A sample that zooms out by half or more needs the CPU's mip path.
+                let samples = crate::vfx::transform_samples(e, cx, w, h);
+                if let [(m, op)] = samples.as_slice() {
+                    if minifies(m, w, h) {
+                        // the CPU's mip path (`Image::transformed` with the forward map; `rect`
+                        // u32::MAX marks it): CPU only
+                        return Some(FxOp::Resample(Resample { inv: Some(*m), rect: [u32::MAX; 4], opacity: *op }));
+                    }
+                    FxOp::Resample(resample(w, h, m, *op))
+                } else if samples.iter().any(|(m, _)| minifies(m, w, h)) {
                     return None;
+                } else {
+                    FxOp::MotionResample(samples.iter().map(|(m, op)| resample(w, h, m, *op)).collect())
                 }
-                let img = Image { w, h, px: Vec::new() };
-                let anchor = point(e, "anchor", cx, &img);
-                let pos = point(e, "position", cx, &img);
-                let sh = f(e, "scale_height", cx) as f64 / 100.0;
-                let sw = if b(e, "uniform_scale") { sh } else { f(e, "scale_width", cx) as f64 / 100.0 };
-                let rot = f(e, "rotation", cx) as f64;
-                let skew = (f(e, "skew", cx) as f64).to_radians().tan();
-                let skew_axis = f(e, "skew_axis", cx) as f64;
-                let op = f(e, "opacity", cx) / 100.0;
-                let sk = Affine::rotate_deg(skew_axis)
-                    .then_apply(&Affine { a: 1.0, b: 0.0, c: skew, d: 1.0, e: 0.0, f: 0.0 })
-                    .then_apply(&Affine::rotate_deg(-skew_axis));
-                let m = Affine::translate(pos.x, pos.y)
-                    .then_apply(&Affine::rotate_deg(rot))
-                    .then_apply(&sk)
-                    .then_apply(&Affine::scale(sw, sh))
-                    .then_apply(&Affine::translate(-anchor.x, -anchor.y));
-                if minifies(&m, w, h) {
-                    // the CPU's mip path (`Image::transformed` with the forward map; `rect`
-                    // u32::MAX marks it): CPU only
-                    return Some(FxOp::Resample(Resample { inv: Some(m), rect: [u32::MAX; 4], opacity: op }));
-                }
-                FxOp::Resample(resample(w, h, &m, op))
             }
             "horizontal_flip" => FxOp::HFlip,
             "vertical_flip" => FxOp::VFlip,
@@ -693,11 +704,8 @@ impl FxOp {
             FxOp::Bokeh { boost, threshold, sides, rot, rr, rings, .. } => fin(&[*boost, *threshold, *rot, *rr]) && *sides <= 8 && *rings <= 12,
             FxOp::Unsharp { amount, threshold, .. } => fin(&[*amount, *threshold]),
             FxOp::Crop { x0, x1, y0, y1, feather } => fin(&[*x0, *x1, *y0, *y1, *feather]),
-            FxOp::Resample(r) => {
-                r.rect[0] != u32::MAX
-                    && r.opacity.is_finite()
-                    && r.inv.as_ref().is_none_or(|m| [m.a, m.b, m.c, m.d, m.e, m.f].iter().all(|v| v.is_finite() && v.abs() < 1e7))
-            }
+            FxOp::Resample(r) => resample_ok(r),
+            FxOp::MotionResample(v) => !v.is_empty() && v.len() <= MAX_MOTION_SAMPLES && v.iter().all(resample_ok),
             FxOp::Mirror { cx, cy, nx, ny } => fin(&[*cx, *cy, *nx, *ny]),
             FxOp::Offset { dx, dy, blend } => fin(&[*dx, *dy, *blend]),
             FxOp::AscCdl { slope, offset, power, sat } => fin(slope) && fin(offset) && fin(power) && sat.is_finite(),
@@ -901,13 +909,12 @@ impl FxOp {
             FxOp::Unsharp { rx, ry, amount, threshold } => crate::effects::unsharp_boxes(img, rx, ry, *amount, *threshold),
             FxOp::Crop { x0, x1, y0, y1, feather } => crate::effects::crop_px(img, *x0, *x1, *y0, *y1, *feather),
             FxOp::Resample(r) => {
-                let out = match (&r.inv, r.rect[0]) {
-                    (Some(m), u32::MAX) => img.transformed(img.w, img.h, m), // mip path (CPU only)
-                    (Some(inv), _) => resample_cpu(img, inv, r.rect),
-                    (None, _) => Image::new(img.w, img.h),
-                };
-                *img = out;
-                img.scale_alpha(r.opacity);
+                *img = resampled(img, r);
+            }
+            FxOp::MotionResample(v) => {
+                let parts: Vec<Image> = v.par_iter().map(|r| resampled(img, r)).collect();
+                let inv = 1.0 / parts.len().max(1) as f32;
+                img.px.par_iter_mut().enumerate().for_each(|(i, x)| *x = parts.iter().map(|p| p.px[i]).sum::<f32>() * inv);
             }
             FxOp::HFlip => {
                 let w = img.w;
@@ -1271,16 +1278,17 @@ mod tests {
         }
     }
 
-    /// Transform with its own shutter angle blurs the motion on the CPU
-    /// (`vfx::distort::transform_fx`). The GPU op has no such blur, so that effect must leave
-    /// the GPU chain instead of silently losing its blur in the Program monitor and GPU exports.
+    /// Transform with its own shutter angle blurs the motion (`vfx::distort::transform_fx`). VixL:
+    /// the GPU keeps that blur (`MotionResample`, the mean of the time samples) instead of sending
+    /// the effect to the CPU, matches the CPU's blur, and places a Transform that does not move
+    /// within the shutter once, as without the blur.
     #[test]
-    fn transform_with_its_own_shutter_angle_stays_on_the_cpu() {
+    fn transform_with_its_own_shutter_angle_keeps_its_blur_on_the_gpu() {
         let cx = FxCtx {
-            t: Tick::ZERO,
+            t: Tick::from_seconds_f64(0.25),
             px_scale: 1.0,
             mask_scale: 1.0,
-            seconds: 0.0,
+            seconds: 0.25,
             timecode: "",
             clip_name: "",
             project: None,
@@ -1288,16 +1296,35 @@ mod tests {
             frame_rate: 24.0,
             working: filmcraft_color::WorkingSpace::Rec709,
         };
-        let on_gpu = |e: &EffectInstance| FxOp::eval(e, &cx, 64, 36).is_some_and(|op| op.gpu_ok());
+        let (w, h) = (64usize, 36usize);
+        let samples = |e: &EffectInstance| match FxOp::eval(e, &cx, w, h) {
+            Some(FxOp::Resample(_)) => 1,
+            Some(FxOp::MotionResample(v)) => v.len(),
+            other => panic!("{other:?}"),
+        };
         let mut e = find_effect("transform").unwrap().instance();
         e.params.get_mut("position").unwrap().value = ParamValue::Vec2(filmcraft_geom::Vec2::new(40.0, 20.0));
-        assert!(on_gpu(&e), "a plain transform runs on the GPU");
+        assert_eq!(samples(&e), 1, "a plain transform places the picture once");
         e.params.get_mut("shutter_override").unwrap().value = ParamValue::Bool(true);
-        assert!(!on_gpu(&e), "the default 180° shutter blurs the motion: CPU");
+        assert_eq!(samples(&e), 1, "nothing moves within the shutter: once");
+        let p = e.params.get_mut("position").unwrap();
+        p.put_keyframe(Tick::ZERO, ParamValue::Vec2(filmcraft_geom::Vec2::new(10.0, 10.0)));
+        p.put_keyframe(Tick::from_seconds_f64(0.5), ParamValue::Vec2(filmcraft_geom::Vec2::new(60.0, 30.0)));
+        assert!(samples(&e) > 1, "moving, the default 180° shutter blurs the motion");
+        let op = FxOp::eval(&e, &cx, w, h).unwrap();
+        assert!(op.gpu_ok(), "and the GPU runs that blur");
+        // the GPU op's reference is the CPU's blur
+        let px: Vec<f32> = (0..w * h).flat_map(|i| [(i % w) as f32 / w as f32, (i / w) as f32 / h as f32, 0.5, 1.0]).collect();
+        let mut gpu = Image { w, h, px: px.clone() };
+        op.apply(&mut gpu);
+        let mut cpu = Image { w, h, px };
+        crate::vfx::apply(&mut cpu, &e, &cx);
+        let worst = gpu.px.iter().zip(&cpu.px).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(worst < 1e-4, "{worst}");
         e.params.get_mut("shutter_angle").unwrap().value = ParamValue::Float(0.0);
-        assert!(on_gpu(&e), "a closed shutter blurs nothing");
+        assert_eq!(samples(&e), 1, "a closed shutter blurs nothing");
         e.params.get_mut("shutter_override").unwrap().value = ParamValue::Bool(false);
         e.params.get_mut("shutter_angle").unwrap().value = ParamValue::Float(360.0);
-        assert!(on_gpu(&e), "the angle counts only with the override");
+        assert_eq!(samples(&e), 1, "the angle counts only with the override");
     }
 }

@@ -55,6 +55,7 @@ const OP_BOKEH_BOOST: u32 = 33u;
 const OP_BOKEH: u32 = 34u;
 const OP_BOKEH_UP: u32 = 35u;
 const OP_THREE_WAY: u32 = 36u;
+const OP_RESAMPLE_SUM: u32 = 37u;
 
 fn size() -> vec2<i32> {
     return vec2<i32>(i32(u.i0.y), i32(u.i0.z));
@@ -741,6 +742,24 @@ fn pixel(op: u32, p: vec2<i32>) -> vec4<f32> {
                 return vec4(0.0);
             }
             return sample_bilinear(uu, vv) * m1.z;
+        }
+        case OP_RESAMPLE_SUM: {
+            // VixL: one time sample of Transform's motion blur. src: the image before the blur,
+            // resampled as OP_RESAMPLE (p0, p1; its share of the mean times its opacity in p1.z);
+            // aux: the sum of the samples before it (none on the first, p2.x = 1)
+            var v = vec4(0.0);
+            if u.p1.w != 0.0 && u32(p.x) >= u.i1.x && u32(p.x) < u.i1.y && u32(p.y) >= u.i1.z && u32(p.y) < u.i1.w {
+                let m0 = u.p0; let m1 = u.p1;
+                let uu = m0.x * pc.x + m0.z * pc.y + m1.x;
+                let vv = m0.y * pc.x + m0.w * pc.y + m1.y;
+                if uu >= -1.0 && vv >= -1.0 && uu <= f32(s.x) + 1.0 && vv <= f32(s.y) + 1.0 {
+                    v = sample_bilinear(uu, vv) * m1.z;
+                }
+            }
+            if u.p2.x == 1.0 {
+                return v;
+            }
+            return textureLoad(aux, p, 0) + v;
         }
         case OP_HFLIP: {
             return ld(vec2(s.x - 1 - p.x, p.y));

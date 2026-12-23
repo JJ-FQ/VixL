@@ -459,8 +459,8 @@ fn a_gpu_adjustment_layer_plans_as_an_adjust_step() {
 
 /// Every adjustment layer the GPU step doesn't cover yet keeps the whole frame on the CPU: an
 /// effect without a GPU implementation, one whose parameters the GPU doesn't run (a shrinking
-/// Transform, a Transform's shutter motion blur), an opacity below 100 %, a blend mode, a Motion
-/// that leaves part of the frame out. `is_cpu_frame` says so before planning, so the export
+/// Transform, also one blurring its motion), an opacity below 100 %, a blend mode, a Motion that
+/// leaves part of the frame out. `is_cpu_frame` says so before planning, so the export
 /// doesn't take a GPU renderer for the frame.
 #[test]
 fn an_adjustment_layer_the_gpu_cant_run_plans_the_frame_on_the_cpu() {
@@ -483,11 +483,13 @@ fn an_adjustment_layer_the_gpu_cant_run_plans_the_frame_on_the_cpu() {
             }),
         ),
         (
-            "a Transform with a shutter angle (motion blur)",
+            "a shrinking Transform blurring its motion (the CPU's mip path)",
             Box::new(|s, a| {
                 fx(s, a, "transform");
                 set(s, a, "transform", "shutter_override", ParamValue::Bool(true));
                 set(s, a, "transform", "shutter_angle", ParamValue::Float(180.0));
+                set(s, a, "transform", "scale_height", ParamValue::Float(40.0));
+                moving(s, a);
             }),
         ),
         ("opacity 50 %", Box::new(|s, a| set(s, a, "opacity", "opacity", ParamValue::Float(50.0)))),
@@ -510,6 +512,49 @@ fn an_adjustment_layer_the_gpu_cant_run_plans_the_frame_on_the_cpu() {
             );
         }
     }
+}
+
+/// The Transform of adjustment layer `a` moving across the frames around frame 12.
+fn moving(s: &mut Scene, a: ClipId) {
+    let p = clip(s, a).effect_mut("transform").unwrap().params.get_mut("position").unwrap();
+    p.put_keyframe(R.tick_of(6), ParamValue::Vec2(filmcraft_geom::Vec2::new(120.0, 80.0)));
+    p.put_keyframe(R.tick_of(18), ParamValue::Vec2(filmcraft_geom::Vec2::new(220.0, 110.0)));
+}
+
+/// VixL: an adjustment layer whose Transform blurs its motion (its own shutter angle, moving, as a
+/// screen shake is) is a GPU step of the plan, not a frame rendered on the CPU, and the plan draws
+/// what the CPU renderer does; so does one that holds still.
+#[test]
+fn an_adjustment_layer_blurring_its_motion_stays_on_the_gpu() {
+    let mut s = scene(2);
+    let ocean = media(&mut s.p, &mut s.map, GeneratorSource::demo(DemoScene::OceanSunset));
+    place(&mut s.p, s.seq, 0, ocean);
+    let adj = adjustment(&mut s.p, s.seq, 1);
+    fx(&mut s, adj, "transform");
+    set(&mut s, adj, "transform", "shutter_override", ParamValue::Bool(true));
+    set(&mut s, adj, "transform", "shutter_angle", ParamValue::Float(360.0));
+    set(&mut s, adj, "transform", "rotation", ParamValue::Float(5.0));
+    for still in [true, false] {
+        if !still {
+            moving(&mut s, adj);
+        }
+        for scale in [1.0, 0.5] {
+            let opts = RenderOptions { scale, ..Default::default() };
+            let t = R.tick_of(12);
+            let plan = crate::plan::plan_frame(&s.p, s.seq, t, opts, crate::plan::DeviceCaps::ALL, &s.map);
+            let planned =
+                matches!(&plan, crate::plan::FramePlan::Composite { steps, .. } if steps.iter().any(|st| matches!(st, crate::plan::PlanStep::Adjust { .. })));
+            assert!(planned, "still {still} at {scale}: a GPU adjustment step");
+            assert!(!crate::plan::is_cpu_frame(&s.p, s.seq, t, opts, crate::plan::DeviceCaps::ALL), "still {still} at {scale}: the export runs it on the GPU");
+            let d = max_diff(&crate::plan::execute_cpu(&plan), &render_sequence(&s.p, s.seq, t, opts, &s.map));
+            assert!(d < 1e-4, "still {still} at {scale}: plan vs CPU renderer max diff {d}");
+        }
+    }
+    // and the motion is blurred: the moving frame differs from the same frame without the shutter
+    let blurred = render_sequence(&s.p, s.seq, R.tick_of(12), RenderOptions::default(), &s.map);
+    set(&mut s, adj, "transform", "shutter_override", ParamValue::Bool(false));
+    let sharp = render_sequence(&s.p, s.seq, R.tick_of(12), RenderOptions::default(), &s.map);
+    assert!(max_diff(&blurred, &sharp) > 1e-2);
 }
 
 /// An adjustment layer inside a nested sequence adjusts only that sequence: the nested sequence
