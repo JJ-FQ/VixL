@@ -652,7 +652,7 @@ fn parse_args() -> Args {
             "--json" => a.json = it.next(),
             "--help" | "-h" => {
                 println!(
-                    "bench_playback [--scenario h264-1080,stack3,stack3-blend,stack3-fx,h264-2160,hevc-2160,vp9-2160,av1-2160,demo,after-preview,seek-storm] [--res full,half] [--cpu|--gpu] [--seconds 8] [--refresh 60] [--workers N] [--repeat N] [--json out.json]"
+                    "bench_playback [--scenario h264-1080,stack3,stack3-blend,stack3-fx,h264-2160,hevc-2160,vp9-2160,av1-2160,demo,after-preview,seek-storm,vixl-1440,vixl-shorts,vixl-ffa,vixl-ffa-shorts] [--res full,half,quarter,eighth,sixteenth] [--cpu|--gpu] [--seconds 8] [--refresh 60] [--workers N] [--repeat N] [--json out.json]"
                 );
                 std::process::exit(0);
             }
@@ -801,6 +801,105 @@ fn vixl_sequence(s: &mut Session, shorts: bool) -> Option<ItemId> {
     Some(seq)
 }
 
+/// VixL: the structure of a fast-cut gameplay edit reported to lag, at 60 fps: `vixl-ffa`
+/// (2560 × 1440) and `vixl-ffa-shorts` (1080 × 1920). Game footage on V1 cut at 5 s, cropped in
+/// (Crop with Zoom) and scaled to the frame; an adjustment layer on V2 shaking the picture
+/// (Transform, position keyed every 1.8 s, its own 360° shutter); a title on V3 with VR Glow, Drop
+/// Shadow and a pop-in Transform (opacity and height keyed over its first 0.4 s, 360° shutter); a
+/// caption on V4 drifting under a Transform of the same kind.
+fn ffa_sequence(s: &mut Session, shorts: bool) -> Option<ItemId> {
+    let game = import(s, &fixture("g1440p60.mp4")?);
+    let rate = FrameRate::FPS_60;
+    let (w, h) = if shorts { (1080u32, 1920u32) } else { (2560, 1440) };
+    let (wf, hf) = (w as f64, h as f64);
+    let seq = s
+        .edit("ffa bench", |p, st| {
+            let settings = SequenceSettings { width: w, height: h, frame_rate: rate, ..SequenceSettings::default() };
+            let seq = p.new_sequence("FFA bench", settings, 4, 1, None);
+            let crop: (&str, &[(&str, f64)]) = ("crop", &[("left", 6.0), ("right", 6.0), ("top", 6.0), ("bottom", 6.0)]);
+            vixl_clip(p, seq, 0, game, (0.0, 0.0, 5.0), 100.0, None, &[crop]);
+            vixl_clip(p, seq, 0, game, (5.0, 3.0, 5.0), 100.0, None, &[crop]);
+            for it in &mut p.sequence_mut(seq).expect("seq").video_tracks[0].items {
+                it.scale_to_frame = true;
+                if let Some(z) = it.effect_mut("crop").and_then(|c| c.params.get_mut("zoom")) {
+                    z.value = ParamValue::Bool(true);
+                }
+            }
+            st.active_sequence = Some(seq);
+            st.open_sequences = vec![seq];
+            st.playheads.insert(seq, Tick::ZERO);
+            Ok(seq)
+        })
+        .ok()?;
+    let adj = ItemId(s.execute("file.newAdjustmentLayer", json!({"seconds": 10})).ok()?["item"].as_u64()?);
+    let text = |s: &mut Session, text: &str, size: f64, track: usize, y: f64| -> Option<filmcraft_project::ClipId> {
+        let r = s
+            .execute("graphics.newText", json!({"text": text, "size": size, "track": track, "time": 0, "seconds": 10, "position": [wf * 0.5, hf * y]}))
+            .ok()?;
+        Some(filmcraft_project::ClipId(r["clip"].as_u64()?))
+    };
+    let title = text(s, "ELIMINATED", if shorts { 140.0 } else { 200.0 }, 2, 0.3)?;
+    let caption = text(s, "3 KILLS IN 4 SECONDS", if shorts { 70.0 } else { 90.0 }, 3, 0.82)?;
+    let secs = |x: f64| Tick::from_seconds_f64(x);
+    let vec2 = |x: f64, y: f64| ParamValue::Vec2(filmcraft_geom::Vec2::new(x, y));
+    // a Transform with its own 360° shutter, keyed by `keys(&mut transform)`
+    let transform = |keys: &dyn Fn(&mut filmcraft_project::EffectInstance)| {
+        let mut e = find_effect("transform").expect("transform").instance();
+        resolve_auto_points(&mut e, (w, h), (w, h));
+        for (k, v) in [("shutter_override", ParamValue::Bool(true)), ("shutter_angle", ParamValue::Float(360.0))] {
+            if let Some(x) = e.params.get_mut(k) {
+                x.value = v;
+            }
+        }
+        keys(&mut e);
+        e
+    };
+    let key = |e: &mut filmcraft_project::EffectInstance, param: &str, at: f64, v: ParamValue| {
+        if let Some(x) = e.params.get_mut(param) {
+            x.put_keyframe(secs(at), v);
+        }
+    };
+    s.edit("ffa bench layers", |p, _| {
+        let q = p.sequence(seq).expect("seq");
+        let mut shake =
+            p.make_track_item(adj, TrackKind::Video, Tick::ZERO, TimeRange::new(Tick::ZERO, rate.snap(secs(10.0))), q.settings.frame_rate).expect("adjustment");
+        shake.effects.push(transform(&|e| {
+            for (i, at) in [0.0, 1.8, 3.6, 5.4, 7.2, 9.0].into_iter().enumerate() {
+                let d = if i % 2 == 0 { 14.0 } else { -14.0 };
+                key(e, "position", at, vec2(wf * 0.5 + d, hf * 0.5 - d * 0.6));
+            }
+        }));
+        let q = p.sequence_mut(seq).expect("seq");
+        q.video_tracks[1].items.push(shake);
+        for tr in &mut q.video_tracks {
+            for it in &mut tr.items {
+                if it.id == title {
+                    let mut glow = find_effect("vr_glow").expect("vr_glow").instance();
+                    if let Some(x) = glow.params.get_mut("threshold") {
+                        x.value = ParamValue::Float(40.0);
+                    }
+                    it.effects.push(glow);
+                    it.effects.push(find_effect("drop_shadow").expect("drop_shadow").instance());
+                    it.effects.push(transform(&|e| {
+                        key(e, "opacity", 0.0, ParamValue::Float(0.0));
+                        key(e, "opacity", 0.37, ParamValue::Float(100.0));
+                        key(e, "scale_height", 0.0, ParamValue::Float(0.0));
+                        key(e, "scale_height", 0.37, ParamValue::Float(100.0));
+                    }));
+                } else if it.id == caption {
+                    it.effects.push(transform(&|e| {
+                        key(e, "position", 0.0, vec2(wf * 0.5, hf * 0.5));
+                        key(e, "position", 10.0, vec2(wf * 0.5 + 60.0, hf * 0.5));
+                    }));
+                }
+            }
+        }
+        Ok(())
+    })
+    .ok()?;
+    Some(seq)
+}
+
 /// Build the session for a scenario (None when its fixtures are unavailable).
 pub fn scenario_session(name: &str) -> Option<(Session, ItemId)> {
     let mut s = Session::default();
@@ -896,6 +995,8 @@ pub fn scenario_session(name: &str) -> Option<(Session, ItemId)> {
         }
         "vixl-1440" => vixl_sequence(&mut s, false)?,
         "vixl-shorts" => vixl_sequence(&mut s, true)?,
+        "vixl-ffa" => ffa_sequence(&mut s, false)?,
+        "vixl-ffa-shorts" => ffa_sequence(&mut s, true)?,
         _ => {
             eprintln!("unknown scenario {name}");
             return None;

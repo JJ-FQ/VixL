@@ -182,6 +182,31 @@ The title alone went from 89 to 0.1 ms a frame at Full (7.9 to 0.03 ms at 1/2); 
 drop shadow, still on the CPU, from 48.6 to 24.9 ms. The CPU reference render of the same frame
 (exports with GPU rendering off) went from 376 to 261 ms at Full.
 
+## Results (VixL: Transform motion blur on the GPU, moving titles, before → after)
+
+The `vixl-ffa` (2560×1440) and `vixl-ffa-shorts` (1080×1920) scenarios have the structure of a
+fast-cut gameplay edit reported to lag at 60 fps: game footage on V1 cut every 5 s and cropped in,
+an adjustment layer on V2 shaking the picture with a keyed Transform that has its own 360°
+shutter, a title on V3 with VR Glow, Drop Shadow and a pop-in Transform, and a caption on V4
+drifting under a Transform. A Transform with its own shutter was blurred on the CPU from seven
+samples on every frame, moving or not, and on an adjustment layer that rendered every frame wholly
+on the CPU; a title with any keyframes (or a VR effect) was composed afresh on every frame. Now a
+Transform that holds still within the shutter is placed once, a moving one runs on the GPU as a
+sum of resampled copies (`MotionResample`), and a title that moves only by the effects on top of
+it keeps the picture under them (`still_layers::moving_tail`) while the GPU runs those effects.
+
+`plan_frame` per frame (what a frame worker does before the GPU draws), including the software
+decode of the game footage, mean of 120 frames after one warm-up pass; 1/2 preview resolution, a
+4-core cloud container, 2026-12-23. The footage alone took 12 to 16 ms a frame across runs.
+
+| Scenario | Before | After |
+|---|---|---|
+| `vixl-ffa-shorts`, footage and V2 shake | 86.4 ms (a CPU frame) | 11.5 ms |
+| `vixl-ffa-shorts`, footage and V3 title | 62.7 ms | 13.6 ms |
+| `vixl-ffa-shorts`, footage and V4 caption | 53.7 ms | 11.1 ms |
+| `vixl-ffa-shorts`, all four tracks | 161.5 ms (a CPU frame) | 12.6 ms (GPU composite) |
+| `vixl-ffa`, all four tracks | 244.2 ms (a CPU frame) | 14.8 ms (GPU composite) |
+
 ## Results (CPU compositor: layer rectangles, an opaque bottom layer and recycled images, before → after)
 
 The CPU compositor is what export runs. In a profile of a 9:29 export it took about a third of the
