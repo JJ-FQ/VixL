@@ -39,6 +39,58 @@ pub struct FxCtx<'a> {
     pub working: filmcraft_color::WorkingSpace,
 }
 
+/// VixL: the most room a layer grows by for a drop shadow (working-image pixels on each side).
+const MAX_SHADOW_ROOM: usize = 2048;
+
+/// VixL: how far past the picture a drop shadow falls (working-image pixels): its distance and
+/// three times its softness. A layer the size of its picture (a photo, a full-frame clip) has no
+/// room for it, so the layer grows by this much while the shadow and the effects after it that
+/// [`keep_room`] are applied. 0 when the effect is no enabled, unmasked drop shadow (masks are
+/// placed in the picture's own pixels).
+pub(crate) fn shadow_room(e: &EffectInstance, cx: &FxCtx, size: (usize, usize)) -> usize {
+    if !e.enabled || e.effect != "drop_shadow" || !e.masks.is_empty() {
+        return 0;
+    }
+    let reach = (f(e, "distance", cx) * cx.px_scale).abs() + 3.0 * (f(e, "softness", cx) * cx.px_scale * 0.5).max(0.0) + 1.0;
+    if !reach.is_finite() {
+        return 0;
+    }
+    (reach.ceil() as usize).min(size.0.max(size.1)).min(MAX_SHADOW_ROOM)
+}
+
+/// VixL: effects a layer grown for a drop shadow keeps its room through: they leave the picture's
+/// geometry alone (each pixel from its own colour, or from neighbours within a radius that does
+/// not depend on the picture's size), so they also work on the shadow outside the picture. Any
+/// other effect (a crop, a transform, a vignette) is placed by the picture's size: the room goes
+/// before it, as it does for an effect with masks.
+pub(crate) fn keep_room(e: &EffectInstance) -> bool {
+    e.masks.is_empty()
+        && matches!(
+            e.effect.as_str(),
+            "drop_shadow"
+                | "brightness_contrast"
+                | "tint"
+                | "black_white"
+                | "color_pass"
+                | "gamma_correction"
+                | "invert"
+                | "levels"
+                | "proc_amp"
+                | "posterize"
+                | "color_balance"
+                | "channel_mix"
+                | "asc_cdl"
+                | "alpha_adjust"
+                | "video_limiter"
+                | "leave_color"
+                | "color_replace"
+                | "gaussian_blur"
+                | "directional_blur"
+                | "sharpen"
+                | "unsharp_mask"
+        )
+}
+
 pub(crate) fn f(e: &EffectInstance, id: &str, cx: &FxCtx) -> f32 {
     e.f64_at(id, cx.t) as f32
 }

@@ -615,6 +615,7 @@ pub(crate) fn item_layer_ex(
     // media; a stored width far off the file's (a damaged or crafted project) must not blow them up.
     let mask_scale = px_scale;
     let px_scale = px_scale.min(MAX_EFFECT_PX_SCALE);
+    let mut room = 0usize;
     if opts.effects {
         let env = vfx::ItemEnv { project, seq, item, t, opts, sources, want, layer_size: (layer.w, layer.h), layer_to_output: m, tc };
         let cx = effects::FxCtx {
@@ -641,14 +642,35 @@ pub(crate) fn item_layer_ex(
                 return None;
             }
         } else {
+            // VixL: a drop shadow falls outside the picture: the layer grows for it, by `room` on
+            // every side, while the effects that leave its geometry alone are applied
+            let size = (layer.w, layer.h);
             for e in item.effects.iter().filter(|e| e.def().is_some_and(|d| !d.intrinsic) && !filmcraft_project::graphic_stack::is_graphic_part(e)) {
                 if filmcraft_media::cancel::cancelled() {
                     return None;
+                }
+                if room > 0 && !effects::keep_room(e) {
+                    layer = layer.cropped(room, room, size.0, size.1);
+                    room = 0;
+                }
+                let more = effects::shadow_room(e, &cx, size).saturating_sub(room);
+                if more > 0 {
+                    let before = layer.w;
+                    layer = layer.padded(more);
+                    if layer.w > before {
+                        room += more;
+                    }
                 }
                 mask::apply_effect(&mut layer, e, &cx);
             }
         }
     }
+    if room > 0 && item.has_opacity_masks() {
+        layer = layer.cropped(room, room, layer.w - 2 * room, layer.h - 2 * room);
+        room = 0;
+    }
+    // the layer's pixels from its picture's: `room` up and to the left
+    let m = if room > 0 { m.then_apply(&Affine::translate(-(room as f64), -(room as f64))) } else { m };
     mask::apply_opacity_masks(&mut layer, item, mt, mask_scale);
     let (op, bl) = opacity_blend(item, mt);
     let placed_as_is = layer.w == w && layer.h == h && identity_placement(&m);

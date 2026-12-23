@@ -679,3 +679,48 @@ fn in_between_frames_stay_inside_the_source_range() {
         }
     }
 }
+
+/// VixL: a red matte the size of the frame at half size in the middle (x 80..240, y 45..135), with
+/// a black drop shadow `distance` sequence pixels away at `direction`, and then `after`.
+fn shadowed(direction: f64, distance: f64, after: Option<filmcraft_project::EffectInstance>) -> Image {
+    let (mut p, red, _, seq, map) = setup();
+    let id = place(&mut p, seq, 0, red, 0, 48);
+    let s = p.sequence_mut(seq).unwrap();
+    let ti = s.video_tracks[0].items.iter_mut().find(|i| i.id == id).unwrap();
+    ti.effect_mut("motion").unwrap().param_mut("scale").unwrap().value = ParamValue::Float(50.0);
+    let mut shadow = filmcraft_project::find_effect("drop_shadow").unwrap().instance();
+    for (k, v) in [("direction", direction), ("distance", distance), ("opacity", 100.0), ("softness", 0.0)] {
+        shadow.param_mut(k).unwrap().value = ParamValue::Float(v);
+    }
+    shadow.param_mut("color").unwrap().value = ParamValue::Color([0.0, 0.0, 0.0, 1.0]);
+    ti.effects.push(shadow);
+    ti.effects.extend(after);
+    render_sequence(&p, seq, Tick(1000), RenderOptions::default(), &map)
+}
+
+/// VixL: a picture that fills its layer (a photo, a rectangle) casts its shadow outside itself; the
+/// layer was the picture's size and cut the shadow off.
+#[test]
+fn a_drop_shadow_falls_outside_a_picture_that_fills_its_layer() {
+    let img = shadowed(135.0, 20.0, None);
+    let red = img.get(160, 90);
+    assert!(red[0] > 0.9 && red[1] < 0.1, "the picture: {red:?}");
+    // down and to the right of the picture's corner, inside its shadow
+    let shade = img.get(245, 140);
+    assert!(shade[3] > 0.9 && shade[0] < 0.05, "the shadow past the picture's corner: {shade:?}");
+    // and nothing beyond the shadow's own reach
+    assert!(img.get(270, 165)[3] < 0.01);
+}
+
+/// VixL: an effect placed by the picture's size after the shadow (a crop) still measures the
+/// picture, not the room the shadow grew the layer by.
+#[test]
+fn a_crop_after_a_drop_shadow_measures_the_picture() {
+    let mut crop = filmcraft_project::find_effect("crop").unwrap().instance();
+    crop.param_mut("left").unwrap().value = ParamValue::Float(25.0);
+    // the shadow straight to the right, under the cropped part too
+    let img = shadowed(90.0, 40.0, Some(crop));
+    let kept = img.get(125, 90);
+    assert!(kept[0] > 0.9 && kept[1] < 0.1, "right of the cut (x 120): {kept:?}");
+    assert!(img.get(114, 90)[3] < 0.01, "left of the cut is cropped away: {:?}", img.get(114, 90));
+}

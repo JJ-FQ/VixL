@@ -28,6 +28,32 @@ impl Image {
         };
         Self { w, h, px }
     }
+    /// VixL: this image with `m` transparent pixels added on every side (itself when the larger
+    /// image cannot be made).
+    pub fn padded(self, m: usize) -> Image {
+        let (Some(w), Some(h)) = (self.w.checked_add(m.saturating_mul(2)), self.h.checked_add(m.saturating_mul(2))) else { return self };
+        let mut out = Image::new(w, h);
+        if out.w != w || m == 0 {
+            return self;
+        }
+        for (y, row) in self.px.chunks_exact(self.w * 4).enumerate() {
+            let at = ((y + m) * w + m) * 4;
+            out.px[at..at + row.len()].copy_from_slice(row);
+        }
+        out
+    }
+    /// VixL: the `w`×`h` part of this image whose top left is at (`x`, `y`); what lies outside the
+    /// image is transparent.
+    pub fn cropped(&self, x: usize, y: usize, w: usize, h: usize) -> Image {
+        let mut out = Image::new(w, h);
+        let cols = self.w.saturating_sub(x).min(out.w);
+        for row in 0..out.h.min(self.h.saturating_sub(y)) {
+            let from = ((y + row) * self.w + x) * 4;
+            let to = row * out.w * 4;
+            out.px[to..to + cols * 4].copy_from_slice(&self.px[from..from + cols * 4]);
+        }
+        out
+    }
     pub fn filled(w: usize, h: usize, c: [f32; 4]) -> Self {
         let len = w.checked_mul(h).filter(|&px| px <= Self::MAX_PIXELS).and_then(|px| px.checked_mul(4)).unwrap_or(0);
         let (w, h, px) = if len == 0 && (w > 0 || h > 0) {
