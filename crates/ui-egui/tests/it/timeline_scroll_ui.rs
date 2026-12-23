@@ -314,12 +314,18 @@ fn the_scroll_bar_thumb_follows_the_pointer_and_reaches_both_ends() {
     d.frames(3);
     let jumped = d.rect("timeline.zoomBar");
     assert!((jumped[0] + jumped[2] / 2.0 - target).abs() < 2.0, "{jumped:?}");
-    // the handles at its ends still zoom: the right one out, the left edge of the view staying
+    // VixL: the handles at its ends still zoom: the right one out, the playhead staying in the
+    // middle of the view
     let at = d.view().0;
+    d.exec("playhead.set", json!({"seconds": at + vis / 4.0}));
+    d.frames(2);
+    assert_eq!(d.view().0, at, "the playhead was in view: the view stays");
+    let ph = d.app().session.playhead().seconds();
     d.ok("ui.drag", json!({"from": {"x": jumped[0] + jumped[2] - 3.0, "y": y}, "to": {"x": jumped[0] + jumped[2] + 60.0, "y": y}, "steps": 8}));
     d.frames(3);
     let (scroll, pps, ..) = d.view();
-    assert!(pps < 200.0 && (scroll - at).abs() < 1e-6, "{pps} {scroll}");
+    let middle = scroll + width as f64 / pps / 2.0;
+    assert!(pps < 200.0 && (middle - ph).abs() < 1e-6, "zoom {pps}: the view's middle is {middle}, the playhead {ph}");
     // the wheel still takes the view on past the end of the bar, to its ten-minute limit
     d.wheel(0.2, 0.0, -1e7, none());
     assert!((d.view().0 - max_scroll(seconds, width, d.view().1)).abs() < 1e-6);
@@ -330,7 +336,8 @@ fn the_scroll_bar_thumb_follows_the_pointer_and_reaches_both_ends() {
 /// VixL: the zoom bar stands for the sequence, not the ten minutes the view can scroll past it.
 /// With two seconds of a short sequence in view the thumb was the narrowest it gets and a short
 /// drag of a handle zoomed out by many seconds; now the thumb is the share of the sequence in view
-/// and a short handle drag changes the view by a fraction of a second.
+/// and a short handle drag changes the view by a fraction of a second. Either handle zooms about
+/// the playhead, which stays in the middle of the view.
 #[test]
 fn a_short_slice_of_the_sequence_keeps_a_zoom_thumb_that_adjusts_in_small_steps() {
     let mut d = Driver::tall();
@@ -342,6 +349,9 @@ fn a_short_slice_of_the_sequence_keeps_a_zoom_thumb_that_adjusts_in_small_steps(
     let share = f64::from(thumb[2] / track[2]);
     let expected = 2.0 / zoom_bar_extent(seconds, 3.0, 2.0);
     assert!((share - expected).abs() < 0.01 && share > 2.0 / (seconds * 2.0), "the thumb is {share} of the bar; 2 s of {seconds} s is {expected}");
+    d.exec("playhead.set", json!({"seconds": 4.0}));
+    d.frames(2);
+    let ph = d.app().session.playhead().seconds();
     // a 20-point drag of the right handle widens the view by under a second
     let y = thumb[1] + thumb[3] / 2.0;
     let handle = thumb[0] + thumb[2] - 3.0;
@@ -350,7 +360,16 @@ fn a_short_slice_of_the_sequence_keeps_a_zoom_thumb_that_adjusts_in_small_steps(
     let (scroll, pps, ..) = d.view();
     let shown = width / pps;
     assert!(shown > 2.0 && shown < 3.0, "the view shows {shown} s");
-    assert!((scroll - 3.0).abs() < 1e-6, "the left edge stays: {scroll}");
+    assert!((scroll + shown / 2.0 - ph).abs() < 1e-6, "the playhead at {ph} is in the middle: {scroll} + {shown} / 2");
+    // and the left handle dragged inwards zooms back in, about the playhead still
+    let thumb = d.rect("timeline.zoomBar");
+    let handle = thumb[0] + 3.0;
+    d.ok("ui.drag", json!({"from": {"x": handle, "y": y}, "to": {"x": handle + 20.0, "y": y}, "steps": 4}));
+    d.frames(3);
+    let (scroll, pps, ..) = d.view();
+    let narrower = width / pps;
+    assert!(narrower < shown, "zoomed in: {narrower} s from {shown} s");
+    assert!((scroll + narrower / 2.0 - ph).abs() < 1e-6, "the playhead at {ph} is in the middle: {scroll} + {narrower} / 2");
 }
 
 /// The zoom bar with the view at the start: the thumb at the left end of the track. Returns the

@@ -1,4 +1,4 @@
-use super::layout::{min_pps, timeline_extent};
+use super::layout::{max_scroll, min_pps, timeline_extent};
 use super::{Drag, FilmcraftApp, Rect, Sense, Stroke, Tokens, pos2, vec2};
 use crate::widgets::ZoomThumbPart;
 
@@ -30,6 +30,17 @@ fn zoom_thumb(bar: Rect, seq_seconds: f64, scroll: f64, pps: f64) -> (f32, f32, 
     let range = (total - vis).max(0.0);
     let at = if range > 0.0 { (scroll / range).clamp(0.0, 1.0) as f32 * travel } else { 0.0 };
     (bar.min.x + at, w, if travel > 0.5 { range / travel as f64 } else { 0.0 })
+}
+
+/// VixL: the view after a zoom scroll bar handle moves: `vis` seconds in view become `vis + grow`
+/// (never less than 50 ms, never past the zoom limits), centred on the playhead at `ph` as far as
+/// the timeline's ends allow. Returns the left edge (seconds) and points a second.
+pub(super) fn handle_zoom(vis: f64, grow: f64, ph: f64, width: f32, seq_seconds: f64) -> (f64, f64) {
+    let span = if (vis + grow).is_finite() { (vis + grow).max(0.05) } else { vis.max(0.05) };
+    let pps = (f64::from(width.max(1.0)) / span).clamp(min_pps(seq_seconds, width), 24_000.0);
+    let half = f64::from(width) / pps / 2.0;
+    let ph = if ph.is_finite() { ph } else { 0.0 };
+    ((ph - half).clamp(0.0, max_scroll(seq_seconds, width, pps)), pps)
 }
 
 /// Draw the zoom scroll bar: the thumb reflects the visible range, a press beside it centres the thumb under the pointer, and the thumb and track are
@@ -94,6 +105,7 @@ pub(super) fn zoom_scrollbar(app: &mut FilmcraftApp, ui: &mut egui::Ui, bar: Rec
     if let Some(Drag::ZoomBar { grab, start, mode, .. }) = app.tl.drag.clone()
         && resp.dragged()
     {
+        let ph = app.session.playhead().seconds();
         let v = &mut app.ui.timeline;
         match mode {
             // the thumb's middle: scroll, the thumb staying under the pointer
@@ -103,21 +115,15 @@ pub(super) fn zoom_scrollbar(app: &mut FilmcraftApp, ui: &mut egui::Ui, bar: Rec
                     v.scroll = v.target_scroll;
                 }
             }
-            // a handle: zoom, the other end of the view staying where it is
+            // VixL: a handle: zoom (inwards in, outwards out), the playhead staying in the middle
             _ => {
                 let dx = resp.drag_delta().x as f64 / bar.width().max(1.0) as f64 * total;
-                let floor = min_pps(seq_seconds, bar.width());
-                if mode == 1 {
-                    let end = v.scroll + vis;
-                    let ns = (v.scroll + dx).clamp(0.0, (end - 0.05).max(0.0));
-                    v.pps = (bar.width() as f64 / (end - ns).max(0.05)).clamp(floor, 24_000.0);
-                    v.scroll = ns;
-                    v.target_scroll = ns;
-                } else {
-                    let ne = (v.scroll + vis + dx).max(v.scroll + 0.05);
-                    v.pps = (bar.width() as f64 / (ne - v.scroll)).clamp(floor, 24_000.0);
-                }
-                v.target_pps = v.pps;
+                let grow = if mode == 1 { -dx } else { dx };
+                let (scroll, pps) = handle_zoom(vis, grow, ph, bar.width(), seq_seconds);
+                v.pps = pps;
+                v.target_pps = pps;
+                v.scroll = scroll;
+                v.target_scroll = scroll;
             }
         }
     }
