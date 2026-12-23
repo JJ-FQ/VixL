@@ -199,6 +199,16 @@ impl FilmcraftApp {
                 crate::panels::effect_controls::clear_selected_keyframes(self);
                 continue;
             }
+            // VixL: with several effects selected, Clear removes them all, as one undo step
+            if self.ui.focused == PanelKind::EffectControls
+                && matches!(id.as_str(), "edit.clear" | "edit.rippleDelete")
+                && let Some(r) = crate::panels::effect_controls::effect_clipboard(self, ctx, "edit.clear", &json!({}))
+            {
+                if let Err(e) = r {
+                    self.ui.status = e;
+                }
+                continue;
+            }
             if self.ui.focused == PanelKind::EffectControls && matches!(id.as_str(), "edit.clear" | "edit.rippleDelete") {
                 // the clips the panel shows: the selected video clip and its linked audio clip, so a
                 // selection on any row the panel displays is removable

@@ -389,6 +389,14 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
             // Move Up / Move Down changes
             let movable: Vec<usize> = order.iter().copied().filter(|i| it.effects.get(*i).is_some_and(movable_effect)).collect();
             let mut after_fixed = false;
+            // VixL: the effects selected here (several with Ctrl- or Shift-click), and the rows in
+            // the order shown, for a Shift-click's run
+            let picked: Vec<usize> = app.session.selected_effects().iter().filter(|e| e.clip == clip).filter_map(|e| e.index(&it.effects)).collect();
+            let rows: Vec<usize> = order
+                .iter()
+                .copied()
+                .filter(|i| it.effects.get(*i).is_some_and(|e| e.def().is_some() && !filmcraft_project::graphic_stack::is_group(e)))
+                .collect();
             for idx in order {
                 let e = &it.effects[idx];
                 let Some(def) = e.def() else { continue };
@@ -407,7 +415,7 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
                 };
                 let key = format!("{}:{}", clip.0, idx);
                 let open = !app.ui.collapsed_fx.contains(&key);
-                let selected = app.session.state.selected_effect.as_ref().is_some_and(|s| s.clip == clip && s.index(&it.effects) == Some(idx));
+                let selected = picked.contains(&idx);
                 let (r, resp) = bui.allocate_exact_size(vec2(body.width(), ROW_H), header_sense(movable.contains(&idx)));
                 header_drag(&resp, &mut headers, clip, idx, r, &movable);
                 // VixL: chosen in the Essential Graphics layer list: scrolled to the top
@@ -459,7 +467,7 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
                         app.ui.collapsed_fx.retain(|k| *k != key);
                     }
                 } else if resp.clicked() && !fxresp.clicked() && !rresp.clicked() {
-                    actions.push(("effects.select".into(), json!({"clip": clip.0, "effect": idx})));
+                    actions.push(("effects.select".into(), select_params(bui.input(|i| i.modifiers), clip, idx, &picked, &rows)));
                 }
                 let mut save_preset = false;
                 let fx_id = e.effect.clone();
@@ -592,6 +600,78 @@ fn strip_scroll_style() -> egui::style::ScrollStyle {
 /// belong to its Essential Graphics list).
 fn movable_effect(e: &EffectInstance) -> bool {
     e.def().is_some_and(|d| !d.intrinsic) && !filmcraft_project::graphic_stack::is_graphic_part(e)
+}
+
+/// VixL: what a click on effect `idx`'s header selects. Ctrl (Cmd on macOS) adds it to the effects
+/// selected (`picked`) or takes it out; Shift selects the run of `rows` (the effects in the order
+/// shown) from the first one selected to it; a plain click selects it alone.
+fn select_params(m: egui::Modifiers, clip: ClipId, idx: usize, picked: &[usize], rows: &[usize]) -> Value {
+    if m.command {
+        return json!({"clip": clip.0, "effect": idx, "toggle": true});
+    }
+    if m.shift
+        && let Some(&anchor) = picked.first()
+        && let (Some(a), Some(b)) = (rows.iter().position(|r| *r == anchor), rows.iter().position(|r| *r == idx))
+    {
+        let run: Vec<usize> = if a <= b { rows[a..=b].to_vec() } else { rows[b..=a].iter().rev().copied().collect() };
+        return json!({"clip": clip.0, "effects": run});
+    }
+    json!({"clip": clip.0, "effect": idx})
+}
+
+/// VixL: Copy, Cut, Paste and Clear (Delete / Backspace) with several effects selected in Effect
+/// Controls and no keyframes: Copy puts the selected effects on the effect clipboard
+/// (`effects.copy`), Cut also removes them, Clear removes them (`effects.remove`, fixed effects
+/// stay), and Paste pastes copied effects onto the clip the panel shows (`effects.paste`). None
+/// when the command is not for the effects (the panel does not have the keyboard, a keyframe is
+/// selected, nothing to copy or paste), so the usual handling goes on.
+pub(crate) fn effect_clipboard(app: &mut FilmcraftApp, ctx: &egui::Context, id: &str, params: &Value) -> Option<Result<Value, String>> {
+    if app.ui.focused != crate::dock::PanelKind::EffectControls
+        || ctx.text_edit_focused()
+        || !app.ui.keyframe_selection.is_empty()
+        || params.as_object().is_some_and(|m| !m.is_empty())
+    {
+        return None;
+    }
+    let picked = app.session.selected_effects();
+    let shown = selected_clips(app);
+    let clip = picked.first().map(|e| e.clip).filter(|c| shown.iter().any(|(s, _, _)| s == c));
+    let run = |app: &mut FilmcraftApp, cmd: &str, p: Value| app.session.execute(cmd, p).map_err(|e| e.to_string());
+    match id {
+        "edit.copy" | "edit.cut" => {
+            let clip = clip?;
+            let copied = run(app, "effects.copy", json!({}));
+            if id == "edit.copy" || copied.is_err() {
+                return Some(copied);
+            }
+            Some(remove_picked(app, clip, &picked).map(|_| copied.unwrap_or_default()))
+        }
+        "edit.clear" => {
+            let clip = clip?;
+            // one effect keeps the usual Clear (a fixed effect stays without an error)
+            (picked.len() > 1).then(|| remove_picked(app, clip, &picked))
+        }
+        "edit.paste" => {
+            app.session.state.effect_clipboard.as_ref()?;
+            let targets: Vec<u64> = shown.iter().map(|(c, _, _)| c.0).collect();
+            if targets.is_empty() {
+                return None;
+            }
+            Some(run(app, "effects.paste", json!({"clips": targets})))
+        }
+        _ => None,
+    }
+}
+
+/// Remove the selected effects of `clip` that can be removed, as one undo step.
+fn remove_picked(app: &mut FilmcraftApp, clip: ClipId, picked: &[filmcraft_engine::EffectSel]) -> Result<Value, String> {
+    let Some((_, it)) = app.session.active_sequence().and_then(|q| q.find_item(clip)) else { return Ok(Value::Null) };
+    let indices: Vec<usize> =
+        picked.iter().filter_map(|e| e.index(&it.effects)).filter(|i| it.effects.get(*i).and_then(|e| e.def()).is_some_and(|d| !d.intrinsic)).collect();
+    if indices.is_empty() {
+        return Ok(Value::Null);
+    }
+    app.session.execute("effects.remove", json!({"clip": clip.0, "indices": indices})).map_err(|e| e.to_string())
 }
 
 /// VixL: an effect's header senses drags when the effect can be moved by one.

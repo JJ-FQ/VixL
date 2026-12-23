@@ -20,6 +20,7 @@ pub mod color;
 pub mod commands;
 pub mod demo;
 pub mod doc_path;
+pub mod effect_clipboard;
 pub mod essential_sound;
 pub mod export_tools;
 pub mod graphic_groups;
@@ -467,6 +468,19 @@ pub struct EditorState {
     /// selecting an effect clears the mask selection.
     #[serde(default)]
     pub selected_effect: Option<EffectSel>,
+    /// VixL: the other effects selected with `selected_effect` (Ctrl- or Shift-click in Effect
+    /// Controls), on its clip. They count only while `selected_effect` is still the one they were
+    /// selected with ([`EditorState::more_effects_with`]): any other change of the selection drops
+    /// them ([`Session::selected_effects`]).
+    #[serde(default)]
+    pub more_effects: Vec<EffectSel>,
+    #[serde(default)]
+    pub more_effects_with: Option<EffectSel>,
+    /// VixL: effects copied in Effect Controls (`effects.copy`), for `effects.paste` (and Paste)
+    /// onto other clips. Copying clips or captions empties it, and copying effects empties theirs:
+    /// Paste pastes the last thing copied.
+    #[serde(skip)]
+    pub effect_clipboard: Option<effect_clipboard::CopiedEffects>,
     /// Multi-Camera Audio Follows Video: switching a multi-camera clip's angle switches its linked
     /// audio clips too.
     #[serde(default)]
@@ -1397,6 +1411,22 @@ impl Session {
     }
 
     // ---- accessors ----
+
+    /// VixL: the effects selected in Effect Controls: `selected_effect` and the others selected
+    /// with it (Ctrl- or Shift-click), each once, those still on the clip. Empty when none is.
+    pub fn selected_effects(&self) -> Vec<EffectSel> {
+        let Some(first) = self.state.selected_effect.clone() else { return Vec::new() };
+        let Some((_, it)) = self.active_sequence().and_then(|q| q.find_item(first.clip)) else { return Vec::new() };
+        let mut out = vec![first.clone()];
+        if self.state.more_effects_with.as_ref() == Some(&first) {
+            for e in &self.state.more_effects {
+                if e.clip == first.clip && e.index(&it.effects).is_some() && !out.contains(e) {
+                    out.push(e.clone());
+                }
+            }
+        }
+        out
+    }
 
     pub fn active_sequence(&self) -> Option<&Sequence> {
         self.state.active_sequence.and_then(|s| self.project.sequence(s))

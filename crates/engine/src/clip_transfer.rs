@@ -417,6 +417,7 @@ fn paste_from(s: &mut Session, p: &Value) -> Result<Value> {
     // transitions whose clips were left out are left out with them (paste skips those)
     s.state.clipboard_transitions = b.transitions.clone();
     s.state.clipboard_source = Some(b.token);
+    s.state.effect_clipboard = None;
     if s.state.clipboard.is_empty() && s.state.caption_clipboard.is_empty() {
         roll_back(s, n0);
         return Err(EngineError::Other(format!("none of the {} copied clips could come into this project (their media is missing)", b.clips.len())));

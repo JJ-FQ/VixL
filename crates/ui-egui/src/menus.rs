@@ -273,6 +273,10 @@ pub fn invoke_command(app: &mut FilmcraftApp, ctx: &egui::Context, id: &str, mut
     if let Some(r) = crate::panels::graphics::layer_clipboard(app, ctx, id, &params) {
         return r;
     }
+    // VixL: and in Effect Controls they copy, cut and paste the selected effects, not the clip
+    if let Some(r) = crate::panels::effect_controls::effect_clipboard(app, ctx, id, &params) {
+        return r;
+    }
     // Insert / Overwrite of a first clip that doesn't match the empty sequence: the Clip Mismatch
     // Warning asks first, from a menu (`engine.execute` keeps the sequence settings, #1540)
     if !app.engine_call && matches!(id, "source.insert" | "source.overwrite") && crate::panels::clip_mismatch::ask(app, id, &params) {
