@@ -653,6 +653,10 @@ fn push_item(sc: Scene, item: &TrackItem, extra_opacity: f32, blend: Option<Blen
             return;
         }
     }
+    if let Some(layer) = graphic_on_gpu(project, seq, item, t, opts) {
+        out.push(PlanLayer { opacity: op * extra_opacity, blend: bl, ..layer });
+        return;
+    }
     // CPU-rendered layer (standard effects): drawn by the GPU as a pre-rendered image, only the
     // rectangle it covers where it does not fill the output (VixL: less to convert and upload)
     let tc = filmcraft_time::format_time(t, seq.settings.frame_rate, seq.settings.drop_frame, filmcraft_time::TimeDisplay::Timecode, 48_000);
@@ -669,6 +673,53 @@ fn push_item(sc: Scene, item: &TrackItem, extra_opacity: f32, blend: Option<Blen
         }
         None => {}
     }
+}
+
+/// VixL: a graphic clip (a title, a caption) whose only moving part is its top effects, each one
+/// the GPU runs (a drifting or popping-in Transform, motion blur included): the picture under them
+/// is composed once on the CPU (`graphic_base`, the same frame on every frame, so it is uploaded
+/// once) and the GPU runs the effects on it each frame, as for a media clip. Its opacity and blend
+/// are left to the caller. None: the clip is drawn as `item_layer_ex` draws it.
+fn graphic_on_gpu(project: &Project, seq: &Sequence, item: &TrackItem, t: Tick, opts: RenderOptions) -> Option<PlanLayer> {
+    if !opts.effects || item.has_opacity_masks() || !project.item(item.item).is_some_and(|p| matches!(p.kind, ItemKind::Graphic { .. })) {
+        return None;
+    }
+    let tail = crate::still_layers::moving_tail(item)?;
+    let moving: Vec<&filmcraft_project::EffectInstance> = tail.iter().filter_map(|i| item.effects.get(*i)).filter(|e| e.enabled).collect();
+    let gpu = |e: &&filmcraft_project::EffectInstance| {
+        crate::gpufx::GPU_EFFECTS.contains(&e.effect.as_str()) && !e.masks.iter().any(|m| m.mode != filmcraft_project::MaskMode::None)
+    };
+    if !moving.iter().all(gpu) {
+        return None;
+    }
+    // as `item_layer_ex` sizes and places a graphic's composed layers
+    let mt = item.effect_time_at(t);
+    let src_size = crate::source_size(project, item.item)?;
+    let motion = motion_matrix(seq, item, src_size, crate::source_par(project, item.item), mt);
+    let lin = ((motion.a * motion.a + motion.b * motion.b).sqrt()).max((motion.c * motion.c + motion.d * motion.d).sqrt());
+    let want = (lin * opts.scale as f64).clamp(1.0 / 64.0, 1.0) as f32;
+    let (lw, lh) = (((src_size.0 as f32 * want).ceil() as usize).max(1), ((src_size.1 as f32 * want).ceil() as usize).max(1));
+    let px_scale = lw as f32 / src_size.0.max(1) as f32;
+    let cx = crate::effects::FxCtx {
+        t: mt,
+        px_scale: px_scale.min(crate::MAX_EFFECT_PX_SCALE),
+        mask_scale: px_scale,
+        seconds: (t - item.start).seconds(),
+        timecode: "",
+        clip_name: &item.name,
+        project: Some(project),
+        env: None,
+        frame_rate: seq.settings.frame_rate.as_f64(),
+        working: seq.settings.color.working,
+    };
+    let ops: Vec<FxOp> = moving.iter().map(|e| FxOp::eval(e, &cx, lw, lh).filter(FxOp::gpu_ok)).collect::<Option<_>>()?;
+    let frame = crate::graphic_base(item, &tail, seq, opts, src_size, want, &cx)?;
+    if (frame.width as usize, frame.height as usize) != (lw, lh) {
+        return None;
+    }
+    let m = Affine::scale(opts.scale as f64, opts.scale as f64).then_apply(&motion).then_apply(&Affine::scale(1.0 / px_scale as f64, 1.0 / px_scale as f64));
+    let fx = LayerFx { size: (lw as u32, lh as u32), decimation: 1, turns: 0, ops };
+    Some(PlanLayer { frame, matrix: m, opacity: 1.0, blend: Blend::Normal, fx: Some(Arc::new(fx)), input: None })
 }
 
 /// Maps a `w`×`h` frame's pixels to the frame turned clockwise by `q` quarter turns, as

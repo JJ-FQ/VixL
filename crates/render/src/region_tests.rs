@@ -442,3 +442,112 @@ fn a_still_title_is_composed_once_and_edits_show() {
     noisy.effects.push(find_effect("noise").expect("noise").instance());
     assert!(!still_layers::is_still(&noisy));
 }
+
+/// VixL: a title with a glow and a shadow under a pop-in Transform (keyed): what is under the
+/// Transform is composed once and only the Transform runs on each frame, which shows the same
+/// picture as composing it all afresh, on the frames the Transform moves and on later ones; an
+/// edit under it shows at once; and a title with something moving under the top effects is
+/// composed afresh.
+#[test]
+fn a_title_moving_only_by_its_top_effect_keeps_what_is_under_it() {
+    use filmcraft_project::graphic::new_text_layer;
+    let mut p = Project::new("titles");
+    let seq = p.new_sequence("s", SequenceSettings { width: W as u32, height: H as u32, frame_rate: FPS, ..Default::default() }, 1, 1, None);
+    let g = p.add_item("T", Label::Rose, ItemKind::Graphic { width: W as u32, height: H as u32, rate: FPS }, None);
+    let mut clip = p.make_track_item(g, TrackKind::Video, Tick::ZERO, TimeRange::new(Tick::ZERO, FPS.tick_of(48)), FPS).expect("clip");
+    clip.effects.push(new_text_layer("7120", filmcraft_geom::Vec2::new(8.0, 30.0), 24.0));
+    let mut glow = find_effect("vr_glow").expect("glow").instance();
+    glow.params.get_mut("threshold").expect("threshold").value = ParamValue::Float(20.0);
+    clip.effects.push(glow);
+    clip.effects.push(find_effect("drop_shadow").expect("shadow").instance());
+    let mut pop = find_effect("transform").expect("transform").instance();
+    filmcraft_project::resolve_auto_points(&mut pop, (W as u32, H as u32), (W as u32, H as u32));
+    let height = pop.params.get_mut("scale_height").expect("height");
+    height.put_keyframe(Tick::ZERO, ParamValue::Float(10.0));
+    height.put_keyframe(FPS.tick_of(12), ParamValue::Float(100.0));
+    clip.effects.push(pop);
+    assert!(!still_layers::is_still(&clip), "the Transform moves");
+    let pop_at = clip.effects.len() - 1;
+    assert_eq!(still_layers::moving_tail(&clip), Some(vec![pop_at]), "only the Transform runs per frame");
+    if let Some(t) = p.sequence_mut(seq).and_then(|s| s.video_tracks.get_mut(0)) {
+        t.items.push(clip);
+    }
+    let map = SourceMap::default();
+    let picture = |p: &Project, f: i64| {
+        let s = p.sequence(seq).expect("sequence");
+        let t = FPS.tick_of(f);
+        let clip = s.video_tracks[0].item_at(t).expect("clip");
+        let opts = RenderOptions::default();
+        let fresh = item_layer_ex(p, s, clip, t, opts, &map, LayerWant { tc: "", allow_region: false });
+        match (item_layer_ex(p, s, clip, t, opts, &map, LayerWant { tc: "", allow_region: true }), fresh) {
+            (Some(Layer::Region { image, x, y, .. }), Some(Layer::Full { image: whole, .. })) => {
+                let (padded, ..) = Layer::Region { image, x, y, opacity: 1.0, blend: Blend::Normal }.into_full(W, H);
+                same_bits(&padded, &whole, &format!("frame {f}"));
+                whole
+            }
+            _ => panic!("a title with effects should be its rectangle"),
+        }
+    };
+    let opening = picture(&p, 3);
+    let later = picture(&p, 6);
+    assert!(opening.px.iter().zip(&later.px).any(|(a, b)| a != b), "the Transform moves the title");
+    picture(&p, 30);
+    // an edit under the Transform
+    fn text(p: &mut Project, seq: ItemId) -> &mut filmcraft_project::Param {
+        let item = p.sequence_mut(seq).and_then(|s| s.video_tracks[0].items.first_mut()).expect("clip");
+        item.effects.iter_mut().find(|e| filmcraft_project::graphic::is_layer(e)).and_then(|e| e.params.get_mut("text")).expect("text")
+    }
+    text(&mut p, seq).value = ParamValue::Text("1".into());
+    let edited = picture(&p, 6);
+    assert!(edited.px.iter().zip(&later.px).any(|(a, b)| a != b), "the edit shows");
+    // something moving under the Transform: it is all composed afresh
+    text(&mut p, seq).keyframes = vec![
+        filmcraft_project::Keyframe::new(Tick::ZERO, ParamValue::Text("1".into())),
+        filmcraft_project::Keyframe::new(FPS.tick_of(24), ParamValue::Text("2".into())),
+    ];
+    let item = p.sequence(seq).and_then(|s| s.video_tracks[0].items.first()).expect("clip");
+    assert_eq!(still_layers::moving_tail(item), None);
+}
+
+/// VixL: a caption drifting under a Transform with its own shutter (motion blur) is planned as its
+/// picture composed once, with the GPU running the Transform on each frame: the plan shows what
+/// the CPU renderer does, at full and half resolution, and its frames share one picture, which
+/// is uploaded once.
+#[test]
+fn a_caption_moving_by_its_transform_is_moved_on_the_gpu() {
+    use filmcraft_project::graphic::new_text_layer;
+    let mut p = Project::new("captions");
+    let seq = p.new_sequence("s", SequenceSettings { width: W as u32, height: H as u32, frame_rate: FPS, ..Default::default() }, 1, 1, None);
+    let g = p.add_item("T", Label::Rose, ItemKind::Graphic { width: W as u32, height: H as u32, rate: FPS }, None);
+    let mut clip = p.make_track_item(g, TrackKind::Video, Tick::ZERO, TimeRange::new(Tick::ZERO, FPS.tick_of(48)), FPS).expect("clip");
+    clip.effects.push(new_text_layer("3 KILLS", filmcraft_geom::Vec2::new(8.0, 30.0), 24.0));
+    let mut drift = find_effect("transform").expect("transform").instance();
+    filmcraft_project::resolve_auto_points(&mut drift, (W as u32, H as u32), (W as u32, H as u32));
+    drift.params.get_mut("shutter_override").expect("shutter").value = ParamValue::Bool(true);
+    drift.params.get_mut("shutter_angle").expect("angle").value = ParamValue::Float(360.0);
+    let position = drift.params.get_mut("position").expect("position");
+    position.put_keyframe(Tick::ZERO, ParamValue::Vec2(filmcraft_geom::Vec2::new(W as f64 / 2.0, H as f64 / 2.0)));
+    position.put_keyframe(FPS.tick_of(48), ParamValue::Vec2(filmcraft_geom::Vec2::new(W as f64 / 2.0 + 60.0, H as f64 / 2.0 + 10.0)));
+    clip.effects.push(drift);
+    if let Some(t) = p.sequence_mut(seq).and_then(|s| s.video_tracks.get_mut(0)) {
+        t.items.push(clip);
+    }
+    let map = SourceMap::default();
+    for scale in [1.0, 0.5] {
+        let opts = RenderOptions { scale, ..Default::default() };
+        let pictures = [6, 20].map(|f| {
+            let t = FPS.tick_of(f);
+            let plan = plan::plan_frame(&p, seq, t, opts, plan::DeviceCaps::ALL, &map);
+            let plan::FramePlan::Layers { layers, .. } = &plan else { panic!("frame {f} at {scale}: not a layer plan") };
+            assert_eq!(layers.len(), 1, "frame {f} at {scale}");
+            let fx = layers[0].fx.as_ref().unwrap_or_else(|| panic!("frame {f} at {scale}: the GPU moves the caption"));
+            assert!(fx.ops.iter().any(|o| matches!(o, crate::gpufx::FxOp::MotionResample(v) if v.len() > 1)), "frame {f} at {scale}: with its motion blur");
+            let reference = render_sequence(&p, seq, t, opts, &map);
+            let got = plan::execute_cpu(&plan);
+            let max = got.px.iter().zip(&reference.px).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+            assert!(max < 1e-4, "frame {f} at {scale}: plan differs from the CPU renderer by {max}");
+            layers[0].frame.clone()
+        });
+        assert!(Arc::ptr_eq(&pictures[0], &pictures[1]), "at {scale}: one picture for both frames");
+    }
+}

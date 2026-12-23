@@ -637,7 +637,19 @@ pub(crate) fn item_layer_ex(
                     mask::apply_effect(img, e, &cx);
                 }
             };
-            layer = graphic_clip::render_graphic_stack(item, mt, src_size, &Affine::scale(want as f64, want as f64), size, &mut apply);
+            // VixL: a title whose top effects move (a pop-in Transform) over a still stack: the
+            // stack under them is composed once (`still_layers::moving_tail`), they run each frame
+            let tail = if allow_region { still_layers::moving_tail(item) } else { None };
+            match tail {
+                Some(tail) => {
+                    let base = graphic_base(item, &tail, seq, opts, src_size, want, &cx)?;
+                    layer = Image { w: base.width as usize, h: base.height as usize, px: base.to_linear_f32() };
+                    for e in tail.iter().filter_map(|i| item.effects.get(*i)) {
+                        apply(&mut layer, e);
+                    }
+                }
+                None => layer = graphic_clip::render_graphic_stack(item, mt, src_size, &Affine::scale(want as f64, want as f64), size, &mut apply),
+            }
             if filmcraft_media::cancel::cancelled() {
                 return None;
             }
@@ -685,6 +697,41 @@ pub(crate) fn item_layer_ex(
         still_layers::put(key, &image, (x, y), op, bl);
     }
     Some(Layer::Region { image, x, y, opacity: op, blend: bl })
+}
+
+/// VixL: the picture of graphic clip `item` under its moving top effects `tail`
+/// ([`still_layers::moving_tail`]): its layers, groups and other effects composed at `want` of
+/// its canvas (`src_size`) with effects evaluated in `cx`, kept between frames
+/// ([`still_layers::base_key`]). None when cancelled.
+pub(crate) fn graphic_base(
+    item: &TrackItem,
+    tail: &[usize],
+    seq: &Sequence,
+    opts: RenderOptions,
+    src_size: (u32, u32),
+    want: f32,
+    cx: &effects::FxCtx,
+) -> Option<Arc<VideoFrame>> {
+    let size = (((src_size.0 as f32 * want).ceil() as usize).max(1), ((src_size.1 as f32 * want).ceil() as usize).max(1));
+    let key = still_layers::base_key(item, tail, seq, opts, src_size, size, (cx.px_scale, cx.mask_scale));
+    if let Some(hit) = key.and_then(still_layers::get_base) {
+        return Some(hit);
+    }
+    let moving: Vec<*const filmcraft_project::EffectInstance> = tail.iter().filter_map(|i| item.effects.get(*i)).map(std::ptr::from_ref).collect();
+    let mut under = |img: &mut Image, e: &filmcraft_project::EffectInstance| {
+        if !filmcraft_media::cancel::cancelled() && !moving.contains(&std::ptr::from_ref(e)) {
+            mask::apply_effect(img, e, cx);
+        }
+    };
+    let composed = graphic_clip::render_graphic_stack(item, cx.t, src_size, &Affine::scale(want as f64, want as f64), size, &mut under);
+    if filmcraft_media::cancel::cancelled() {
+        return None;
+    }
+    let frame = Arc::new(VideoFrame::rgba_f32(composed.w as u32, composed.h as u32, composed.px));
+    if let Some(key) = key {
+        still_layers::put_base(key, &frame);
+    }
+    Some(frame)
 }
 
 /// The layer of a plain media frame (see [`item_layer_ex`]): only the part with alpha when the frame
