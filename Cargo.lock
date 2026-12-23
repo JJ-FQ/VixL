@@ -3163,6 +3163,7 @@ dependencies = [
 name = "filmcraft-interchange"
 version = "0.20.1"
 dependencies = [
+ "base64",
  "craft-aaf",
  "craft-audio",
  "craft-timeline",
@@ -3172,6 +3173,7 @@ dependencies = [
  "filmcraft-media",
  "filmcraft-project",
  "filmcraft-time",
+ "flate2",
  "proptest",
  "roxmltree",
  "serde",

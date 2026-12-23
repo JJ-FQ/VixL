@@ -17,7 +17,7 @@ platforms** G4, G9, G17; **performance** G16; **ecosystem** G11; **measurement**
 | # | Gap | Kind | Blocks beta | Estimate |
 |---|---|---|---|---|
 | G1 | Nothing compares our output with Premiere's | measurement | no, but every ready number depends on it | 40–70 h |
-| G2 | Premiere's `.prproj` cannot be opened | file format | **yes** | 60–120 h |
+| G2 | Premiere's `.prproj` opens only in part | file format | **yes** | 30–70 h |
 | G3 | 10-bit and 4:2:2 camera media needs hardware | codec | yes | 30–50 h |
 | G4 | Crashes at start-up, and no test CI on pull requests | stability | yes | 40–80 h |
 | G5 | Hardware acceleration is partial | hardware | partly | 120–200 h |
@@ -52,18 +52,24 @@ platforms** G4, G9, G17; **performance** G16; **ecosystem** G11; **measurement**
   from one command; Premiere output stays local in `plan/premiere/` (gitignored). Owner runs
   Premiere (installed). **40–70 h.** Doc: [target-app-parity.md](target-app-parity.md).
 
-## G2. Premiere's `.prproj` cannot be opened
+## G2. Premiere's `.prproj` opens only in part
 
-- **Missing:** import of Premiere project files. `grep -ri prproj crates apps` finds nothing.
-  Today an editor must export FCP7 XML, AAF or OTIO from Premiere first, losing bins, effects and
-  most metadata; there is no "Selection as Premiere Project" export either.
+- **Done (VixL):** File ▸ Import reads a `.prproj` (`crates/interchange/src/prproj.rs`): sequences
+  (frame size, rate, sample rate) and nested sequences, video and audio tracks, clips of media
+  files with in points, labels and links, Premiere's own graphics as text layers (words, font,
+  alignment, place, scale, shadow), adjustment layers, transitions on one or both sides of a cut,
+  and Motion, Opacity, Crop, Transform, Gaussian Blur, Drop Shadow, Brightness & Contrast, VR Glow
+  and Volume with their keyframes and eases. Learned from projects their owners gave us to open.
+- **Missing:** bins, markers, clip speed changes (no project seen has one: the stored speed is
+  read but unchecked), the other effects (named in the import report), blend modes, text fill and
+  stroke colours and a measured text size (sizes are an estimate, ×4 the stored value), audio
+  fade curves beyond Constant Power, and export.
 - **Impact:** the beta bar requires opening the target's main format; every switching editor's
   existing work is behind this.
-- **Approach:** `.prproj` is gzip-compressed XML. Clean-room from projects we author ourselves in
-  Premiere (the owner has `plan/premiere/fixtures/filmcraft_ref.prproj`): sequences, tracks, clips,
-  in/out, speed, transitions, markers, bins, labels, then the common effect parameters (Motion,
-  Opacity, Color Grading basic, Volume). Report what was not imported. Export later. **60–120 h.**
-  Doc: [file-format-parity.md](file-format-parity.md).
+- **Approach:** clean-room from projects we author ourselves in Premiere (the owner has
+  `plan/premiere/fixtures/filmcraft_ref.prproj`): title sizes and colours against renders,
+  speed, markers, bins, then Color Grading basic and the remaining effects. Report what was not
+  imported. Export later. **30–70 h.** Doc: [file-format-parity.md](file-format-parity.md).
 
 ## G3. 10-bit and 4:2:2 camera media needs hardware
 
@@ -371,3 +377,4 @@ platforms** G4, G9, G17; **performance** G16; **ecosystem** G11; **measurement**
 | 2026-10-26 | minor | G13: optional GIF binary transparency, threshold and frame-disposal regression coverage (#3396); estimates unchanged |
 | 2026-11-09 | minor | G10: uncompressed and PackBits YCbCr TIFF stills turn upright by their Orientation tag |
 | 2026-10-24 | minor | G16: Program playback on a source slower than real time drops frames instead of freezing (#2696) |
+| 2026-12-23 | minor | G2: VixL imports `.prproj` sequences, clips, titles, transitions and the common effects; estimate lowered |
