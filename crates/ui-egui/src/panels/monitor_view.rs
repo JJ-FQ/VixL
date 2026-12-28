@@ -158,6 +158,12 @@ pub fn route(app: &mut FilmcraftApp, id: &str, params: &Value) -> Option<Result<
             v.playback_details = toggled(v.playback_details, params);
             Ok(json!({"monitor": "program", "playbackDetails": v.playback_details}))
         }
+        // VixL: what the Program monitor shows while a clip's edge is dragged
+        "compositeWhileTrimming" => {
+            let v = &mut app.ui.program;
+            v.composite_trim = toggled(v.composite_trim, params);
+            Ok(json!({"monitor": "program", "compositeWhileTrimming": v.composite_trim}))
+        }
         "showRulers" => {
             let v = view_mut(app, w);
             v.show_rulers = toggled(v.show_rulers, params);
@@ -319,6 +325,7 @@ pub fn checked(app: &FilmcraftApp, id: &str) -> Option<bool> {
         "safeMargins" => Some(v.safe_margins),
         "transparencyGrid" => Some(v.transparency_grid),
         "playbackDetails" => Some(app.ui.program.playback_details),
+        "compositeWhileTrimming" => Some(app.ui.program.composite_trim),
         "showRulers" => Some(v.show_rulers),
         "showGuides" => Some(v.show_guides),
         "lockGuides" => Some(v.lock_guides),
@@ -844,6 +851,7 @@ pub fn wrench_items(app: &mut FilmcraftApp, ui: &mut egui::Ui, w: Which) {
     }
     pick(ui, &mut out, "transparencyGrid", tl!("Transparency Grid"), v.transparency_grid);
     if w == Which::Program {
+        pick(ui, &mut out, "compositeWhileTrimming", tl!("Show Composite While Trimming"), v.composite_trim);
         pick(ui, &mut out, "playbackDetails", tl!("Show Playback Details"), v.playback_details);
     }
     ui.separator();

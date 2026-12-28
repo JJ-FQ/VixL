@@ -103,6 +103,7 @@ mod transcript_ui;
 mod transform_handles_ui;
 mod transition_drop_ui;
 mod transitions_ui;
+mod trim_drag_ui;
 mod trim_monitor_frames_ui;
 mod tts_ui;
 mod ui_control_input;

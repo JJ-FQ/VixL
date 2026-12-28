@@ -343,6 +343,11 @@ fn interact_block(
             _ => snap(app, c.end(), &[c.id]),
         };
         ctx.data_mut(|dd| dd.insert_temp(drag_id(), (id, g, d.0)));
+        // VixL: its length before the drag and now
+        if g != 0 {
+            let now = if g == 1 { c.duration - d } else { c.duration + d }.max(seq.settings.frame_rate.frame_duration());
+            crate::panels::trim_drag::paint_length(app, ui.painter(), seq, layout.content, p, c.duration, now);
+        }
     }
     if resp.drag_stopped()
         && let Some((id, g, d)) = drag_state(&ctx)

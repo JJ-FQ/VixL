@@ -848,6 +848,9 @@ fn drag_update(app: &mut FilmcraftApp, ui: &mut egui::Ui, resp: &egui::Response,
         ) {
             ctx.set_cursor_icon(CursorIcon::ResizeColumn);
         }
+        // VixL: the lengths an edge's drag changes, at the pointer, and the picture at that edge
+        crate::panels::trim_drag::paint_lengths(app, ui.painter(), seq, layout.content, p);
+        crate::panels::trim_drag::follow(app, &ctx);
         // a slip shows its offset at the pointer as well as in the Slip Monitor
         if matches!(app.tl.drag, Some(Drag::Slip { .. })) {
             crate::panels::slip_monitor::paint_timeline_offset(app, ui.painter(), p);

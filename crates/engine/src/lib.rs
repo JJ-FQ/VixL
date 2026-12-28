@@ -69,6 +69,7 @@ pub mod still_migration;
 pub mod sync;
 pub mod transcript;
 pub mod trim;
+pub mod trim_preview;
 pub mod voiceover;
 
 use std::sync::Arc;
@@ -1323,9 +1324,21 @@ impl Session {
         merge: Option<&str>,
         f: impl FnOnce(&mut Sequence, &mut EditCtx, &mut EditorState) -> Result<R>,
     ) -> Result<R> {
+        let body = self.sequence_body(f)?;
+        match merge {
+            Some(key) => self.edit_merged(label, key, body),
+            None => self.edit(label, body),
+        }
+    }
+
+    /// The project edit that runs `f` on the active sequence.
+    fn sequence_body<R, F>(&self, f: F) -> Result<impl FnOnce(&mut Project, &mut EditorState) -> Result<R> + use<R, F>>
+    where
+        F: FnOnce(&mut Sequence, &mut EditCtx, &mut EditorState) -> Result<R>,
+    {
         let seq_id = self.state.active_sequence.ok_or(EngineError::NoSequence)?;
         let media = self.media.clone();
-        let body = move |p: &mut Project, st: &mut EditorState| {
+        Ok(move |p: &mut Project, st: &mut EditorState| {
             let project_snapshot = std::sync::Arc::new(p.clone());
             let snap = project_snapshot.clone();
             let durations = move |id: ItemId| -> Option<Tick> { media_duration(&project_snapshot, &media, id) };
@@ -1342,11 +1355,14 @@ impl Session {
                 s.check().map_err(EngineError::Other)?;
             }
             Ok(r)
-        };
-        match merge {
-            Some(key) => self.edit_merged(label, key, body),
-            None => self.edit(label, body),
-        }
+        })
+    }
+
+    /// VixL: the project as [`Session::edit_sequence`] with `f` would leave it, without making the
+    /// edit: what a drag shows before it is let go.
+    pub fn preview_sequence_edit<R>(&self, f: impl FnOnce(&mut Sequence, &mut EditCtx, &mut EditorState) -> Result<R>) -> Result<(Arc<Project>, R)> {
+        let (p, _, r) = self.edited(self.sequence_body(f)?)?;
+        Ok((Arc::new(p), r))
     }
 
     pub fn undo(&mut self) -> Option<String> {

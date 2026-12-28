@@ -27,6 +27,7 @@ pub enum Which {
 }
 
 /// What the monitor's picture block draws this frame.
+#[derive(Clone, Copy)]
 struct PictureCtx {
     target: Target,
     frame_size: (u32, u32),
@@ -46,6 +47,10 @@ struct PictureCtx {
 /// that is ready, and draws the safe margins, comparison reference and display-mode label.
 fn draw_picture(app: &mut FilmcraftApp, ui: &mut egui::Ui, which: Which, mv: &crate::state::MonitorView, pc: PictureCtx) {
     let PictureCtx { target, frame_size, rate, time, duration, drop_frame, time_display, compare, ref_area, pic, video_area, prefix } = pc;
+    // VixL: while a clip's edge is dragged, the finished picture at that edge
+    let trim = crate::panels::trim_drag::shown(app).filter(|_| which == Which::Program);
+    let playhead = time;
+    let time = trim.as_ref().map_or(playhead, |s| s.time);
     let t = app.tokens;
     let ctx = ui.ctx().clone();
     let display = mv.display_mode().unwrap_or(DisplayMode::Composite);
@@ -62,10 +67,11 @@ fn draw_picture(app: &mut FilmcraftApp, ui: &mut egui::Ui, which: Which, mv: &cr
     let screen_scale = (pic.width() * ppp / frame_size.0.max(1) as f32).max(pic.height() * ppp / frame_size.1.max(1) as f32).min(1.0);
     let scale = quantize_scale(res.scale().min(screen_scale.max(1.0 / 32.0)));
     let frame = rate.frame_at(time);
-    let rev = match target {
+    let own_rev = match target {
         Target::Item(i) => app.item_revision(i),
         _ => app.session.revision,
     };
+    let rev = trim.as_ref().map_or(own_rev, |s| s.revision);
     let size_key = (scale * 1000.0) as u32;
     let channel = display.is_channel();
     // the GPU compositor's output is opaque, so the Transparency Grid takes the CPU frames
@@ -82,7 +88,7 @@ fn draw_picture(app: &mut FilmcraftApp, ui: &mut egui::Ui, which: Which, mv: &cr
     // Draft decoding (opt-in): only while playing at 1/2 resolution or lower.
     let draft = crate::frames::draft_playback(playing, scale, app.session.prefs.playback.draft_decode);
     let key = FrameKey { target, frame, size: size_key, revision: rev, draft };
-    let project = app.session.project.clone();
+    let project = trim.as_ref().map_or_else(|| app.session.project.clone(), |s| s.project.clone());
     let speed = if which == Which::Program { app.playback.speed } else { app.source_playback.clock.speed };
     // while playing, which way: frames on the other side of the playhead are not due yet
     let dir = playing.then(|| play_direction(speed));
@@ -145,12 +151,13 @@ fn draw_picture(app: &mut FilmcraftApp, ui: &mut egui::Ui, which: Which, mv: &cr
     }
     if let Some(ra) = ref_area {
         // the reference frame (CPU path)
-        let rf = rate.frame_at(Tick(mv.compare_ref.unwrap_or(time.0)));
+        let rf = rate.frame_at(Tick(mv.compare_ref.unwrap_or(playhead.0)));
         let rtarget = match cpu_target {
             Target::Sequence(s) if mv.transparency_grid => Target::SequenceLive(s),
             t => t,
         };
-        let rkey = FrameKey { target: rtarget, frame: rf, size: size_key, revision: rev, draft: false };
+        let rkey = FrameKey { target: rtarget, frame: rf, size: size_key, revision: own_rev, draft: false };
+        let project = app.session.project.clone();
         app.frames.request(rkey, rate.tick_of(rf), scale, &project, 1);
         let rpic = fit(ra, display_w, frame_size.1 as f32);
         if mv.transparency_grid {
@@ -202,6 +209,27 @@ fn draw_picture(app: &mut FilmcraftApp, ui: &mut egui::Ui, which: Which, mv: &cr
         };
         ui.painter().text(pos2(video_area.max.x - 8.0, video_area.min.y + 6.0), Align2::RIGHT_TOP, label, Tokens::ui(10.0), t.text_dim);
     }
+}
+
+/// What is worked with on the Program monitor's picture: the armed eyedropper, or the handles of
+/// what is selected.
+fn program_overlays(app: &mut FilmcraftApp, ui: &mut egui::Ui, resp: &egui::Response, pc: &PictureCtx) {
+    let PictureCtx { target, frame_size, rate, time, pic, video_area, .. } = *pc;
+    if let Some(s) = crate::panels::trim_drag::shown(app) {
+        // the handles belong to the frame at the playhead, which this is not
+        crate::panels::trim_drag::paint_label(app, ui, pic.intersect(video_area), &s);
+        return;
+    }
+    // an armed eyedropper owns clicks on the picture: the overlays would sit on top and take
+    // them (the selected clip's transform handles cover it, #1023)
+    if app.ui.eyedropper.is_some() {
+        eyedropper(app, ui, resp, pic, target, rate, time);
+        return;
+    }
+    crate::panels::graphics::monitor_overlay(app, ui, pic, frame_size);
+    crate::panels::masks::monitor_overlay(app, ui, pic, frame_size);
+    crate::panels::motion_path::monitor_overlay(app, ui, pic, frame_size);
+    crate::panels::transform_handles::monitor_overlay(app, ui, pic, frame_size);
 }
 
 /// The Program monitor's dropped-frame light while playing (yellow once a frame was dropped) and,
@@ -474,14 +502,9 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect, which: Which)
     };
     let saved_clip = ui.clip_rect();
     ui.set_clip_rect(saved_clip.intersect(if mv.zoom.is_some() && !compare && !cinema { video_area } else { picture_area.expand(12.0) }));
+    let picture = PictureCtx { target, frame_size, rate, time, duration, drop_frame, time_display, compare, ref_area, pic, video_area, prefix };
     if show_picture {
-        draw_picture(
-            app,
-            ui,
-            which,
-            &mv,
-            PictureCtx { target, frame_size, rate, time, duration, drop_frame, time_display, compare, ref_area, pic, video_area, prefix },
-        );
+        draw_picture(app, ui, which, &mv, picture);
     }
     drop_indicator(app, ui, video_area, which, mv.playback_details, &t);
     if cinema {
@@ -501,16 +524,7 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect, which: Which)
         monitor_view::zoom_pan_input(app, ui, which, video_area, pic, display_w, ppp);
     }
     if which == Which::Program && show_picture {
-        // an armed eyedropper owns clicks on the picture: the overlays would sit on top and take
-        // them (the selected clip's transform handles cover it, #1023)
-        if app.ui.eyedropper.is_some() {
-            eyedropper(app, ui, &pic_resp, pic, target, rate, time);
-        } else {
-            crate::panels::graphics::monitor_overlay(app, ui, pic, frame_size);
-            crate::panels::masks::monitor_overlay(app, ui, pic, frame_size);
-            crate::panels::motion_path::monitor_overlay(app, ui, pic, frame_size);
-            crate::panels::transform_handles::monitor_overlay(app, ui, pic, frame_size);
-        }
+        program_overlays(app, ui, &pic_resp, &picture);
     }
     if show_picture {
         monitor_view::guides(app, ui, which, video_area, pic, frame_size);

@@ -108,6 +108,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     uic!("view.transparencyGrid", "Transparency Grid", [], None),
     // VixL: the Program monitor's wrench menu only
     uic!("view.playbackDetails", "Show Playback Details", [], None),
+    uic!("view.compositeWhileTrimming", "Show Composite While Trimming", [], None),
     uic!("view.safeMargins", "Safe Margins", ["View", "Guide Templates"], None),
     uic!("view.guideTemplates.save", "Save Guides as Template…", ["View", "Guide Templates"], None),
     uic!("view.guideTemplates.manage", "Manage Guides…", ["View", "Guide Templates"], None),

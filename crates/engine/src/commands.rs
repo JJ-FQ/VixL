@@ -987,6 +987,68 @@ pub fn roll_delta(s: &Session, left: ClipId, right: ClipId, delta: Tick) -> Resu
     clamp_roll_linked(q, &linked_roll_pairs(q, left, right, s.state.linked_selection), delta, &mut ctx)
 }
 
+/// `timeline.trim` on the sequence: `clips` are the clip whose edge moves and its linked partners.
+/// Returns how far it moved.
+pub(crate) fn trim_in(
+    q: &mut filmcraft_project::Sequence,
+    ctx: &mut edit::EditCtx,
+    st: &mut crate::EditorState,
+    clips: &[ClipId],
+    edge: Edge,
+    mode: TrimMode,
+    d: Tick,
+) -> Result<Tick> {
+    let Some(&c) = clips.first() else { return Ok(Tick::ZERO) };
+    if q.find_item(c).is_some_and(|(t, _)| q.track(t).is_some_and(|tr| tr.locked)) {
+        return Err(edit::EditError::Locked.into());
+    }
+    let before = q.find_item(c).map(|(_, i)| i.range());
+    // clamp across all linked partners, then apply the common delta
+    let mut dd = clamp_trim_linked(q, clips, edge, mode, d, ctx)?;
+    if mode == TrimMode::Ripple {
+        // the clip and its linked partners ripple as one edit
+        let mut group = vec![c];
+        group.extend(clips.iter().copied().filter(|o| *o != c));
+        group.retain(|id| q.find_item(*id).is_some_and(|(t, _)| q.track(t).is_some_and(|tr| !tr.locked)));
+        if group.is_empty() {
+            return Err(edit::EditError::Locked.into());
+        }
+        dd = edit::ripple_trim_group(q, &group, edge, dd, ctx)?;
+        if st.ripple_sequence_markers
+            && let Some(r) = before
+        {
+            let (from, shift) = match edge {
+                Edge::In if dd > Tick::ZERO => (r.start + dd, -dd),
+                Edge::In => (r.start, -dd),
+                Edge::Out => (r.end(), dd),
+            };
+            crate::sequence_tools::ripple_markers(&mut q.markers, from, shift);
+        }
+    } else {
+        for c in clips {
+            match edit::trim(q, *c, edge, mode, dd, ctx) {
+                Err(edit::EditError::Locked) => continue,
+                Err(e) => return Err(e.into()),
+                Ok(_) => {}
+            }
+        }
+    }
+    Ok(dd)
+}
+
+/// `timeline.roll` on the sequence: the cut between the clips of `pair`, and with `follow` those of
+/// their linked partners. Returns how far they moved and how many there are.
+pub(crate) fn roll_in(q: &mut filmcraft_project::Sequence, ctx: &mut edit::EditCtx, pair: (ClipId, ClipId), follow: bool, d: Tick) -> Result<(Tick, usize)> {
+    let pairs = linked_roll_pairs(q, pair.0, pair.1, follow);
+    let d = clamp_roll_linked(q, &pairs, d, ctx)?;
+    if d != Tick::ZERO {
+        for &(pl, pr) in &pairs {
+            edit::roll(q, pl, pr, d, ctx)?;
+        }
+    }
+    Ok((d, pairs.len()))
+}
+
 /// Sequence settings matching a media clip (New Sequence From Clip, New Sequence from an item):
 /// its frame size, rate and pixel aspect ratio (Interpret Footage's, else the file's), so a
 /// 1440 x 1080 clip with 4:3 pixels makes a 1440 x 1080 sequence that displays 16:9.
@@ -3486,43 +3548,8 @@ fn build() -> Vec<CommandSpec> {
                 if mode == TrimMode::Ripple {
                     s.command_origin = Some(crate::trim::RIPPLE_TRIM_ORIGIN.to_string());
                 }
-                let applied = s.edit_sequence(if mode == TrimMode::Ripple { "Ripple Trim" } else { "Trim" }, |q, ctx, st| {
-                    if q.find_item(c).is_some_and(|(t, _)| q.track(t).is_some_and(|tr| tr.locked)) {
-                        return Err(edit::EditError::Locked.into());
-                    }
-                    let before = q.find_item(c).map(|(_, i)| i.range());
-                    // clamp across all linked partners, then apply the common delta
-                    let mut dd = clamp_trim_linked(q, &clips, edge, mode, d, ctx)?;
-                    if mode == TrimMode::Ripple {
-                        // the clip and its linked partners ripple as one edit
-                        let mut group = vec![c];
-                        group.extend(clips.iter().copied().filter(|o| *o != c));
-                        group.retain(|id| q.find_item(*id).is_some_and(|(t, _)| q.track(t).is_some_and(|tr| !tr.locked)));
-                        if group.is_empty() {
-                            return Err(edit::EditError::Locked.into());
-                        }
-                        dd = edit::ripple_trim_group(q, &group, edge, dd, ctx)?;
-                        if st.ripple_sequence_markers
-                            && let Some(r) = before
-                        {
-                            let (from, shift) = match edge {
-                                Edge::In if dd > Tick::ZERO => (r.start + dd, -dd),
-                                Edge::In => (r.start, -dd),
-                                Edge::Out => (r.end(), dd),
-                            };
-                            crate::sequence_tools::ripple_markers(&mut q.markers, from, shift);
-                        }
-                    } else {
-                        for c in &clips {
-                            match edit::trim(q, *c, edge, mode, dd, ctx) {
-                                Err(edit::EditError::Locked) => continue,
-                                Err(e) => return Err(e.into()),
-                                Ok(_) => {}
-                            }
-                        }
-                    }
-                    Ok(dd)
-                });
+                let applied =
+                    s.edit_sequence(if mode == TrimMode::Ripple { "Ripple Trim" } else { "Trim" }, |q, ctx, st| trim_in(q, ctx, st, &clips, edge, mode, d));
                 s.command_origin = outer;
                 Ok(json!({"delta": applied?.0}))
             }
@@ -3612,18 +3639,8 @@ fn build() -> Vec<CommandSpec> {
                 .unwrap_or_default();
             // `followLinks: false` rolls only this pair; the default clamps linked cuts together.
             let follow = s.state.linked_selection && p.get("followLinks").and_then(Value::as_bool).unwrap_or(true);
-            let (x, n, linked) = s.edit_sequence("Rolling Edit", |q, ctx, _| {
-                let pairs = linked_roll_pairs(q, l, r, follow);
-                let linked = pairs.len() > 1;
-                let d = clamp_roll_linked(q, &pairs, d, ctx)?;
-                if d != Tick::ZERO {
-                    for &(pl, pr) in &pairs {
-                        edit::roll(q, pl, pr, d, ctx)?;
-                    }
-                }
-                Ok((d, pairs.len(), linked))
-            })?;
-            Ok(json!({"delta": x.0, "pairs": n, "linked": linked}))
+            let (x, n) = s.edit_sequence("Rolling Edit", |q, ctx, _| roll_in(q, ctx, (l, r), follow, d))?;
+            Ok(json!({"delta": x.0, "pairs": n, "linked": n > 1}))
         }),
         cmd!("timeline.slip", "Slip", [], None, r#"{"clip":id,"delta":ticks|"deltaFrames":i64}"#, has_seq, |s, p| {
             let c = clip_p(p, "clip").ok_or_else(|| bad("timeline.slip", "need `clip`"))?;

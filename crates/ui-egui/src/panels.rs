@@ -58,6 +58,7 @@ pub mod timeline_volume;
 pub mod tools;
 pub mod transform_handles;
 pub mod transition_controls;
+pub mod trim_drag;
 pub mod trim_monitor;
 pub mod tts;
 pub mod voiceover;
@@ -142,7 +143,7 @@ pub fn eta_suffix(job: &serde_json::Value) -> String {
 pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, p: PanelKind, rect: Rect) {
     match p {
         PanelKind::Program if slip_monitor::active(app) => slip_monitor::show(app, ui, rect),
-        PanelKind::Program if !app.session.state.edit_points.is_empty() => trim_monitor::show(app, ui, rect),
+        PanelKind::Program if !app.session.state.edit_points.is_empty() && trim_drag::shown(app).is_none() => trim_monitor::show(app, ui, rect),
         PanelKind::Program => monitor::show(app, ui, rect, monitor::Which::Program),
         PanelKind::Source => monitor::show(app, ui, rect, monitor::Which::Source),
         PanelKind::Timeline => timeline::show(app, ui, rect),

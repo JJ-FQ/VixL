@@ -344,6 +344,9 @@ pub struct MonitorView {
     /// VixL: Show Playback Details (Program monitor): next to the dropped-frame light, how many
     /// frames the current or last play dropped, what a frame cost, and which step was too slow.
     pub playback_details: bool,
+    /// VixL: Show Composite While Trimming (Program monitor): while a clip's edge is dragged in the
+    /// Timeline, the finished picture at that edge instead of the one at the playhead.
+    pub composite_trim: bool,
 }
 
 impl Default for MonitorView {
@@ -370,6 +373,7 @@ impl Default for MonitorView {
             snap: true,
             guides: Vec::new(),
             playback_details: false,
+            composite_trim: true,
         }
     }
 }
