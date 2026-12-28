@@ -821,8 +821,10 @@ impl<'a, 'i> Reader<'_, 'a, 'i, '_> {
             && (space.source.0 < space.frame.0 - 0.5 || space.source.1 < space.frame.1 - 0.5)
             && !matches!(self.b.p.item(ti.item).map(|i| &i.kind), Some(ItemKind::Sequence(_)))
         {
-            ti.scale_to_frame = true;
-            self.report.info("clips with Crop ▸ Zoom smaller than the sequence frame were set to Scale to Frame Size");
+            for e in effects.iter_mut().filter(|e| e.effect == "crop" && e.param("zoom").and_then(|p| p.value.as_bool()) == Some(true)) {
+                e.params.insert("scale".into(), Param::new(ParamValue::Bool(true)));
+            }
+            self.report.info("clips with Crop ▸ Zoom smaller than the sequence frame got Crop ▸ Scale, which fits them to the frame");
         }
         // layers first (the back of the graphic), then the effects on the whole graphic
         ti.effects.extend(layers);

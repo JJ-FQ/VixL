@@ -469,7 +469,8 @@ pub fn source_par(project: &Project, item: ItemId) -> Option<(u32, u32)> {
 /// units, as Premiere's does: the Anchor Point is in source pixels and the Position in sequence
 /// pixels, but Scale and Rotation see the picture at its display aspect, so a 1440 x 1080 clip with
 /// 4:3 pixels covers a 1920 x 1080 square-pixel frame at 100 %, and a square-pixel clip in a 4:3
-/// sequence is narrowed to its display width. Scale to Frame Size fits the display size too.
+/// sequence is narrowed to its display width. Scale to Frame Size and Crop's Scale fit the display
+/// size too.
 pub fn motion_matrix(seq: &Sequence, item: &TrackItem, src: (u32, u32), src_par: Option<(u32, u32)>, mt: Tick) -> Affine {
     let (sw, sh) = (seq.settings.width as f64, seq.settings.height as f64);
     let seq_par = filmcraft_project::sane_par(seq.settings.par);
@@ -494,7 +495,7 @@ pub fn motion_matrix(seq: &Sequence, item: &TrackItem, src: (u32, u32), src_par:
         scale = Vec2::new(swid, s);
         rot = m.f64_at("rotation", mt);
     }
-    if item.scale_to_frame {
+    if item.fits_frame() {
         // the display size fitted in the frame's display size
         let fit = (sw * q / (src.0.max(1) as f64 * p)).min(sh / src.1.max(1) as f64);
         scale = scale * fit;

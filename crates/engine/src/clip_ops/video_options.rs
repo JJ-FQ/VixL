@@ -211,7 +211,7 @@ pub(super) fn fit_fill(s: &mut Session, p: &Value, fill: bool) -> Result<Value> 
             let Some((_, it)) = q.find_item_mut(*c) else { continue };
             let (sx, sy) = (fw / dw.max(1.0), fh / dh.max(1.0));
             let pct = (if fill { sx.max(sy) } else { sx.min(sy) }) * 100.0;
-            it.scale_to_frame = false;
+            it.clear_fit();
             let Some(m) = it.effect_mut("motion") else { continue };
             for (k, v) in [
                 ("scale", ParamValue::Float(pct)),

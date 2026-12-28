@@ -551,3 +551,28 @@ fn a_caption_moving_by_its_transform_is_moved_on_the_gpu() {
         assert!(Arc::ptr_eq(&pictures[0], &pictures[1]), "at {scale}: one picture for both frames");
     }
 }
+
+/// VixL: Crop ▸ Scale draws a clip fitted to the sequence's frame, as Scale to Frame Size does, on
+/// top of the crop itself; only while the effect is on, and only once when both ask for it.
+#[test]
+fn crop_scale_fits_a_smaller_clip_to_the_frame() {
+    let picture = |fit: bool, crop_scale: bool, crop_on: bool| {
+        let (mut p, seq, map) = scene(&[Spec { effect: Some("crop"), ..Spec::new(card(W / 2, H / 2)) }]);
+        let clip = &mut p.sequence_mut(seq).expect("sequence").video_tracks[0].items[0];
+        clip.scale_to_frame = fit;
+        let crop = clip.effect_mut("crop").expect("crop");
+        crop.enabled = crop_on;
+        crop.params.insert("left".into(), filmcraft_project::Param::new(ParamValue::Float(25.0)));
+        crop.params.insert("scale".into(), filmcraft_project::Param::new(ParamValue::Bool(crop_scale)));
+        seq_canvas(&p, p.sequence(seq).expect("sequence"), FPS.tick_of(3), RenderOptions::default(), &map, None).into_image()
+    };
+    let alpha = |i: &Image, x: usize, y: usize| i.px[(y * W + x) * 4 + 3];
+    let (small, fitted) = (picture(false, false, true), picture(false, true, true));
+    // (a couple of pixels in: a scaled picture's very edge is antialiased)
+    assert_eq!(alpha(&small, W - 3, H - 3), 0.0, "without it the clip keeps its own size");
+    assert_eq!(alpha(&fitted, W - 3, H - 3), 1.0, "with it the clip reaches the frame's edge");
+    assert_eq!(alpha(&fitted, 2, H / 2), 0.0, "and is still cropped");
+    same_bits(&fitted, &picture(true, false, true), "Crop's Scale is the fit of Scale to Frame Size");
+    same_bits(&fitted, &picture(true, true, true), "both together fit once");
+    same_bits(&picture(false, true, false), &picture(false, false, false), "a Crop that is off scales nothing");
+}

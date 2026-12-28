@@ -719,6 +719,22 @@ fn fit_and_fill_frame() {
     assert!(s.execute("clip.fitToFrame", json!({})).is_err());
 }
 
+/// Fill Frame and Fit to Frame set the scale the clip is drawn at, so a Crop that fits the clip to
+/// the frame as well would scale it twice.
+#[test]
+fn fill_frame_takes_over_from_crop_scale() {
+    let mut s = demo();
+    let matte = s.execute("file.newColorMatte", json!({"width": 960, "height": 540, "color": "#ff0000"})).unwrap()["item"].as_u64().unwrap();
+    let c = s.execute("timeline.place", json!({"item": matte, "track": "V3", "seconds": 0.0})).unwrap()["clips"][0].as_u64().unwrap();
+    select(&mut s, &[c]);
+    s.execute("effects.apply", json!({"clips": [c], "effect": "crop"})).unwrap();
+    s.execute("effects.setParam", json!({"clip": c, "effect": "crop", "param": "scale", "value": true})).unwrap();
+    assert!(clip(&s, c).fits_frame());
+    s.execute("clip.fillFrame", json!({})).unwrap();
+    assert!((f64_param(&clip(&s, c), "motion", "scale") - 200.0).abs() < 1e-9);
+    assert!(!clip(&s, c).fits_frame(), "Motion's scale is the whole scale");
+}
+
 #[test]
 fn extract_audio_writes_a_wav_and_imports_it() {
     let mut s = demo();

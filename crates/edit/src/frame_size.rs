@@ -30,7 +30,7 @@ fn fit(from: (u32, u32), to: (u32, u32)) -> Option<(f64, (f64, f64), (f64, f64))
 /// - Position maps through `p' = c1 + k·(p − c0)`. An automatic (NaN) position stays automatic: it
 ///   follows the frame centre on its own.
 /// - Scale and Scale Width are multiplied by `k`, up to the parameter's 10 000 %. A clip with Scale to
-///   Frame Size keeps its Scale, because the renderer refits it to the new frame anyway.
+///   Frame Size (or Crop's Scale) keeps its Scale, because the renderer refits it to the new frame anyway.
 /// - Anchor Point (source pixels) and Rotation do not depend on the frame size and stay as they are.
 /// - Only the intrinsic Motion effect changes, as the option's name says: the points of standard
 ///   effects (a Mirror centre, the Transform effect's Position) keep their pixel values.
@@ -42,7 +42,7 @@ pub fn scale_motion(seq: &mut Sequence, from: (u32, u32), to: (u32, u32)) -> usi
     let mut n = 0;
     for track in seq.all_tracks_mut().filter(|t| t.kind == TrackKind::Video) {
         for item in &mut track.items {
-            let refits = item.scale_to_frame;
+            let refits = item.fits_frame();
             let Some(motion) = item.effect_mut("motion") else { continue };
             if let Some(p) = motion.param_mut("position") {
                 p.map_values(|v| match v {
@@ -193,6 +193,17 @@ mod tests {
         scale_motion(&mut seq, (1920, 1080), (3840, 2160));
         assert!(close(pos(&seq, 0), (960.0, 540.0)), "{:?}", pos(&seq, 0));
         assert_eq!(scale(&seq, 0), 100.0);
+    }
+
+    #[test]
+    fn a_clip_fitted_by_crop_scale_keeps_its_scale() {
+        let mut c = clip(1, (480.0, 270.0), 100.0);
+        let mut crop = filmcraft_project::find_effect("crop").unwrap().instance();
+        crop.params.insert("scale".into(), filmcraft_project::Param::new(ParamValue::Bool(true)));
+        c.effects.push(crop);
+        let mut seq = seq_with(vec![c]);
+        scale_motion(&mut seq, (1920, 1080), (3840, 2160));
+        assert_eq!(scale(&seq, 0), 100.0, "the renderer refits it to the new frame");
     }
 
     #[test]

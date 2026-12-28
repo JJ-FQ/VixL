@@ -1189,7 +1189,7 @@ impl Exp<'_, '_> {
         };
         if kind == TrackKind::Video {
             // a clip without scale-to-frame keeps its native pixels; an absent element would mean `fit`
-            if !it.scale_to_frame {
+            if !it.fits_frame() {
                 children.push("<adjust-conform type=\"none\"/>".into());
             }
             self.transform(it, seq, &to_local, &mut children);

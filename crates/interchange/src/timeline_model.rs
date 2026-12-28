@@ -1053,7 +1053,7 @@ fn write_fcpxml_adjust_conform(project: &film::Project, seq: film::ItemId, text:
         };
         *at += 1;
         // Fitted clips stay absent (that means fit). Do not write a second `none`.
-        if item.scale_to_frame || text[range.clone()].contains(r#"adjust-conform type="none""#) {
+        if item.fits_frame() || text[range.clone()].contains(r#"adjust-conform type="none""#) {
             continue;
         }
         inserts.push(range);

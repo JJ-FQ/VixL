@@ -183,6 +183,11 @@ pub enum FieldProcessing {
     FlickerRemoval,
 }
 
+/// VixL: `e` is a Crop with its Scale ticked.
+fn crop_scale_on(e: &EffectInstance) -> bool {
+    e.effect == "crop" && e.param("scale").and_then(|p| p.value.as_bool()) == Some(true)
+}
+
 impl TrackItem {
     pub fn end(&self) -> Tick {
         self.start + self.duration
@@ -225,6 +230,18 @@ impl TrackItem {
     }
     pub fn effect_mut(&mut self, id: &str) -> Option<&mut EffectInstance> {
         self.effects.iter_mut().find(|e| e.effect == id)
+    }
+    /// VixL: the clip is drawn fitted to the sequence's frame before Motion scales it: Scale to
+    /// Frame Size, or a Crop that is on with its Scale ticked.
+    pub fn fits_frame(&self) -> bool {
+        self.scale_to_frame || self.effects.iter().any(|e| e.enabled && crop_scale_on(e))
+    }
+    /// VixL: stop fitting the clip to the frame, whichever of the two did it.
+    pub fn clear_fit(&mut self) {
+        self.scale_to_frame = false;
+        for e in self.effects.iter_mut().filter(|e| crop_scale_on(e)) {
+            e.params.insert("scale".into(), crate::Param::new(ParamValue::Bool(false)));
+        }
     }
     /// Standard (non-intrinsic) effects applied, for the fx badge.
     /// The Opacity effect has masks (the layer is cut out before Motion).

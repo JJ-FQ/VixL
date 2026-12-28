@@ -620,6 +620,8 @@ fn build_effects() -> Vec<EffectDef> {
                 f("right", "Right", 0.0, 0.0, 100.0, "%"),
                 f("bottom", "Bottom", 0.0, 0.0, 100.0, "%"),
                 b("zoom", "Zoom", false),
+                // VixL: the clip fitted to the sequence's frame ([`crate::TrackItem::fits_frame`])
+                b("scale", "Scale", false),
                 fs("feather", "Edge Feather", 0.0, (0.0, 1000.0), (0.0, 100.0), "", 0),
             ],
         ),

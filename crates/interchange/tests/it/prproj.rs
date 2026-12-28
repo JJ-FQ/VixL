@@ -330,8 +330,13 @@ fn crop_zoom_on_a_smaller_picture_fills_the_sequence_frame() {
     let (imp, report) = import(&edit().gz());
     let video = &sequence(&imp, "Main").video_tracks[0].items[0];
     assert!(video.effect("crop").and_then(|e| e.param("zoom")).is_some_and(|p| p.value == ParamValue::Bool(true)));
-    assert!(video.scale_to_frame, "1080p media zoomed by Crop fills the 1440p frame");
-    assert!(report.to_string().contains("Scale to Frame"), "{report}");
+    assert!(video.effect("crop").and_then(|e| e.param("scale")).is_some_and(|p| p.value == ParamValue::Bool(true)));
+    assert!(video.fits_frame(), "1080p media zoomed by Crop fills the 1440p frame");
+    assert!(report.to_string().contains("Crop ▸ Scale"), "{report}");
+    // the fit belongs to the effect: with the Crop off the clip has its own size again
+    let mut off = video.clone();
+    off.effect_mut("crop").unwrap().enabled = false;
+    assert!(!off.fits_frame());
 }
 
 #[test]

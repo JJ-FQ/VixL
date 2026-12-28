@@ -1110,6 +1110,12 @@ fn ignored_by_uniform_scale(it: &TrackItem, e: &EffectInstance, param: &str, mt:
     uniform.and_then(|p| p.value.as_bool()).unwrap_or(e.effect == "motion")
 }
 
+/// VixL: whether an effect's row shows for a parameter its instance lacks. A graphic's layers read
+/// a missing one in ways of their own, and an automatic point has no value to show.
+fn shows_missing(e: &EffectInstance, pd: &filmcraft_project::ParamDef) -> bool {
+    !filmcraft_project::graphic_stack::is_graphic_part(e) && !matches!(&pd.default, ParamValue::Vec2(v) if v.x.is_nan() || v.y.is_nan())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn param_row(
     app: &mut FilmcraftApp,
@@ -1133,7 +1139,17 @@ pub(crate) fn param_row(
         Some(k) => e.masks.get(k).and_then(|m| m.param(pd.id)),
         None => e.params.get(pd.id),
     };
-    let Some(param) = param else { return };
+    // VixL: a parameter the effect got after this clip was saved (Crop's Scale) shows its default,
+    // which is what it renders with; setting it stores it
+    let added;
+    let param = match param {
+        Some(param) => param,
+        None if mask.is_none() && shows_missing(e, pd) => {
+            added = filmcraft_project::Param::new(pd.default.clone());
+            &added
+        }
+        None => return,
+    };
     // mask parameters: automation ids / widget ids get a `m<k>.` prefix, commands a `mask` field
     let pkey: String = match mask {
         Some(k) => format!("mask{k}.{}", pd.id),
