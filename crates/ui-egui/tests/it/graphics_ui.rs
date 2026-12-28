@@ -58,14 +58,15 @@ fn type_tool_edit_style_and_move() {
     d.ok("ui.type", json!({"text": "Ride"}));
     let list = d.exec("graphics.list", json!({}));
     assert_eq!(list["layers"][0]["text"], "Night Ride\nthrough the town", "{list}");
-    // one undo step for the whole typing session (after "New Graphic")
+    d.shot("type-tool-editing");
+    d.ok("ui.key", json!({"key": "Escape"}));
+    // one undo step for the whole typing session (after "New Graphic") once it is over; while it
+    // goes on Ctrl+Z takes back a part of it (see `undo_and_redo_while_typing`)
     let hist = d.exec("history.list", json!({}));
     let undo: Vec<&str> = hist["undo"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
     assert_eq!(&undo[undo.len() - 2..], ["New Graphic", "Edit Text"], "{undo:?}");
-    d.shot("type-tool-editing");
 
     // style through the Properties panel controls
-    d.ok("ui.key", json!({"key": "Escape"}));
     d.ok("ui.set", json!({"tool": "Selection"}));
     d.ok("ui.click", json!({"id": "graphics.prop.faux_bold"}));
     d.ok("ui.click", json!({"id": "graphics.prop.align.1"}));
@@ -103,6 +104,84 @@ fn type_tool_edit_style_and_move() {
     d.exec("graphics.arrangeLayer", json!({"clip": clip, "layer": 1, "to": "back"}));
     d.ok("ui.set", json!({"tool": "Selection"}));
     d.shot("shape-layer");
+}
+
+/// VixL: Ctrl+Z and Ctrl+Shift+Z (or Ctrl+Y) work while a text is being typed, without leaving it.
+#[test]
+fn undo_and_redo_while_typing() {
+    let mut d = Driver::demo();
+    d.ok("ui.set", json!({"workspace": "Captions and Graphics"}));
+    d.exec("playhead.set", json!({"seconds": 2}));
+    d.ok("ui.set", json!({"tool": "Type"}));
+    d.frames(3);
+    let pic = d.rect("program.picture");
+    d.ok("ui.click", json!({"x": pic[0] + pic[2] * 0.2, "y": pic[1] + pic[3] * 0.35}));
+    let text = |d: &mut Driver| {
+        d.frames(2);
+        d.exec("graphics.list", json!({}))["layers"][0]["text"].as_str().map(str::to_string)
+    };
+    let editing = |d: &mut Driver| d.harness.state().ui.gfx_edit.is_some();
+    let some = |t: &str| Some(t.to_string());
+    for t in ["Night", " ", "D", "rive"] {
+        d.ok("ui.type", json!({"text": t}));
+    }
+    assert_eq!(text(&mut d), some("Night Drive"));
+    // a word at a time, and typing goes on where the text changed
+    d.ok("ui.key", json!({"key": "Ctrl+Z"}));
+    assert_eq!(text(&mut d), some("Night "));
+    assert!(editing(&mut d), "still in the text");
+    d.ok("ui.type", json!({"text": "Ride"}));
+    assert_eq!(text(&mut d), some("Night Ride"));
+    d.ok("ui.key", json!({"key": "Ctrl+Z"}));
+    d.ok("ui.key", json!({"key": "Ctrl+Z"}));
+    assert_eq!(text(&mut d), some(""));
+    d.ok("ui.key", json!({"key": "Ctrl+Shift+Z"}));
+    assert_eq!(text(&mut d), some("Night "));
+    d.ok("ui.key", json!({"key": "Ctrl+Y"}));
+    assert_eq!(text(&mut d), some("Night Ride"));
+    // a change of style made meanwhile is undone from the text too
+    let size = |d: &mut Driver| d.exec("graphics.list", json!({}))["layers"][0]["quad"].to_string();
+    let was = size(&mut d);
+    d.exec("graphics.set", json!({"layer": 0, "props": {"size": 40}}));
+    d.frames(2);
+    assert_ne!(size(&mut d), was);
+    d.ok("ui.key", json!({"key": "Ctrl+Z"}));
+    assert_eq!((size(&mut d), text(&mut d)), (was, some("Night Ride")));
+    assert!(editing(&mut d));
+    // once the edit is over, all that was typed in it is one step
+    d.ok("ui.key", json!({"key": "Escape"}));
+    d.frames(2);
+    assert!(!editing(&mut d));
+    let undo = d.exec("history.list", json!({}))["undo"].clone();
+    let undo: Vec<&str> = undo.as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert_eq!(&undo[undo.len() - 2..], ["New Graphic", "Edit Text"], "{undo:?}");
+    d.ok("ui.key", json!({"key": "Ctrl+Z"}));
+    assert_eq!(text(&mut d), some(""));
+}
+
+/// VixL: undoing past the start of a new text takes the text away and ends the edit.
+#[test]
+fn undoing_a_texts_creation_ends_the_edit() {
+    let mut d = Driver::demo();
+    d.ok("ui.set", json!({"workspace": "Captions and Graphics"}));
+    d.exec("playhead.set", json!({"seconds": 2}));
+    let clips = |d: &mut Driver| d.harness.state().session.active_sequence().unwrap().video_tracks.iter().map(|t| t.items.len()).sum::<usize>();
+    let before = clips(&mut d);
+    d.ok("ui.set", json!({"tool": "Type"}));
+    d.frames(3);
+    let pic = d.rect("program.picture");
+    d.ok("ui.click", json!({"x": pic[0] + pic[2] * 0.2, "y": pic[1] + pic[3] * 0.35}));
+    d.ok("ui.type", json!({"text": "Hi"}));
+    assert_eq!(clips(&mut d), before + 1);
+    d.ok("ui.key", json!({"key": "Ctrl+Z"}));
+    d.ok("ui.key", json!({"key": "Ctrl+Z"}));
+    d.frames(3);
+    assert_eq!(clips(&mut d), before);
+    assert!(d.harness.state().ui.gfx_edit.is_none());
+    // and the key goes on working outside the text
+    d.ok("ui.key", json!({"key": "Ctrl+Shift+Z"}));
+    d.frames(2);
+    assert_eq!(clips(&mut d), before + 1);
 }
 
 /// Properties-panel choice and stroke-width accessible names follow the interface language, while

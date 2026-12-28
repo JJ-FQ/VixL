@@ -1,4 +1,7 @@
-use super::ime::{graphics_ime_target, ime_event_is_stale, local_reset_destination};
+use filmcraft_engine::UndoMark;
+
+use super::ime::{graphics_ime_target, ime_event_is_stale, local_reset_destination, resolve_gfx_edit};
+use super::layer_identity::current_layer_text;
 use super::overlay::{TEXT_EDIT_ID, end_edit};
 use super::{FilmcraftApp, GfxEdit, ImeTarget, LayerContent, LayerSpec, LayerView, Rect, Sense, json, text_layout};
 
@@ -424,6 +427,128 @@ fn apply_text_step(
     }
 }
 
+/// VixL: undo while a text is being typed. The typing goes into the project's undo history in small
+/// steps (a word, a run of deletions, a paste), so Ctrl+Z in the text takes back the last of them,
+/// or whatever was done before it, and the edit goes on. Once it ends its steps are one.
+#[derive(Clone, Copy, Debug)]
+struct Typing {
+    /// The clip and the layer (its uid, and its index for one that has none).
+    layer: (u64, u64, usize),
+    /// Where the history stood when this edit began.
+    mark: UndoMark,
+    /// The step that is still growing.
+    run: Option<TypingRun>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct TypingRun {
+    deleting: bool,
+    /// Where the caret was left.
+    caret: usize,
+    at: f64,
+}
+
+/// A pause longer than this ends an undo step.
+const TYPING_PAUSE: f64 = 2.0;
+
+fn typing_id() -> egui::Id {
+    egui::Id::unique(TEXT_EDIT_ID).with("typing")
+}
+
+/// The edit that is going on in `ed`'s layer: the one of the last pass, or a new one.
+fn typing_of(app: &mut FilmcraftApp, ui: &egui::Ui, ed: &GfxEdit) -> Typing {
+    let layer = (ed.clip, ed.uid, if ed.uid == 0 { ed.layer } else { 0 });
+    let last = ui.data(|d| d.get_temp::<Typing>(typing_id()));
+    match last {
+        Some(t) if t.layer == layer && app.session.has_undo_mark(t.mark) => t,
+        _ => {
+            end_typing(app, ui);
+            Typing { layer, mark: app.session.undo_mark(), run: None }
+        }
+    }
+}
+
+/// The edit is over: its undo steps become one.
+pub(super) fn end_typing(app: &mut FilmcraftApp, ui: &egui::Ui) {
+    if let Some(t) = ui.data(|d| d.get_temp::<Typing>(typing_id())) {
+        ui.data_mut(|d| d.remove::<Typing>(typing_id()));
+        app.session.fold_undo_steps(t.mark, "Edit Text");
+    }
+}
+
+/// The run of typing that a change of the text from `old` to `new` belongs to, and whether it goes
+/// on with `last`: more of the same in the same place, without a pause, within a word. `from` and
+/// `to` are the caret before and after it.
+fn next_run(last: Option<TypingRun>, old: &str, new: &str, from: usize, to: usize, at: f64) -> (TypingRun, bool) {
+    let deleting = new.len() < old.len();
+    let run = TypingRun { deleting, caret: to, at };
+    let goes_on = last.is_some_and(|l| l.deleting == deleting && l.caret == from && at - l.at < TYPING_PAUSE);
+    if deleting || !goes_on {
+        return (run, goes_on);
+    }
+    // typed over a selection, or a new word begun
+    let added = new.len() - old.len();
+    let plain = to == from + added && old.get(..from).is_some_and(|before| new.starts_with(before));
+    let word = plain
+        && new.get(from..).and_then(|t| t.chars().next()).is_some_and(|c| !c.is_whitespace())
+        && new.get(..from).and_then(|t| t.chars().next_back()).is_some_and(char::is_whitespace);
+    (run, plain && !word)
+}
+
+/// Write the edited text to its layer when it differs from `written`, as part of the undo step still
+/// growing or, after something else or a paste (`whole`), as a new one.
+fn write_text(app: &mut FilmcraftApp, state: &TextEditState, written: &mut String, typing: &mut Typing, from: usize, whole: bool, at: f64) {
+    if !state.changed || state.text == *written {
+        return;
+    }
+    let (run, goes_on) = next_run(typing.run, written, &state.text, from, state.ed.caret, at);
+    typing.run = (!whole).then_some(run);
+    let params = json!({"clip": state.ed.clip, "layer": state.ed.layer, "text": state.text, "merge": goes_on && !whole});
+    if let Err(e) = app.session.execute("graphics.setText", params) {
+        app.ui.status = e.to_string();
+    }
+    written.clone_from(&state.text);
+}
+
+/// The history command a key press asks for: Ctrl+Z, and Ctrl+Shift+Z or Ctrl+Y.
+fn history_key(step: &TextStep) -> Option<&'static str> {
+    let TextStep::Edit(crate::ime_composer::Edit::Key { key, modifiers, .. }) = step else { return None };
+    match key {
+        egui::Key::Z if modifiers.command && !modifiers.alt => Some(if modifiers.shift { "edit.redo" } else { "edit.undo" }),
+        egui::Key::Y if modifiers.command && !modifiers.alt && !modifiers.shift => Some("edit.redo"),
+        _ => None,
+    }
+}
+
+/// Undo or redo a step without leaving the text: the caret goes to where the text changed. `false`
+/// when the text itself is gone (its creation was undone).
+fn step_history(app: &mut FilmcraftApp, ui: &egui::Ui, state: &mut TextEditState, written: &mut String, typing: &mut Typing, command: &str) -> bool {
+    if let Err(e) = crate::menus::invoke_command(app, ui.ctx(), command, json!({})) {
+        app.ui.status = e;
+    }
+    typing.run = None;
+    if !app.session.has_undo_mark(typing.mark) {
+        typing.mark = app.session.undo_mark();
+    }
+    app.invalidate_ime_composition();
+    let now = resolve_gfx_edit(&app.session, &state.ed);
+    let Some((layer, text)) = now.and_then(|(layer, ..)| Some((layer, current_layer_text(&app.session, state.ed.clip, layer)?.to_string()))) else {
+        return false;
+    };
+    state.ed.layer = layer;
+    if text != *written {
+        let same = |a: &mut dyn Iterator<Item = char>, b: &mut dyn Iterator<Item = char>| a.zip(b).take_while(|(x, y)| x == y).map(|(c, _)| c.len_utf8()).sum();
+        let head: usize = same(&mut text.chars(), &mut written.chars());
+        let tail: usize = same(&mut text.chars().rev(), &mut written.chars().rev());
+        state.ed.caret = text.len() - tail.min(text.len() - head).min(written.len() - head);
+        state.ed.anchor = state.ed.caret;
+        written.clone_from(&text);
+        state.text = text;
+    }
+    state.changed = false;
+    true
+}
+
 /// Keyboard handling while a text layer is being edited.
 pub(super) fn text_edit(app: &mut FilmcraftApp, ui: &mut egui::Ui, v: &LayerView, ed: GfxEdit, resp: &egui::Response) {
     let _ = resp;
@@ -462,7 +587,9 @@ pub(super) fn text_edit(app: &mut FilmcraftApp, ui: &mut egui::Ui, v: &LayerView
         ime_off(app, ui);
         return;
     };
+    let mut typing = typing_of(app, ui, &ed);
     let mut state = TextEditState { ed, text: tp.text.clone(), changed: false, stop: false, custom_mutations: true };
+    let mut written = tp.text.clone();
     // `ui.set.gfxEdit` accepts arbitrary byte offsets. Clamp both ends to UTF-8 boundaries here,
     // before any slice/replace_range/insert_str, so hostile offsets can never panic the editor.
     clamp_edit_offsets(&state.text, &mut state.ed);
@@ -531,6 +658,8 @@ pub(super) fn text_edit(app: &mut FilmcraftApp, ui: &mut egui::Ui, v: &LayerView
         })
         .collect();
     let (steps, interrupted) = compose(&mut app.ime_composer, &admitted, time);
+    let mut from = state.ed.caret;
+    let mut gone = false;
     for step in steps {
         if !state.custom_mutations {
             break;
@@ -540,10 +669,30 @@ pub(super) fn text_edit(app: &mut FilmcraftApp, ui: &mut egui::Ui, v: &LayerView
         if from_ime && app.ime_reset.blocked(viewport) {
             continue;
         }
+        if let Some(command) = history_key(&step) {
+            // what was typed in this very pass is the first to go
+            write_text(app, &state, &mut written, &mut typing, from, false, time);
+            if !step_history(app, ui, &mut state, &mut written, &mut typing, command) {
+                gone = true;
+                break;
+            }
+            from = state.ed.caret;
+            continue;
+        }
+        // a paste or a cut is an undo step of its own
+        let whole = matches!(step, TextStep::Edit(crate::ime_composer::Edit::Paste(_) | crate::ime_composer::Edit::Cut));
+        if whole {
+            write_text(app, &state, &mut written, &mut typing, from, false, time);
+            from = state.ed.caret;
+        }
         if apply_text_step(app, ui, &mut state, composition_target, &l, step, from_ime) == EventFlow::Skip {
             continue;
         }
         finish_text_event(app, ui, &state, composition_target, from_ime, terminal);
+        if whole {
+            write_text(app, &state, &mut written, &mut typing, from, true, time);
+            from = state.ed.caret;
+        }
     }
     if pressed {
         state.custom_mutations = false;
@@ -555,11 +704,11 @@ pub(super) fn text_edit(app: &mut FilmcraftApp, ui: &mut egui::Ui, v: &LayerView
     }
     // Written now, not queued with the pass's other actions: an edit that ends later in this pass
     // (Escape, a click elsewhere, another layer) types the marked text into this text.
-    if state.changed && state.text != tp.text {
-        let text = std::mem::take(&mut state.text);
-        if let Err(e) = app.session.execute("graphics.setText", json!({"clip": state.ed.clip, "layer": state.ed.layer, "text": text, "merge": true})) {
-            app.ui.status = e.to_string();
-        }
+    write_text(app, &state, &mut written, &mut typing, from, false, time);
+    ui.data_mut(|d| d.insert_temp(typing_id(), typing));
+    if gone {
+        end_edit(app, ui);
+        return;
     }
     app.ui.gfx_edit = Some(state.ed);
     if state.stop {

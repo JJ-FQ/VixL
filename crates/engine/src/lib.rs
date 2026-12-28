@@ -1259,6 +1259,32 @@ impl Session {
         UndoMark(self.history.undo.last().map(|u| Arc::as_ptr(&u.1) as usize))
     }
 
+    /// VixL: whether `mark` is still in the undo history (undoing past it takes it out).
+    pub fn has_undo_mark(&self, mark: UndoMark) -> bool {
+        mark.0.is_none_or(|p| self.history.undo.iter().any(|u| Arc::as_ptr(&u.1) as usize == p))
+    }
+
+    /// VixL: make one undo step of each run of steps labelled `label` made since `mark`: typing that
+    /// could be undone word by word while it went on is one change once it is over.
+    pub fn fold_undo_steps(&mut self, mark: UndoMark, label: &str) {
+        let start = match mark.0 {
+            None => 0,
+            Some(p) => match self.history.undo.iter().position(|u| Arc::as_ptr(&u.1) as usize == p) {
+                Some(i) => i + 1,
+                None => return,
+            },
+        };
+        let (mut i, mut in_run) = (0, false);
+        // (each step holds the project before it, so the first of a run stands for them all)
+        self.history.undo.retain(|u| {
+            let fits = i >= start && u.0 == label;
+            let keep = !(fits && in_run);
+            in_run = fits;
+            i += 1;
+            keep
+        });
+    }
+
     /// Take back every edit made since `mark` (a gesture cancelled with Escape, #580), merged or
     /// not: the project returns to how it was at `mark`, and neither undo nor redo keeps them.
     /// Nothing happens when `mark` has left the history. Returns how many steps were taken back.

@@ -194,7 +194,7 @@ fn graphics_ime_eligible(app: &mut FilmcraftApp, ctx: &egui::Context, drawn: &Dr
 /// A stable uid wins. For a uid-less layer the compact fingerprint finds the same layer at its
 /// new index; with no candidate the layer was deleted (or replaced), so the edit is ended rather
 /// than silently retargeted to whatever now occupies the old index.
-fn resolve_gfx_edit(session: &Session, ed: &GfxEdit) -> Option<(usize, u64, u64)> {
+pub(super) fn resolve_gfx_edit(session: &Session, ed: &GfxEdit) -> Option<(usize, u64, u64)> {
     let seq = session.active_sequence()?;
     let (_, it) = seq.find_item(ClipId(ed.clip))?;
     let indices = layer_indices(&it.effects);

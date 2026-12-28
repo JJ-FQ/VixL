@@ -4,7 +4,7 @@ use super::handles::{
 };
 use super::ime::{current_graphics_ime_target, draw_preedit, graphics_ime_target, note_graphics_ime_editor, reconcile_gfx_edit};
 use super::layer_identity::{current_layer_text, current_layer_uid, layer_display_name_view};
-use super::text_edit::{char_boundary_floor, text_edit, text_of, word_at};
+use super::text_edit::{char_boundary_floor, end_typing, text_edit, text_of, word_at};
 use super::{
     Affine, ClipId, Color32, FilmcraftApp, GfxEdit, ImeTarget, ItemKind, LayerView, Pos2, Rect, Sense, Stroke, StrokeKind, Tool, Value, Vec2, eval_layer, json,
     layer_indices, pos2, selected_graphic, text_layout, vec2,
@@ -38,6 +38,7 @@ pub(crate) const TEXT_EDIT_ID: &str = "gfx-text-edit";
 /// reach the next editor.
 pub(super) fn end_edit(app: &mut FilmcraftApp, ui: &egui::Ui) {
     commit_marked_text(app, ui.ctx());
+    end_typing(app, ui);
     app.ui.gfx_edit = None;
     // Any composition that was in flight belongs to the editor that just ended; a late commit
     // must not be inserted into whatever is edited next.
