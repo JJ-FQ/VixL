@@ -1198,7 +1198,7 @@ pub fn commands() -> Vec<CommandSpec> {
                 let (clip, layer_i) = match into {
                     Some(c) => (c, add_layer(s, c, layer)?),
                     None => {
-                        let name = text.lines().next().filter(|l| !l.trim().is_empty()).unwrap_or("Graphic").to_string();
+                        let name = crate::clip_follow::text_name(&text);
                         (new_graphic_clip(s, "graphics.newText", layer, &name, p)?, 0)
                     }
                 };

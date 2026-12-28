@@ -8,6 +8,8 @@ use std::time::{Duration, Instant};
 
 use crate::support::{Drive, build, builder, demo_session, driver, start};
 use egui_kittest::kittest::Queryable;
+use filmcraft_project::{ClipId, GraphicMeta};
+use filmcraft_time::Tick;
 use filmcraft_ui_egui::FilmcraftApp;
 use filmcraft_ui_egui::frames::{FrameKey, Target};
 use serde_json::json;
@@ -242,8 +244,9 @@ fn thumbnail_textures_are_capped() {
     assert!((100..=512).contains(&n), "{n} thumbnail textures");
 }
 
-/// #3361: Effect Controls of a graphic clip with Responsive Design – Time says its clip effects are
-/// not remapped; a video clip shows no such hint.
+/// #3361: Effect Controls of a graphic clip from an older project with Responsive Design – Time says
+/// its clip effects are not remapped; a video clip shows no such hint, and nor does a graphic whose
+/// intro and outro were set as anchors, which hold its clip effects too (VixL).
 #[test]
 fn effect_controls_hint_that_clip_effects_are_not_remapped() {
     let mut d = Driver::demo();
@@ -258,12 +261,22 @@ fn effect_controls_hint_that_clip_effects_are_not_remapped() {
     let g = d.exec("graphics.newText", json!({"text": "Title"}))["clip"].as_u64().unwrap();
     d.exec("timeline.select", json!({"clips": [g]}));
     assert!(!hint(&mut d), "no hint without a responsive intro / outro");
-    d.exec("graphics.setResponsiveTime", json!({"clip": g, "introFrames": 12, "outroFrames": 12}));
+    let s = &mut d.harness.state_mut().session;
+    let half = Tick::from_seconds_f64(0.5);
+    s.edit_sequence("Older project", |q, _, _| {
+        let it = q.find_item_mut(ClipId(g)).unwrap().1;
+        let old = GraphicMeta { intro: half, outro: half, design_in: it.source_in, design_duration: it.duration, ..Default::default() };
+        it.graphic = Some(Box::new(old));
+        Ok(())
+    })
+    .unwrap();
     d.exec("timeline.select", json!({"clips": [g]}));
     assert!(hint(&mut d), "the hint shows for a graphic with responsive time");
     // it is a labelled button a keyboard can reach, naming both the layer and the clip effects
     let label = "Responsive Design – Time remaps the graphic's layer keyframes; clip effects like Opacity and Motion keep media time";
     let _ = d.harness.get_by_role_and_label(egui::accesskit::Role::Button, label);
+    d.exec("graphics.setResponsiveTime", json!({"clip": g, "introFrames": 12, "outroFrames": 12}));
+    assert!(!hint(&mut d), "anchors hold the clip effects as well");
 }
 /// #1673: a value dragged in Effect Controls while playing makes a revision per UI pass, so the
 /// frame due is never ready at the project's revision. The Program monitor shows the frames the

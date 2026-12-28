@@ -866,7 +866,7 @@ mod tests {
             let mut first = Keyframe::new(Tick::ZERO, ParamValue::Float(0.0));
             first.interp = interp;
             let last = Keyframe::new(end, ParamValue::Float(200.0));
-            let width = Param { value: ParamValue::Float(100.0), keyframes: vec![first, last] };
+            let width = Param { value: ParamValue::Float(100.0), keyframes: vec![first, last], loose: None };
             layer.params.insert("scale_width".into(), width.clone());
             let t = GraphicsTemplate { canvas: [3840, 2160], layers: vec![layer.clone()], ..Default::default() };
             for (canvas, fit) in [((1920, 1080), 0.5), ((1080, 1920), 0.28125), ((7680, 4320), 2.0)] {

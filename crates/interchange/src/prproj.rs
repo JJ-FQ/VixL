@@ -336,7 +336,7 @@ fn convert(p: Node<'_, '_>, clock: Clock, map: &dyn Fn(&str) -> Option<ParamValu
     }
     let keyframes: Vec<Keyframe> = out.into_iter().map(|(k, _, _)| k).collect();
     let value = start.or_else(|| keyframes.first().map(|k| k.value.clone()))?;
-    Some(Param { value, keyframes })
+    Some(Param { value, keyframes, loose: None })
 }
 
 fn set(e: &mut EffectInstance, id: &str, p: Option<Param>) {

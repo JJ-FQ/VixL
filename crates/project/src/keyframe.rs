@@ -199,11 +199,14 @@ pub struct Param {
     /// Sorted by time. Empty = static.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub keyframes: Vec<Keyframe>,
+    /// VixL: keyframes the clip's start and end anchors have no hold on ([`crate::anchors`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loose: Option<Box<crate::anchors::LooseKeys>>,
 }
 
 impl Param {
     pub fn new(value: ParamValue) -> Self {
-        Self { value, keyframes: Vec::new() }
+        Self { value, keyframes: Vec::new(), loose: None }
     }
     pub fn is_animated(&self) -> bool {
         !self.keyframes.is_empty()

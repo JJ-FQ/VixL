@@ -468,7 +468,9 @@ pub fn responsive_time(app: &FilmcraftApp, ui: &mut egui::Ui, clip: ClipId, it: 
     let rate = app.session.sequence_rate();
     let m = it.graphic.as_deref().cloned().unwrap_or_default();
     let frames = |x: Tick| rate.frame_at(rate.snap_nearest(x)) as f64;
-    for (key, label, v) in [("intro", tl!("Intro Duration"), m.intro), ("outro", tl!("Outro Duration"), m.outro)] {
+    // VixL: the clip's start and end anchors in Effect Controls
+    let (intro, outro) = it.time_anchors().unwrap_or_default();
+    for (key, label, v) in [("intro", tl!("Intro Duration"), intro), ("outro", tl!("Outro Duration"), outro)] {
         let mut vui = row_label(ui, label, &t);
         let mut f = frames(v);
         let r = vui.add(crate::widgets::number_drag(&mut f).speed(0.2).range(0.0..=100_000.0).suffix(" fr"));

@@ -1101,7 +1101,7 @@ fn finish_param(mut base: ParamValue, mut keys: Vec<Keyframe>) -> Option<Param> 
     if let Some(first) = keys.first() {
         base = first.value.clone();
     }
-    Some(Param { value: base, keyframes: keys })
+    Some(Param { value: base, keyframes: keys, loose: None })
 }
 
 /// Unit conversions between Premiere's stored ranges and FilmCraft's.

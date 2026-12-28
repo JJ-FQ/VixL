@@ -2,8 +2,8 @@ use super::HexColor;
 use super::label::Label;
 use super::sequence::bounded_time_range;
 use super::{
-    ClipId, Deserialize, EffectInstance, EssentialSound, GraphicMeta, ItemId, MarkerId, MixerStrip, MulticamSel, ParamValue, Serialize, Tick, TimeRange,
-    TrackId, TransitionId, graphic, mask,
+    ClipId, Deserialize, EffectInstance, EssentialSound, GraphicMeta, ItemId, MarkerId, MixerStrip, MulticamSel, ParamValue, Serialize, Tick, TimeAnchors,
+    TimeRange, TrackId, TransitionId, graphic, mask,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -127,6 +127,12 @@ pub struct TrackItem {
     /// ([`GraphicMeta`]). Schema v12.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub graphic: Option<Box<GraphicMeta>>,
+    /// VixL: start and end anchors, which hold the clip's keyframes to its ends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchors: Option<TimeAnchors>,
+    /// VixL: the user named this clip (Rename…), so its name no longer follows a graphic's text.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub custom_name: bool,
 }
 
 /// Time interpolation for speed-changed clips (Clip ▸ Video Options ▸ Time Interpolation).

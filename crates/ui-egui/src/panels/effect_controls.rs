@@ -13,6 +13,8 @@ use crate::state::KeyframeRef;
 use crate::theme::Tokens;
 use crate::widgets::HotNumberOptions;
 
+#[path = "effect_controls_anchors.rs"]
+mod anchors;
 #[path = "effect_controls_selection.rs"]
 mod selection;
 pub(crate) use selection::Interaction;
@@ -364,8 +366,9 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
             let (hr, _) = bui.allocate_exact_size(vec2(body.width(), 18.0), Sense::hover());
             let heading = if *kind == TrackKind::Video { tl!("Video") } else { tl!("Audio") };
             bui.painter().text(pos2(hr.min.x + 8.0, hr.center().y), Align2::LEFT_CENTER, heading, Tokens::semibold(11.5), t.text_dim);
-            // a graphic with Responsive Design – Time: its clip effects below keep media time (#3361)
-            if *kind == TrackKind::Video && it.graphic.as_deref().is_some_and(|g| g.has_responsive_time()) {
+            // a graphic from an older project with Responsive Design – Time: its clip effects below
+            // keep media time (#3361) until its anchors are set again
+            if *kind == TrackKind::Video && it.anchors.is_none() && it.graphic.as_deref().is_some_and(|g| g.has_responsive_time()) {
                 let hint = tl!("Responsive Design – Time remaps the graphic's layer keyframes; clip effects like Opacity and Motion keep media time");
                 let ir = Rect::from_center_size(pos2(hr.max.x - 14.0, hr.center().y), vec2(18.0, 18.0));
                 // a small button: keyboard-focusable, with an accessible name, tooltip on hover or focus
@@ -527,7 +530,8 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     ui.painter().rect_filled(Rect::from_min_max(lane_rect.min, pos2(lane_rect.max.x, bar.max.y)), 0.0, t.tl_bg);
     paint_ruler(ui.painter(), ruler, &lane, &it, rate, seq.settings.drop_frame, &t);
     ui.painter().rect_filled(bar.shrink2(vec2(0.0, 2.0)), 2.0, t.clip_bar_bg);
-    ui.painter().with_clip_rect(bar).text(pos2(bar.min.x + 4.0, bar.center().y), Align2::LEFT_CENTER, &it.name, Tokens::ui(10.0), t.text);
+    anchors::shade(ui, bar, &lane, clip, &it, t.accent);
+    ui.painter().with_clip_rect(bar).text(pos2(bar.min.x + 12.0, bar.center().y), Align2::LEFT_CENTER, &it.name, Tokens::ui(10.0), t.text);
     // click or drag anywhere on the ruler (or the bar) to move the playhead (after the rows, which
     // reach under it, so it gets the pointer first)
     let sresp = ui.interact(scrub, egui::Id::unique(("ec-scrub", clip.0)), Sense::click_and_drag());
@@ -548,6 +552,8 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
         app.stop_for_scrub();
         app.session.set_playhead(tk);
     }
+    // over the bar, so the handles get the pointer before the scrub does
+    anchors::handles(app, ui, &anchors::Bar { rect: bar, lane, rate, keys: &keys }, &clips, &mut actions);
     // the divider: a line the height of the panel, a resize cursor and a wider grab area
     let divider = Rect::from_min_max(pos2(split - 2.0, rect.min.y), pos2(split + 4.0, rect.max.y - 26.0));
     let dresp = ui.interact(divider, egui::Id::unique("ec-divider"), Sense::drag()).on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
@@ -2477,7 +2483,12 @@ mod graph_drag_tests {
             let mut b = Keyframe::new(it.source_in + Tick(it.duration.0 * 3 / 4), to);
             a.interp = Interpolation::Bezier;
             b.interp = Interpolation::Bezier;
-            it.effects.iter_mut().find(|e| e.effect == "motion").unwrap().params.insert(param.into(), Param { value: from, keyframes: vec![a, b] });
+            it.effects
+                .iter_mut()
+                .find(|e| e.effect == "motion")
+                .unwrap()
+                .params
+                .insert(param.into(), Param { value: from, keyframes: vec![a, b], loose: None });
             let app = FilmcraftApp::new(session);
             let ctx = egui::Context::default();
             crate::theme::install(&ctx, &app.tokens);
@@ -2648,7 +2659,7 @@ mod frame_hold_tests {
     fn animate(it: &mut TrackItem, effect: &str, param: &str, from: ParamValue, to: ParamValue) {
         let (a, b) = (it.moving_source_time_at(it.start), it.moving_source_time_at(it.end() - Tick(1)));
         let e = it.effects.iter_mut().find(|e| e.effect == effect).unwrap();
-        e.params.insert(param.into(), Param { value: from.clone(), keyframes: vec![Keyframe::new(a, from), Keyframe::new(b, to)] });
+        e.params.insert(param.into(), Param { value: from.clone(), keyframes: vec![Keyframe::new(a, from), Keyframe::new(b, to)], loose: None });
     }
 
     /// A V1 clip and an A1 clip under the playhead, their effects animated from

@@ -98,7 +98,7 @@ fn from_effect(effect: &shared::EffectInstance) -> Result<film::EffectInstance, 
                     })
                 })
                 .collect::<Result<Vec<_>, serde_json::Error>>()?;
-            Ok((name.clone(), film::Param { value: from_value(&param.value)?, keyframes }))
+            Ok((name.clone(), film::Param { value: from_value(&param.value)?, keyframes, loose: None }))
         })
         .collect::<Result<_, serde_json::Error>>()?;
     let ext: serde_json::Value = effect.ext.as_deref().and_then(|s| serde_json::from_str(s).ok()).unwrap_or_else(|| serde_json::json!({}));

@@ -656,17 +656,7 @@ pub fn rebase_source_timecode(project: &mut Project, item: ItemId, start_tc_fram
             let seq = std::sync::Arc::make_mut(seq);
             for t in seq.all_tracks_mut() {
                 for ti in t.items.iter_mut().filter(|ti| ti.item == item) {
-                    ti.source_in -= off;
-                    if let Some(h) = &mut ti.frame_hold {
-                        *h -= off;
-                    }
-                    for e in &mut ti.effects {
-                        for p in e.params.values_mut() {
-                            for k in &mut p.keyframes {
-                                k.time -= off;
-                            }
-                        }
-                    }
+                    ti.shift_media_time(off);
                 }
             }
         }

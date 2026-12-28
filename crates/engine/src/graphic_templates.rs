@@ -338,6 +338,7 @@ fn apply_template(s: &mut Session, p: &Value) -> Result<Value> {
     s.edit_sequence("Apply Graphics Template", move |q, _, _| {
         let (_, it) = q.find_item_mut(clip).ok_or(filmcraft_edit::EditError::NoItem(clip))?;
         it.graphic = Some(Box::new(meta2));
+        it.adopt_layer_anchors();
         Ok(())
     })?;
     if let Some(vals) = p.get("values").and_then(Value::as_object) {
@@ -437,7 +438,9 @@ fn export_controls(it: &TrackItem, layers: &[EffectInstance], p: &Value) -> Resu
 
 fn export_template(s: &mut Session, p: &Value) -> Result<Value> {
     let clip = target_clip(s, p).ok_or_else(|| bad("graphics.template.export", "select a graphic clip"))?;
-    let it = clip_item(s, clip)?;
+    let mut it = clip_item(s, clip)?;
+    // a template keeps the anchors in the graphic's own settings
+    it.share_layer_anchors();
     let size = match s.project.item(it.item).map(|x| &x.kind) {
         Some(ItemKind::Graphic { width, height, .. }) => [*width, *height],
         _ => [1920, 1080],
@@ -604,7 +607,7 @@ fn template_thumbnail(s: &mut Session, p: &Value) -> Result<Value> {
 // ------------------------------------------------------------------------------------------------
 
 /// Duration parameter: `<key>Frames` (sequence frames), `<key>Seconds`, or `<key>` in ticks.
-fn dur_p(s: &Session, p: &Value, key: &str) -> Option<Tick> {
+pub(crate) fn dur_p(s: &Session, p: &Value, key: &str) -> Option<Tick> {
     let rate = s.sequence_rate();
     if let Some(f) = f64_p(p, &format!("{key}Frames")) {
         return Some(rate.tick_of(f.round() as i64));
@@ -659,27 +662,11 @@ fn set_responsive_time(s: &mut Session, p: &Value) -> Result<Value> {
     if intro.is_none() && outro.is_none() {
         return Err(bad("graphics.setResponsiveTime", "need `introFrames` / `outroFrames` (or seconds / ticks)"));
     }
-    let m = edit_meta(s, clip, "Responsive Design - Time", |m, it| {
-        if !m.has_responsive_time() {
-            m.design_in = it.source_in;
-            m.design_duration = Tick((it.duration.0 as f64 * it.speed.abs()).round() as i64);
-        }
-        if let Some(x) = intro {
-            m.intro = x.max(Tick::ZERO);
-        }
-        if let Some(x) = outro {
-            m.outro = x.max(Tick::ZERO);
-        }
-        if m.intro + m.outro > m.design_duration {
-            return Err(bad("graphics.setResponsiveTime", "the intro and outro are longer than the graphic"));
-        }
-        if m.intro == Tick::ZERO && m.outro == Tick::ZERO {
-            m.design_in = Tick::ZERO;
-            m.design_duration = Tick::ZERO;
-        }
-        Ok(())
-    })?;
-    Ok(json!({"clip": clip.0, "intro": m.intro.0, "outro": m.outro.0, "designDuration": m.design_duration.0}))
+    // VixL: the clip's start and end anchors, which hold its layers' keyframes and its effects' alike
+    crate::clip_follow::set_anchors(s, "graphics.setResponsiveTime", &[clip], intro, outro, None)?;
+    let it = clip_item(s, clip)?;
+    let (intro, outro) = it.time_anchors().unwrap_or_default();
+    Ok(json!({"clip": clip.0, "intro": intro.0, "outro": outro.0, "designDuration": it.duration.0}))
 }
 
 fn edges_p(p: &Value) -> [bool; 4] {
@@ -1002,6 +989,7 @@ fn upgrade_to_source(s: &mut Session, p: &Value) -> Result<Value> {
         let q = pr.sequence_mut(seq).ok_or(EngineError::NoSequence)?;
         let (_, ti) = q.find_item_mut(clip).ok_or_else(|| bad("graphics.upgradeToSourceGraphic", "no such clip"))?;
         ti.item = item;
+        ti.share_layer_anchors();
         let layers: Vec<EffectInstance> = ti.effects.iter().filter(|e| graphic::is_layer(e)).cloned().collect();
         let meta = ti.graphic.as_deref().cloned();
         pr.source_graphics.insert(item, SourceGraphic { layers, meta });
@@ -1021,6 +1009,7 @@ pub fn sync_source_graphics(s: &mut Session) {
     let items: Vec<ItemId> = p.source_graphics.keys().copied().collect();
     for item in items {
         let master = p.source_graphics[&item].clone();
+        let anchors = |g: &SourceGraphic| g.meta.as_ref().map(|m| (m.intro, m.outro)).unwrap_or_default();
         let layers_of = |t: &TrackItem| t.effects.iter().filter(|e| graphic::is_layer(e)).cloned().collect::<Vec<_>>();
         // the first instance that differs from the master is the edited one
         let mut changed: Option<SourceGraphic> = None;
@@ -1051,8 +1040,15 @@ pub fn sync_source_graphics(s: &mut Session) {
                         for (k, l) in new.layers.iter().enumerate() {
                             fx.insert(at + k, l.clone());
                         }
+                        let before = t.clone();
                         t.effects = fx;
                         t.graphic = new.meta.clone().map(Box::new);
+                        // the anchors hold each clip's own effects as well
+                        if anchors(&new) != anchors(&master) {
+                            let (start, end) = t.graphic.as_deref().map(|g| (g.intro, g.outro)).unwrap_or_default();
+                            t.set_anchors(start, end, true);
+                        }
+                        crate::clip_follow::follow_text(&before, t);
                     }
                 }
             }

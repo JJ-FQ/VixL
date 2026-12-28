@@ -14,6 +14,7 @@ pub mod aaf_omf;
 pub mod audio_fades;
 pub mod autosave;
 pub mod captions;
+mod clip_follow;
 pub mod clip_ops;
 pub mod clip_transfer;
 pub mod color;
@@ -1024,7 +1025,7 @@ impl Session {
             source_monitor::track_history(self);
         }
         // source graphics: an edited instance updates the shared layers and the other instances
-        if r.is_ok() && journal && id.starts_with("graphics.") && !self.project.source_graphics.is_empty() {
+        if r.is_ok() && journal && (id.starts_with("graphics.") || id == "clip.setKeyframeAnchors") && !self.project.source_graphics.is_empty() {
             graphic_templates::sync_source_graphics(self);
         }
         if r.is_ok()
@@ -1168,13 +1169,20 @@ impl Session {
         }
     }
 
-    /// Apply an undoable project edit. The closure gets a mutable copy; on error nothing changes.
-    pub fn edit<R>(&mut self, label: &str, f: impl FnOnce(&mut Project, &mut EditorState) -> Result<R>) -> Result<R> {
+    /// The project and the state the edit `f` leaves, with all that every edit brings with it.
+    fn edited<R>(&self, f: impl FnOnce(&mut Project, &mut EditorState) -> Result<R>) -> Result<(Project, EditorState, R)> {
         let mut p = (*self.project).clone();
         let mut st = self.state.clone();
         let r = f(&mut p, &mut st)?;
         self.refuse_self_nesting(&p)?;
         self.drop_orphan_transitions(&mut p);
+        clip_follow::settle(&self.project, &mut p);
+        Ok((p, st, r))
+    }
+
+    /// Apply an undoable project edit. The closure gets a mutable copy; on error nothing changes.
+    pub fn edit<R>(&mut self, label: &str, f: impl FnOnce(&mut Project, &mut EditorState) -> Result<R>) -> Result<R> {
+        let (p, st, r) = self.edited(f)?;
         let old = std::mem::replace(&mut self.project, Arc::new(p));
         self.history.undo.push((label.to_string(), old, self.command_origin.clone()));
         if self.history.undo.len() > self.history.limit {
@@ -1197,11 +1205,7 @@ impl Session {
             self.history.merge_key = Some(key.to_string());
             return Ok(r);
         }
-        let mut p = (*self.project).clone();
-        let mut st = self.state.clone();
-        let r = f(&mut p, &mut st)?;
-        self.refuse_self_nesting(&p)?;
-        self.drop_orphan_transitions(&mut p);
+        let (p, st, r) = self.edited(f)?;
         self.project = Arc::new(p);
         self.state = st;
         self.drop_stale_gap();

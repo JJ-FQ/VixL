@@ -2454,13 +2454,37 @@ fn build() -> Vec<CommandSpec> {
                 } else {
                     let q = seq.and_then(|q| pr.sequence_mut(q)).ok_or_else(|| bad("clip.rename", "no active sequence"))?;
                     for c in &clips {
-                        q.find_item_mut(*c).ok_or_else(|| bad("clip.rename", "no such clip"))?.1.name = name.clone();
+                        let (_, it) = q.find_item_mut(*c).ok_or_else(|| bad("clip.rename", "no such clip"))?;
+                        it.name = name.clone();
+                        // VixL: a graphic's name no longer follows its text
+                        it.custom_name = true;
                     }
                 }
                 Ok(())
             })?;
             Ok(Value::Null)
         }),
+        cmd!(
+            "clip.setKeyframeAnchors",
+            "Keyframe Anchors",
+            [],
+            None,
+            r#"{"clips":[id]? (default: the selection),"startFrames":n?|"startSeconds":f64?|"start":ticks?,"endFrames":n?|"endSeconds":f64?|"end":ticks? (the keyframes in that much of the clip's start or end keep their distance from it however the clip is trimmed, stretched or split; 0 = off; one left out stays as it is),"merge":bool?}"#,
+            has_seq,
+            |s, p| {
+                const CMD: &str = "clip.setKeyframeAnchors";
+                let clips = match target_clips_p(s, p, CMD)? {
+                    Some(c) => c,
+                    None => s.state.selection.clone(),
+                };
+                let (start, end) = (crate::graphic_templates::dur_p(s, p, "start"), crate::graphic_templates::dur_p(s, p, "end"));
+                if start.is_none() && end.is_none() {
+                    return Err(bad(CMD, "need `startFrames` / `endFrames` (or seconds / ticks)"));
+                }
+                let key = bool_p(p, "merge").unwrap_or(false).then(|| format!("anchors:{clips:?}"));
+                crate::clip_follow::set_anchors(s, CMD, &clips, start, end, key.as_deref())
+            }
+        ),
         cmd!(
             "clip.speedDuration",
             "Speed/Duration…",
@@ -5457,6 +5481,7 @@ pub fn inspect_sequence(s: &Session, id: ItemId, q: &filmcraft_project::Sequence
                 "startFrame": rate.frame_at(i.start), "durationFrames": rate.frame_at(i.duration), "sourceIn": i.source_in.0, "speed": i.speed, "reverse": i.reverse, "maintainPitch": i.maintain_pitch,
                 "end": i.end().0, "endFrame": rate.frame_at(i.end()), "sourceOut": i.source_out().0, "gainDb": i.gain_db,
                 "enabled": i.enabled, "link": i.link, "label": i.label.name(), "customLabelColor": i.custom_label_color,
+                "anchors": i.time_anchors().map(|(a, b)| json!({"startFrames": rate.frame_at(a), "endFrames": rate.frame_at(b)})),
                 "effects": i.effects.iter().map(|e| json!({"effect": e.effect, "enabled": e.enabled, "masks": e.masks.len(), "params": e.params.iter().map(|(k, p)| (k.clone(), json!({"value": format!("{:?}", p.value), "keyframes": p.keyframes.len()}))).collect::<serde_json::Map<_, _>>()})).collect::<Vec<_>>(),
             })).collect::<Vec<_>>(),
             "transitions": t.transitions.iter().map(|x| json!({"id": x.id.0, "effect": x.effect.effect, "start": x.start.0, "duration": x.duration.0, "from": x.from.map(|c| c.0), "to": x.to.map(|c| c.0), "reverse": x.reverse, "align": filmcraft_edit::transitions::bounds(t, x).map(|b| filmcraft_edit::transitions::alignment(x, b.1, rate.frame_duration()).id()), "params": x.effect.params.iter().map(|(k, v)| (k.clone(), serde_json::to_value(&v.value).unwrap_or_default())).collect::<serde_json::Map<_, _>>()})).collect::<Vec<_>>(),

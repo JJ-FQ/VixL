@@ -202,16 +202,32 @@ Moving a pinned layer keeps the pin at its new distance. Layers get a stable `ui
 **Time (intro / outro).** `graphics.setResponsiveTime {introFrames, outroFrames}` protects the
 first and last part of a graphic: when the clip is trimmed or extended, keyframes inside the intro
 keep their timing from the clip start, those inside the outro from the clip end, and the middle is
-stretched or squeezed (`graphic_design::remap_time`). Trimming the head keeps the intro playing
-from the new start.
+stretched or squeezed. Trimming the head keeps the intro playing from the new start.
 
-*What the remap covers.* Responsive Design – Time remaps the keyframes of the graphic's **layers**
-(text, shapes, their appearance and transforms). The clip's **own effects and masks** (Opacity,
-Motion, a Gaussian Blur you add to the graphic clip, ...) are not remapped: like on any clip they
-use media time, so a keyframe stays at its media time when the graphic is trimmed or extended (a
-head trim advances the clip's source-in, so a keyframe at media 4 s sits 3 s from the new start
-after a 1 s head trim). To make an animation follow the intro / outro, keyframe the layer (or the
-graphic's own layer opacity), not the clip effect.
+*Start and end anchors (VixL).* The intro and outro are the clip's start and end anchors, which any
+clip can have: `clip.setKeyframeAnchors {clip? | clips?, startFrames?, endFrames?}` (also
+`…Seconds`, or ticks as `start` / `end`; 0 turns one off, one left out stays as it is), or the blue
+handles at the ends of the clip bar in Effect Controls (`effectControls.anchor.start` / `.end`),
+dragged inward over the keyframes to hold. A drag goes by frames and snaps to the keyframes shown;
+the arrow keys move a focused handle by a frame, with Shift by five; Escape abandons a drag. The
+keyframes of every effect of the clip, its Motion, Opacity and masks too, that lie in the first
+`start` of it then keep their distance from its start, and those in the last `end` theirs from its
+end, however it is trimmed, slipped, stretched or split (each part of a split clip keeps the
+animation at both its ends). Between the anchors a graphic's keyframes stretch with the clip, and any
+other clip's stay on their picture; one the clip has got too short for is put aside and comes back
+when there is room. Time Remapping is about the media itself and is left alone. The keyframes move as
+part of the edit that changed the clip (`TrackItem::settle_anchors` in `crates/project/src/anchors.rs`,
+run by `Session::edit`), so undo takes them back with it, and rendering and export need not know.
+
+A source graphic's layers are shared by all its clips, so their keyframes stay where they are and are
+remapped as they are read (`graphic_design::remap_time`), as is a graphic from a project saved
+before the anchors, whose own effects (Opacity, Motion, ...) keep media time until its intro and
+outro are set again; Effect Controls says so next to the clip.
+
+**Clip names (VixL).** A graphic's clip is named after its text, in the Timeline as elsewhere: the
+first line with any words. The name follows the text as it is typed; with several text layers it
+stays with the one it came from, and otherwise goes to the one that changed. A clip renamed by the
+user (`clip.rename`) keeps that name.
 
 **Rolls and crawls.** `graphics.setRoll {mode: off | roll | crawlLeft | crawlRight,
 startOffScreen, endOffScreen, prerollFrames, easeInFrames, easeOutFrames, postrollFrames}` (the

@@ -9,6 +9,7 @@
 
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable))]
 
+pub mod anchors;
 pub mod caption;
 pub mod effect;
 pub mod essential;
@@ -37,6 +38,7 @@ use filmcraft_media::{Generator, MediaInfo};
 use filmcraft_time::{FrameRate, TICKS_PER_SECOND, Tick, TimeRange};
 use serde::{Deserialize, Serialize};
 
+pub use anchors::{Placement, TimeAnchors};
 pub use caption::{Caption, CaptionAlign, CaptionAnchor, CaptionFormat, CaptionStyle, CaptionTrack, plain_text};
 pub use effect::{EffectDef, EffectInstance, EffectKind, ParamDef, ParamKind, effect_defs, find_effect, interchange_name, search_aliases};
 pub use essential::{AudioType, EssentialSound};
@@ -427,17 +429,7 @@ impl Project {
                 let seq = std::sync::Arc::make_mut(seq);
                 for t in seq.all_tracks_mut() {
                     for ti in t.items.iter_mut().filter(|ti| users.contains(&ti.item)) {
-                        ti.source_in -= delta;
-                        if let Some(h) = &mut ti.frame_hold {
-                            *h -= delta;
-                        }
-                        for e in &mut ti.effects {
-                            for p in e.params.values_mut() {
-                                for k in &mut p.keyframes {
-                                    k.time -= delta;
-                                }
-                            }
-                        }
+                        ti.shift_media_time(delta);
                     }
                 }
             }
@@ -479,7 +471,7 @@ impl Project {
         };
         let id = ClipId(self.alloc_id());
         let dur = seq_rate.snap_nearest(source.duration).max(seq_rate.frame_duration());
-        Some(TrackItem {
+        let mut clip = TrackItem {
             custom_label_color: self.item(item).and_then(|i| i.custom_label_color),
             id,
             item,
@@ -507,7 +499,14 @@ impl Project {
             source_channels,
             audio_stream: 0,
             graphic: source_graphic.and_then(|sg| sg.meta.map(Box::new)),
-        })
+            anchors: None,
+            custom_name: false,
+        };
+        // VixL: a source graphic's anchors hold the clip's own effects too
+        if let Some((start, end)) = clip.time_anchors() {
+            clip.set_anchors(start, end, true);
+        }
+        Some(clip)
     }
 
     /// The bare model as JSON. Project *files* add a schema-versioned envelope; read and write them

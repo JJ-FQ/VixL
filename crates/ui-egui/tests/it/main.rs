@@ -20,6 +20,7 @@ mod dialog_buttons_ui;
 mod drop_preview_ui;
 mod edit_point_menu_ui;
 mod effect_clipboard_ui;
+mod effect_controls_ui;
 mod engine_toast_ui;
 mod escape_drag_ui;
 mod essential_sound_ui;
