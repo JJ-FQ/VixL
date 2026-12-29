@@ -11,6 +11,10 @@
 //! Box blurs (Gaussian Blur, Camera Blur, the blur inside Unsharp / Sharpen) run per pixel for
 //! radii up to [`BOX_PER_PIXEL_MAX`] and as a running sum per row / column above, so a huge
 //! radius costs O(1) per pixel like on the CPU (radii are capped by `gaussian_boxes`).
+//!
+//! VixL: a Transform with other effects after it, or with motion blur, may write a canvas of another
+//! size than the image it reads (the picture placed past its own frame, as far as the output shows
+//! it); the passes after it work on textures of that size.
 
 use std::collections::{HashMap, HashSet};
 
@@ -109,6 +113,19 @@ struct Step {
     /// VixL: a time sample of a motion blur: reads the image before the blur (kept while its
     /// samples run) and adds to the sum of the samples before it, the first one starting it.
     motion: Option<Sample>,
+    /// VixL: the size of the image this pass writes, when it is not the size of the one it reads (a
+    /// Transform that puts the picture past its own frame).
+    size: Option<(u32, u32)>,
+}
+
+/// A working texture of a job: its size and which one of that size.
+type Slot = ((u32, u32), usize);
+
+/// The textures a pass reads (the image, and a second one some passes take) and writes.
+struct Route {
+    src: Slot,
+    aux: Option<Slot>,
+    dst: Slot,
 }
 
 /// Where a motion-blur pass is among its samples.
@@ -124,7 +141,7 @@ fn step(code: u32, i1: [u32; 4], p: &[f32]) -> Step {
     for (d, s) in q.iter_mut().zip(p) {
         *d = *s;
     }
-    Step { run: false, code, i1, p: q, combine: false, unsharp_blur: false, kernel: Vec::new(), motion: None }
+    Step { run: false, code, i1, p: q, combine: false, unsharp_blur: false, kernel: Vec::new(), motion: None, size: None }
 }
 
 /// Texels a row of a kernel texture holds.
@@ -244,10 +261,11 @@ fn steps(op: &FxOp, w: u32, h: u32) -> Vec<Step> {
         FxOp::Crop { x0, x1, y0, y1, feather } => out.push(step(OP_CROP, [0; 4], &[*x0, *x1, *y0, *y1, *feather])),
         FxOp::Resample(r) => {
             let op = if (r.opacity - 1.0).abs() < 1e-6 { 1.0 } else { r.opacity };
-            match &r.inv {
-                Some(m) => out.push(step(OP_RESAMPLE, r.rect, &[m.a as f32, m.b as f32, m.c as f32, m.d as f32, m.e as f32, m.f as f32, op, 1.0])),
-                None => out.push(step(OP_RESAMPLE, [0; 4], &[0.0; 8])),
-            }
+            let s = match &r.inv {
+                Some(m) => step(OP_RESAMPLE, r.rect, &[m.a as f32, m.b as f32, m.c as f32, m.d as f32, m.e as f32, m.f as f32, op, 1.0]),
+                None => step(OP_RESAMPLE, [0; 4], &[0.0; 8]),
+            };
+            out.push(Step { size: Some(r.size), ..s });
         }
         FxOp::MotionResample(v) => {
             // the mean, as running sums: each sample adds its share of it
@@ -267,6 +285,7 @@ fn steps(op: &FxOp, w: u32, h: u32) -> Vec<Step> {
                 } else {
                     Sample::Next
                 });
+                s.size = Some(r.size);
                 out.push(s);
             }
         }
@@ -508,21 +527,26 @@ impl FxStage {
         source_bg: wgpu::BindGroup,
         dummy: &wgpu::TextureView,
     ) -> Option<FxJob> {
-        let (w, h) = (fx.size.0.max(1), fx.size.1.max(1));
-        let max = device.limits().max_texture_dimension_2d;
-        if w > max || h > max {
+        let start = (fx.size.0.max(1), fx.size.1.max(1));
+        if fx.longest_side() > device.limits().max_texture_dimension_2d {
             return None;
         }
-        let all: Vec<Step> = fx.ops.iter().flat_map(|op| steps(op, w, h)).collect();
-        let n = if all.iter().any(|s| s.combine || s.motion.is_some()) { 3 } else { 2 };
-        let targets = self.targets(device, (w, h), n);
-        let views: Vec<wgpu::TextureView> = targets.iter().map(|t| t.1.clone()).collect();
-        let mut dispatches = Vec::with_capacity(all.len());
-        let mut cur = 0usize;
+        let mut size = start;
+        let mut all: Vec<Step> = Vec::new();
+        for op in &fx.ops {
+            all.extend(steps(op, size.0, size.1));
+            let after = op.size_after(size);
+            size = (after.0.max(1), after.1.max(1));
+        }
+        // the image a pass reads is at (size, index): a pass that changes the size writes the
+        // textures of the new one, so each size only needs what its own passes ping-pong between
+        let mut cur = (start, 0usize);
         // Unsharp: the image its blur started from (kept while its blur passes run)
-        let mut orig: Option<usize> = None;
+        let mut orig: Option<Slot> = None;
         // VixL: a motion blur's image before the blur (kept while its samples run)
-        let mut before: Option<usize> = None;
+        let mut before: Option<Slot> = None;
+        let mut routes = Vec::with_capacity(all.len());
+        let mut needed: HashMap<(u32, u32), usize> = HashMap::from([(start, 1)]);
         for s in &all {
             // (an Unsharp without blur passes, radius 0, combines the original with itself)
             if (s.unsharp_blur || s.combine) && orig.is_none() {
@@ -532,20 +556,37 @@ impl FxStage {
                 before = Some(cur);
             }
             let keep = if s.unsharp_blur || s.combine { orig } else { before.filter(|_| s.motion.is_some()) };
-            let dst = (0..n).find(|k| *k != cur && Some(*k) != keep)?;
-            let kernel = (!s.kernel.is_empty()).then(|| kernel_texture(device, queue, &s.kernel));
             // a motion sample reads the image before the blur, and the sum so far as aux
-            let (src, sum) = match (s.motion, before) {
+            let (src, aux) = match (s.motion, before) {
                 (Some(Sample::First), Some(b)) => (b, None),
                 (Some(_), Some(b)) => (b, Some(cur)),
-                _ => (cur, None),
+                _ => (cur, orig.filter(|_| s.combine)),
             };
-            let aux = match (s.combine, orig, &kernel, sum) {
-                (_, _, _, Some(k)) => views.get(k)?,
-                (true, Some(o), _, _) => views.get(o)?,
-                (_, _, Some(k), _) => k,
-                _ => dummy,
+            let to = s.size.map_or(cur.0, |(w, h)| (w.max(1), h.max(1)));
+            let dst = (to, (0..3).find(|k| (to, *k) != cur && Some((to, *k)) != keep)?);
+            let n = needed.entry(to).or_default();
+            *n = (*n).max(dst.1 + 1);
+            routes.push(Route { src, aux, dst });
+            cur = dst;
+            if s.combine {
+                orig = None;
+            }
+            if matches!(s.motion, Some(Sample::Last)) {
+                before = None;
+            }
+        }
+        let targets: HashMap<(u32, u32), Vec<Target>> = needed.into_iter().map(|(size, n)| (size, self.targets(device, size, n))).collect();
+        let view = |slot: Slot| targets.get(&slot.0).and_then(|t| t.get(slot.1));
+        let mut dispatches = Vec::with_capacity(all.len());
+        for (s, r) in all.iter().zip(&routes) {
+            let kernel = (!s.kernel.is_empty()).then(|| kernel_texture(device, queue, &s.kernel));
+            let aux = match (r.aux, &kernel) {
+                (Some(slot), _) => &view(slot)?.1,
+                (None, Some(k)) => k,
+                (None, None) => dummy,
             };
+            // the image it reads, and the one it writes
+            let ((w, h), (dw, dh)) = (r.src.0, r.dst.0);
             let mut bytes = Vec::with_capacity(128);
             for v in [s.code, w, h, 0].iter().chain(&s.i1) {
                 bytes.extend_from_slice(&v.to_le_bytes());
@@ -565,33 +606,21 @@ impl FxStage {
                 layout: &self.bgl,
                 entries: &[
                     wgpu::BindGroupEntry { binding: 0, resource: buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(views.get(src)?) },
-                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(views.get(dst)?) },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&view(r.src)?.1) },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&view(r.dst)?.1) },
                     wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(aux) },
                 ],
             });
             let groups = if s.run {
-                let lines = if s.i1[2] != 0 { w } else { h };
+                let lines = if s.i1[2] != 0 { dw } else { dh };
                 (lines.div_ceil(64), 1)
             } else {
-                (w.div_ceil(16), h.div_ceil(16))
+                (dw.div_ceil(16), dh.div_ceil(16))
             };
             dispatches.push(Dispatch { run: s.run, bg, groups });
-            cur = dst;
-            if s.combine {
-                orig = None;
-            }
-            if matches!(s.motion, Some(Sample::Last)) {
-                before = None;
-            }
         }
-        Some(FxJob {
-            source_bg,
-            source_target: views.first()?.clone(),
-            dispatches,
-            result: views.get(cur)?.clone(),
-            result_texture: targets.get(cur)?.0.clone(),
-        })
+        let result = view(cur)?;
+        Some(FxJob { source_bg, source_target: view((start, 0))?.1.clone(), dispatches, result: result.1.clone(), result_texture: result.0.clone() })
     }
 
     /// Record a job (source draw, then its compute passes) into `enc`.

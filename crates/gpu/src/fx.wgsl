@@ -864,7 +864,8 @@ fn pixel(op: u32, p: vec2<i32>) -> vec4<f32> {
 
 @compute @workgroup_size(16, 16)
 fn fx_px(@builtin(global_invocation_id) id: vec3<u32>) {
-    if id.x >= u.i0.y || id.y >= u.i0.z {
+    // (VixL: a resample may write an image of another size than the one it reads)
+    if any(id.xy >= textureDimensions(dst)) {
         return;
     }
     let p = vec2<i32>(id.xy);

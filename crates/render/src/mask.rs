@@ -161,10 +161,7 @@ pub fn coverage(masks: &[FlatMask], w: usize, h: usize) -> Option<Vec<f32>> {
 
 /// Coverage of an effect's masks on a working image (`px_scale` working px per clip px).
 pub fn effect_coverage(masks: &[Mask], t: Tick, px_scale: f32, w: usize, h: usize) -> Option<Vec<f32>> {
-    if masks.is_empty() {
-        return None;
-    }
-    coverage(&prepare(masks, t, px_scale), w, h)
+    coverage_at_area(masks, t, px_scale, (0, 0), (w, h))
 }
 
 /// `img = lerp(original, img, cov)` on premultiplied pixels.
@@ -187,23 +184,41 @@ pub fn scale_by(img: &mut Image, cov: &[f32]) {
 
 /// Apply an effect limited to its masks (Premiere: a masked effect only applies inside the mask).
 pub fn apply_effect(img: &mut Image, e: &EffectInstance, cx: &crate::effects::FxCtx) {
-    if !e.enabled || e.masks.is_empty() {
-        crate::effects::apply(img, e, cx);
-        return;
-    }
-    let Some(cov) = effect_coverage(&e.masks, cx.t, cx.mask_scale, img.w, img.h) else {
-        crate::effects::apply(img, e, cx);
+    masked(img, e, cx, (0, 0), |img| crate::effects::apply(img, e, cx));
+}
+
+/// VixL: `apply` (what effect `e` does) limited to the masks of `e`, on a canvas whose top left is
+/// at `at` of the clip's picture (`crate::canvas`): masks are drawn on the picture.
+pub(crate) fn masked(img: &mut Image, e: &EffectInstance, cx: &crate::effects::FxCtx, at: (i64, i64), apply: impl FnOnce(&mut Image)) {
+    let cov = if e.enabled { coverage_at_area(&e.masks, cx.t, cx.mask_scale, at, (img.w, img.h)) } else { None };
+    let Some(cov) = cov else {
+        apply(img);
         return;
     };
     let original = img.clone();
-    crate::effects::apply(img, e, cx);
+    apply(img);
     mix(img, &original, &cov);
 }
 
-/// Apply the masks of an item's Opacity effect to its layer (before Motion), if any.
-pub fn apply_opacity_masks(img: &mut Image, item: &filmcraft_project::TrackItem, t: Tick, px_scale: f32) {
+/// VixL: [`effect_coverage`] on a canvas whose top left is at `at` of the picture.
+fn coverage_at_area(masks: &[Mask], t: Tick, px_scale: f32, at: (i64, i64), (w, h): (usize, usize)) -> Option<Vec<f32>> {
+    if masks.is_empty() {
+        return None;
+    }
+    let mut flat = prepare(masks, t, px_scale);
+    if at != (0, 0) {
+        for p in flat.iter_mut().flat_map(|m| m.pts.iter_mut()) {
+            *p = [p[0] - at.0 as f32, p[1] - at.1 as f32];
+        }
+    }
+    coverage(&flat, w, h)
+}
+
+/// Apply the masks of an item's Opacity effect to its layer (before Motion), if any. The layer's
+/// top left is at `at` of the clip's picture, which the masks are drawn on.
+pub fn apply_opacity_masks(img: &mut Image, item: &filmcraft_project::TrackItem, t: Tick, px_scale: f32, at: (i64, i64)) {
     let Some(op) = item.effect("opacity").filter(|e| e.enabled && !e.masks.is_empty()) else { return };
-    if let Some(cov) = effect_coverage(&op.masks, t, px_scale, img.w, img.h) {
+    if let Some(cov) = coverage_at_area(&op.masks, t, px_scale, at, (img.w, img.h)) {
         scale_by(img, &cov);
     }
 }

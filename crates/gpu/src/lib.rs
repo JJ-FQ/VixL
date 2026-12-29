@@ -904,7 +904,7 @@ impl GpuCompositor {
             .iter()
             .map(|l| {
                 let lfx = l.fx.as_ref()?;
-                if self.fx.is_some() && lfx.size.0.max(lfx.size.1) <= max_side {
+                if self.fx.is_some() && lfx.longest_side() <= max_side {
                     return None;
                 }
                 let img = filmcraft_render::plan::effect_image(&l.frame, lfx);
@@ -1247,7 +1247,8 @@ impl GpuCompositor {
         let key = self.upload(frame, None);
         let src = self.src_info(frame, key)?;
         let views = self.uploads.get(&key)?.views.clone();
-        let (w, h) = (fx.size.0.max(1), fx.size.1.max(1));
+        let (w, h) = fx.result_size();
+        let (w, h) = (w.max(1), h.max(1));
         let su = Self::fx_source_uniforms(&src, frame, fx);
         let sbuf = self.uniform_buffer(&su);
         let sbg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {

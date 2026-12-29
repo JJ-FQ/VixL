@@ -236,32 +236,24 @@ pub fn rotate_3d(img: &mut Image, e: &EffectInstance, cx: &FxCtx) {
 /// Transform: affine place, with optional shutter-angle motion blur when the override is on.
 pub fn transform_fx(img: &mut Image, e: &EffectInstance, cx: &FxCtx) {
     let samples = transform_samples(e, cx, img.w, img.h);
-    let place = |im: &mut Image, (m, op): &(Affine, f32)| {
-        affine_warp(im, m);
-        if *op < 1.0 - 1e-5 {
-            im.px.par_chunks_mut(4).for_each(|p| {
-                for v in p.iter_mut() {
-                    *v *= *op;
-                }
-            });
+    let size = (img.w, img.h);
+    place_samples(img, &samples, size);
+}
+
+/// VixL: `img` placed on a canvas `w`×`h` large, the mean of its time `samples` (a map and an
+/// opacity each).
+pub(crate) fn place_samples(img: &mut Image, samples: &[(Affine, f32)], (w, h): (usize, usize)) {
+    let src = std::mem::replace(img, Image::new(0, 0));
+    *img = crate::gpufx::mean(samples.len(), |k| match samples.get(k) {
+        Some((m, op)) => {
+            let mut one = if m.is_identity() && (src.w, src.h) == (w, h) { src.clone() } else { src.transformed(w, h, m) };
+            if *op < 1.0 - 1e-5 {
+                one.scale_alpha(*op);
+            }
+            one
         }
-    };
-    if let [one] = samples.as_slice() {
-        place(img, one);
-        return;
-    }
-    // the mean of the picture placed at each time sample (motion blur)
-    let src = img.clone();
-    let parts: Vec<Image> = samples
-        .par_iter()
-        .map(|s| {
-            let mut c = src.clone();
-            place(&mut c, s);
-            c
-        })
-        .collect();
-    let inv = 1.0 / parts.len() as f32;
-    img.px.par_iter_mut().enumerate().for_each(|(i, v)| *v = parts.iter().map(|p| p.px[i]).sum::<f32>() * inv);
+        None => Image::new(w, h),
+    });
 }
 
 /// VixL: Transform's placement of a `w`×`h` picture (the map and its Opacity) at each time sample

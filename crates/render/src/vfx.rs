@@ -17,7 +17,7 @@ pub use blur::{KERNEL_REACH, bokeh_kernel};
 mod color;
 pub(crate) use color::cdl;
 mod distort;
-pub(crate) use distort::transform_samples;
+pub(crate) use distort::{place_samples, transform_samples};
 mod immersive;
 mod lights;
 mod stylize;

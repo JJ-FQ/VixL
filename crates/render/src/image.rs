@@ -28,29 +28,23 @@ impl Image {
         };
         Self { w, h, px }
     }
-    /// VixL: this image with `m` transparent pixels added on every side (itself when the larger
-    /// image cannot be made).
-    pub fn padded(self, m: usize) -> Image {
-        let (Some(w), Some(h)) = (self.w.checked_add(m.saturating_mul(2)), self.h.checked_add(m.saturating_mul(2))) else { return self };
+    /// VixL: the `w`×`h` part of this image whose top left is at (`x`, `y`), which may lie outside
+    /// it: what the image does not have there is transparent.
+    pub fn window(&self, x: i64, y: i64, w: usize, h: usize) -> Image {
         let mut out = Image::new(w, h);
-        if out.w != w || m == 0 {
-            return self;
-        }
-        for (y, row) in self.px.chunks_exact(self.w * 4).enumerate() {
-            let at = ((y + m) * w + m) * 4;
-            out.px[at..at + row.len()].copy_from_slice(row);
-        }
-        out
-    }
-    /// VixL: the `w`×`h` part of this image whose top left is at (`x`, `y`); what lies outside the
-    /// image is transparent.
-    pub fn cropped(&self, x: usize, y: usize, w: usize, h: usize) -> Image {
-        let mut out = Image::new(w, h);
-        let cols = self.w.saturating_sub(x).min(out.w);
-        for row in 0..out.h.min(self.h.saturating_sub(y)) {
-            let from = ((y + row) * self.w + x) * 4;
-            let to = row * out.w * 4;
-            out.px[to..to + cols * 4].copy_from_slice(&self.px[from..from + cols * 4]);
+        // the image's columns and rows that the window shows, and where they go
+        let shown = |at: i64, len: usize, have: usize| {
+            let from = at.clamp(0, have as i64);
+            let to = at.saturating_add(len as i64).clamp(from, have as i64);
+            (from as usize, to as usize, from.saturating_sub(at).max(0) as usize)
+        };
+        let ((x0, x1, dx), (y0, y1, dy)) = (shown(x, out.w, self.w), shown(y, out.h, self.h));
+        for (row, line) in (y0..y1).enumerate() {
+            let (from, to) = ((line * self.w + x0) * 4, ((dy + row) * out.w + dx) * 4);
+            let n = (x1 - x0) * 4;
+            if let (Some(dst), Some(src)) = (out.px.get_mut(to..to + n), self.px.get(from..from + n)) {
+                dst.copy_from_slice(src);
+            }
         }
         out
     }

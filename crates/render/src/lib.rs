@@ -12,6 +12,7 @@
 pub mod audio;
 pub mod audio_fx;
 pub mod blend;
+mod canvas;
 pub mod color_match;
 pub mod colorman;
 pub mod effects;
@@ -375,7 +376,7 @@ fn adjustment_layer(project: &Project, seq: &Sequence, item: &TrackItem, t: Tick
     let (op, bl) = opacity_blend(item, mt);
     // Adjustment layer opacity (and opacity masks, in sequence pixels) weigh adjusted against original.
     let mut weight = Image::filled(w, h, [op; 4]);
-    mask::apply_opacity_masks(&mut weight, item, mt, opts.scale);
+    mask::apply_opacity_masks(&mut weight, item, mt, opts.scale, (0, 0));
     // Motion moves / scales the adjustment layer's frame: it only applies inside it.
     if let Some(region) = adjustment_region(seq, item, project, mt, opts.scale, w, h) {
         let cov: Vec<f32> = region.px.as_chunks::<4>().0.iter().map(|p| p[3]).collect();
@@ -563,11 +564,14 @@ pub(crate) fn item_layer_ex(
     let mt = item.effect_time_at(t);
     let src_size = source_size(project, item.item)?;
     let motion = motion_matrix(seq, item, src_size, source_par(project, item.item), mt);
-    // How many output pixels one source pixel covers → request a reduced frame when possible.
-    let lin = ((motion.a * motion.a + motion.b * motion.b).sqrt()).max((motion.c * motion.c + motion.d * motion.d).sqrt());
-    let want = (lin * opts.scale as f64).clamp(1.0 / 64.0, 1.0) as f32;
     let pi = project.item(item.item)?;
-    if matches!(pi.kind, ItemKind::Graphic { .. }) && !(item.has_opacity_masks() || opts.effects && item.has_standard_effects()) {
+    let graphic = matches!(pi.kind, ItemKind::Graphic { .. });
+    // VixL: Transforms at the end of the effects place the clip together with Motion (`canvas`)
+    let over = if opts.effects { canvas::over_picture(item, graphic) } else { Vec::new() };
+    let fold = canvas::fold(item, &over, &source_cx(project, seq, item, t), src_size);
+    let placing = motion.then_apply(&fold.place);
+    let want = wanted_scale(if graphic { &motion } else { &placing }, opts.scale);
+    if graphic && !(item.has_opacity_masks() || opts.effects && item.has_standard_effects()) {
         // vectors straight to the output: no resampling, crisp at any Motion scale
         let m = Affine::scale(opts.scale as f64, opts.scale as f64).then_apply(&motion);
         let mut canvas = Image::new(w, h);
@@ -577,20 +581,19 @@ pub(crate) fn item_layer_ex(
     }
     // plain media: nothing but the frame itself reaches the output
     let plain_media = matches!(pi.kind, ItemKind::Media(_) | ItemKind::Subclip { .. })
-        && !(opts.effects && item.has_standard_effects())
+        && over.iter().all(|i| fold.effects.contains(i))
         && !item.effect("opacity").is_some_and(|e| e.enabled && !e.masks.is_empty());
     let mut fetched = None;
     if allow_region && plain_media {
         let (src, frame, n) = media_frame(item, t, sources, want, src_size)?;
         let (lw, lh) = frame.decimated_size(n);
         let px_scale = lw as f32 / src_size.0.max(1) as f32;
-        let m =
-            Affine::scale(opts.scale as f64, opts.scale as f64).then_apply(&motion).then_apply(&Affine::scale(1.0 / px_scale as f64, 1.0 / px_scale as f64));
+        let m = from_working(&placing, opts.scale, px_scale);
         if (lw, lh) == (w, h) && identity_placement(&m) && media_interpolation(item, t, &src, seq.settings.frame_rate).is_none() {
             let cs = colorman::source_space(project, item.item, &frame);
             if !colorman::needs_management(&seq.settings.color, cs, &frame) {
                 let (op, bl) = opacity_blend(item, mt);
-                return Some(plain_layer(&frame, n, op, bl));
+                return Some(plain_layer(&frame, n, op * fold.opacity, bl));
             }
         }
         // anything else takes the general path below, with the frame already fetched
@@ -598,7 +601,7 @@ pub(crate) fn item_layer_ex(
     }
     // VixL: a graphic's standard effects apply where they sit in its layer stack (Essential
     // Graphics), so its layers are composed with them below rather than all at once here
-    let stacked = opts.effects && matches!(pi.kind, ItemKind::Graphic { .. }) && item.has_standard_effects();
+    let stacked = opts.effects && graphic && item.has_standard_effects();
     // VixL: such a graphic that looks the same on every frame is composed once (`still_layers`)
     let still = if stacked && allow_region { still_layers::key(item, seq, opts, src_size) } else { None };
     if let Some(hit) = still.and_then(still_layers::get) {
@@ -606,86 +609,47 @@ pub(crate) fn item_layer_ex(
     }
     let mut layer = match fetched {
         Some((src, frame, n)) => media_image(project, seq, item, t, MediaFrame { src: &src, frame: &frame, n }, want),
-        None if stacked => Image::new(((src_size.0 as f32 * want).ceil() as usize).max(1), ((src_size.1 as f32 * want).ceil() as usize).max(1)),
+        None if stacked => {
+            let (w, h) = graphic_size(src_size, want);
+            Image::new(w, h)
+        }
         None => base_layer(project, seq, item, t, opts, sources, want)?,
     };
     let px_scale = layer.w as f32 / src_size.0.max(1) as f32;
-    // layer px → source px → sequence px → output px
-    let m = Affine::scale(opts.scale as f64, opts.scale as f64).then_apply(&motion).then_apply(&Affine::scale(1.0 / px_scale as f64, 1.0 / px_scale as f64));
+    // layer px → source px → sequence px → output px; effects see where Motion alone puts the clip
+    let (m, layer_to_output) = (from_working(&placing, opts.scale, px_scale), from_working(&motion, opts.scale, px_scale));
     // Effect sizes scale with the picture actually decoded over the width the project stored for the
     // media; a stored width far off the file's (a damaged or crafted project) must not blow them up.
     let mask_scale = px_scale;
     let px_scale = px_scale.min(MAX_EFFECT_PX_SCALE);
-    let mut room = 0usize;
+    let size = (layer.w, layer.h);
+    let mut area = canvas::Area::picture(size);
     if opts.effects {
-        let env = vfx::ItemEnv { project, seq, item, t, opts, sources, want, layer_size: (layer.w, layer.h), layer_to_output: m, tc };
-        let cx = effects::FxCtx {
-            t: mt,
-            px_scale,
-            mask_scale,
-            seconds: (t - item.start).seconds(),
-            timecode: tc,
-            clip_name: &item.name,
-            project: Some(project),
-            env: Some(&env),
-            frame_rate: seq.settings.frame_rate.as_f64(),
-            working: seq.settings.color.working,
-        };
+        let env = vfx::ItemEnv { project, seq, item, t, opts, sources, want, layer_size: size, layer_to_output, tc };
+        let cx = effects::FxCtx { px_scale, mask_scale, timecode: tc, env: Some(&env), ..source_cx(project, seq, item, t) };
+        let mut above = over;
         if stacked {
-            let size = (layer.w, layer.h);
-            let mut apply = |img: &mut Image, e: &filmcraft_project::EffectInstance| {
-                if !filmcraft_media::cancel::cancelled() {
-                    mask::apply_effect(img, e, &cx);
-                }
-            };
             // VixL: a title whose top effects move (a pop-in Transform) over a still stack: the
             // stack under them is composed once (`still_layers::moving_tail`), they run each frame
-            let tail = if allow_region { still_layers::moving_tail(item) } else { None };
-            match tail {
-                Some(tail) => {
-                    let base = graphic_base(item, &tail, seq, opts, src_size, want, &cx)?;
-                    layer = Image { w: base.width as usize, h: base.height as usize, px: base.to_linear_f32() };
-                    for e in tail.iter().filter_map(|i| item.effects.get(*i)) {
-                        apply(&mut layer, e);
-                    }
-                }
-                None => layer = graphic_clip::render_graphic_stack(item, mt, src_size, &Affine::scale(want as f64, want as f64), size, &mut apply),
-            }
-            if filmcraft_media::cancel::cancelled() {
-                return None;
-            }
-        } else {
-            // VixL: a drop shadow falls outside the picture: the layer grows for it, by `room` on
-            // every side, while the effects that leave its geometry alone are applied
-            let size = (layer.w, layer.h);
-            for e in item.effects.iter().filter(|e| e.def().is_some_and(|d| !d.intrinsic) && !filmcraft_project::graphic_stack::is_graphic_part(e)) {
-                if filmcraft_media::cancel::cancelled() {
-                    return None;
-                }
-                if room > 0 && !effects::keep_room(e) {
-                    layer = layer.cropped(room, room, size.0, size.1);
-                    room = 0;
-                }
-                let more = effects::shadow_room(e, &cx, size).saturating_sub(room);
-                if more > 0 {
-                    let before = layer.w;
-                    layer = layer.padded(more);
-                    if layer.w > before {
-                        room += more;
-                    }
-                }
-                mask::apply_effect(&mut layer, e, &cx);
-            }
+            let tail = still_layers::moving_tail(item);
+            let still = allow_region && tail.is_some();
+            above = above_base(item, above, tail, &fold);
+            let base = GraphicBase { item, above: &above, seq, opts, src_size, want, still };
+            let (picture, at) = base.compose(&cx)?;
+            layer = picture;
+            area = at;
         }
+        let chain = above.iter().filter(|i| !fold.effects.contains(i)).filter_map(|i| item.effects.get(*i));
+        let work = canvas::Work { cx: &cx, size, start: area, shows: canvas::shown(&m, (w, h), size) };
+        let (steps, end) = canvas::steps(chain, &work);
+        layer = canvas::run(&steps, layer, &work)?;
+        area = end;
     }
-    if room > 0 && item.has_opacity_masks() {
-        layer = layer.cropped(room, room, layer.w - 2 * room, layer.h - 2 * room);
-        room = 0;
-    }
-    // the layer's pixels from its picture's: `room` up and to the left
-    let m = if room > 0 { m.then_apply(&Affine::translate(-(room as f64), -(room as f64))) } else { m };
-    mask::apply_opacity_masks(&mut layer, item, mt, mask_scale);
+    // the layer's pixels from its picture's
+    let m = m.then_apply(&area.to_plane());
+    mask::apply_opacity_masks(&mut layer, item, mt, mask_scale, (area.x, area.y));
     let (op, bl) = opacity_blend(item, mt);
+    let op = op * fold.opacity;
     let placed_as_is = layer.w == w && layer.h == h && identity_placement(&m);
     if !allow_region || (placed_as_is && !stacked) {
         let placed = if placed_as_is { layer } else { layer.transformed(w, h, &m) };
@@ -700,39 +664,124 @@ pub(crate) fn item_layer_ex(
     Some(Layer::Region { image, x, y, opacity: op, blend: bl })
 }
 
-/// VixL: the picture of graphic clip `item` under its moving top effects `tail`
-/// ([`still_layers::moving_tail`]): its layers, groups and other effects composed at `want` of
-/// its canvas (`src_size`) with effects evaluated in `cx`, kept between frames
-/// ([`still_layers::base_key`]). None when cancelled.
-pub(crate) fn graphic_base(
-    item: &TrackItem,
-    tail: &[usize],
-    seq: &Sequence,
-    opts: RenderOptions,
-    src_size: (u32, u32),
-    want: f32,
-    cx: &effects::FxCtx,
-) -> Option<Arc<VideoFrame>> {
-    let size = (((src_size.0 as f32 * want).ceil() as usize).max(1), ((src_size.1 as f32 * want).ceil() as usize).max(1));
-    let key = still_layers::base_key(item, tail, seq, opts, src_size, size, (cx.px_scale, cx.mask_scale));
-    if let Some(hit) = key.and_then(still_layers::get_base) {
-        return Some(hit);
+/// How `item`'s effects are evaluated at `t` in full-resolution source pixels, away from its
+/// surroundings: what [`canvas::fold`] measures in, and the base of every other context.
+pub(crate) fn source_cx<'a>(project: &'a Project, seq: &Sequence, item: &'a TrackItem, t: Tick) -> effects::FxCtx<'a> {
+    effects::FxCtx {
+        t: item.effect_time_at(t),
+        px_scale: 1.0,
+        mask_scale: 1.0,
+        seconds: (t - item.start).seconds(),
+        timecode: "",
+        clip_name: &item.name,
+        project: Some(project),
+        env: None,
+        frame_rate: seq.settings.frame_rate.as_f64(),
+        working: seq.settings.color.working,
     }
-    let moving: Vec<*const filmcraft_project::EffectInstance> = tail.iter().filter_map(|i| item.effects.get(*i)).map(std::ptr::from_ref).collect();
-    let mut under = |img: &mut Image, e: &filmcraft_project::EffectInstance| {
-        if !filmcraft_media::cancel::cancelled() && !moving.contains(&std::ptr::from_ref(e)) {
-            mask::apply_effect(img, e, cx);
+}
+
+/// How many output pixels one source pixel covers when `placing` (source to sequence pixels) puts it
+/// on an output at `scale`: the reduced size worth decoding.
+pub(crate) fn wanted_scale(placing: &Affine, scale: f32) -> f32 {
+    let lin = placing.a.hypot(placing.b).max(placing.c.hypot(placing.d));
+    (lin * scale as f64).clamp(1.0 / 64.0, 1.0) as f32
+}
+
+/// `placing` (source to sequence pixels) from working pixels, `px_scale` of them to a source pixel,
+/// to the pixels of an output at `scale`.
+pub(crate) fn from_working(placing: &Affine, scale: f32, px_scale: f32) -> Affine {
+    Affine::scale(scale as f64, scale as f64).then_apply(placing).then_apply(&Affine::scale(1.0 / px_scale as f64, 1.0 / px_scale as f64))
+}
+
+/// Size of a graphic's canvas composed at `want` of its own size.
+pub(crate) fn graphic_size(src_size: (u32, u32), want: f32) -> (usize, usize) {
+    (((src_size.0 as f32 * want).ceil() as usize).max(1), ((src_size.1 as f32 * want).ceil() as usize).max(1))
+}
+
+/// VixL: the effects of a graphic that run on its composed picture rather than while it is
+/// composed: `tail`, the moving ones ([`still_layers::moving_tail`]), and those `fold` takes. When
+/// only its `over` ([`canvas::over_picture`]) holds a Transform, all of them, so that it can put
+/// the picture past the graphic's frame.
+pub(crate) fn above_base(item: &TrackItem, over: Vec<usize>, tail: Option<Vec<usize>>, fold: &canvas::Fold) -> Vec<usize> {
+    match tail {
+        Some(tail) => over.into_iter().filter(|i| tail.contains(i) || fold.effects.contains(i)).collect(),
+        None if over.iter().any(|i| item.effects.get(*i).is_some_and(|e| e.enabled && e.effect == "transform")) => over,
+        None => Vec::new(),
+    }
+}
+
+/// VixL: the picture of a graphic clip under some of its top effects.
+pub(crate) struct GraphicBase<'a> {
+    pub item: &'a TrackItem,
+    /// The effects left out: they run on the picture ([`above_base`]).
+    pub above: &'a [usize],
+    pub seq: &'a Sequence,
+    pub opts: RenderOptions,
+    pub src_size: (u32, u32),
+    /// The canvas is composed at this scale of `src_size`.
+    pub want: f32,
+    /// Everything under them looks the same on every frame, so the picture is kept between frames.
+    pub still: bool,
+}
+
+impl GraphicBase<'_> {
+    /// The picture as an image, and where it lies on the graphic's canvas. None when cancelled.
+    pub fn compose(&self, cx: &effects::FxCtx) -> Option<(Image, canvas::Area)> {
+        if !self.still {
+            return self.draw(cx);
         }
-    };
-    let composed = graphic_clip::render_graphic_stack(item, cx.t, src_size, &Affine::scale(want as f64, want as f64), size, &mut under);
-    if filmcraft_media::cancel::cancelled() {
-        return None;
+        let (f, area) = self.kept(cx)?;
+        Some((Image { w: f.width as usize, h: f.height as usize, px: f.to_linear_f32() }, area))
     }
-    let frame = Arc::new(VideoFrame::rgba_f32(composed.w as u32, composed.h as u32, composed.px));
-    if let Some(key) = key {
-        still_layers::put_base(key, &frame);
+
+    /// [`compose`](Self::compose) of a still picture as a frame kept between frames
+    /// ([`still_layers::base_key`]), the same one each time.
+    pub fn kept(&self, cx: &effects::FxCtx) -> Option<(Arc<VideoFrame>, canvas::Area)> {
+        let size = graphic_size(self.src_size, self.want);
+        let key = still_layers::base_key(self.item, self.above, self.seq, self.opts, self.src_size, size, (cx.px_scale, cx.mask_scale));
+        if let Some(hit) = key.and_then(still_layers::get_base) {
+            return Some(hit);
+        }
+        let (img, area) = self.draw(cx)?;
+        let frame = Arc::new(VideoFrame::rgba_f32(img.w as u32, img.h as u32, img.px));
+        if let Some(key) = key {
+            still_layers::put_base(key, &frame, area);
+        }
+        Some((frame, area))
     }
-    Some(frame)
+
+    fn draw(&self, cx: &effects::FxCtx) -> Option<(Image, canvas::Area)> {
+        let area = self.canvas(cx);
+        let above: Vec<*const filmcraft_project::EffectInstance> =
+            self.above.iter().filter_map(|i| self.item.effects.get(*i)).map(std::ptr::from_ref).collect();
+        let mut under = |img: &mut Image, e: &filmcraft_project::EffectInstance| {
+            if !filmcraft_media::cancel::cancelled() && !above.contains(&std::ptr::from_ref(e)) {
+                mask::masked(img, e, cx, (area.x, area.y), |img| effects::apply(img, e, cx));
+            }
+        };
+        let zoom = Affine::scale(self.want as f64, self.want as f64);
+        let m = Affine::translate(-(area.x as f64), -(area.y as f64)).then_apply(&zoom);
+        let img = graphic_clip::render_graphic_stack(self.item, cx.t, self.src_size, &m, (area.w, area.h), &mut under);
+        (!filmcraft_media::cancel::cancelled()).then_some((img, area))
+    }
+
+    /// Where the graphic is composed: its own frame, or all that its layers paint when they reach
+    /// past it and effects run on the picture (a Transform can bring that part into view), as long
+    /// as every effect composed with them works on any canvas.
+    fn canvas(&self, cx: &effects::FxCtx) -> canvas::Area {
+        let frame = canvas::Area::picture(graphic_size(self.src_size, self.want));
+        if self.above.is_empty() {
+            return frame;
+        }
+        let under = self.item.effects.iter().enumerate().filter(|(i, e)| {
+            e.enabled && !self.above.contains(i) && e.def().is_some_and(|d| !d.intrinsic) && !filmcraft_project::graphic_stack::is_graphic_part(e)
+        });
+        let Some(room) = under.map(|(_, e)| canvas::reach(e, cx)).sum::<Option<f64>>() else { return frame };
+        let Some([x0, y0, x1, y1]) = graphic_clip::painted_bounds(self.item, cx.t, self.src_size, self.want) else { return frame };
+        let all = canvas::Area::spanning([x0, y0, x1, y1], room);
+        all.filter(|a| !frame.holds(&a.rect()) && a.w.saturating_mul(a.h).saturating_mul(16) <= still_layers::MAX_IMAGE_BYTES).unwrap_or(frame)
+    }
 }
 
 /// The layer of a plain media frame (see [`item_layer_ex`]): only the part with alpha when the frame
@@ -870,7 +919,9 @@ pub fn render_clip(
     let seq = project.sequence(seq_id)?;
     let (_, item) = seq.find_item(clip)?;
     let tc = format_time(t, seq.settings.frame_rate, seq.settings.drop_frame, TimeDisplay::Timecode, seq.settings.sample_rate as i64);
-    item_layer(project, seq, item, t, opts, sources, &tc).map(|(img, _, _)| img)
+    let own = opacity_blend(item, item.effect_time_at(t)).0;
+    // (the opacity of its Transforms is an effect's, not the clip's own)
+    item_layer(project, seq, item, t, opts, sources, &tc).map(|(img, op, _)| if own > 0.0 { with_opacity(img, op / own) } else { img })
 }
 
 /// Frame Blending / Optical Flow on a speed-changed clip, or on media whose frame rate differs from
@@ -984,3 +1035,6 @@ mod region_tests;
 #[cfg(test)]
 #[path = "par_tests.rs"]
 mod par_tests;
+
+#[cfg(test)]
+mod transform_tests;

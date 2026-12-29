@@ -411,6 +411,56 @@ fn paint_mixed_gradient(input: MixedGradient<'_>) {
     }
 }
 
+/// Where a layer paints at most, in device pixels: its content box `lb` (layer space) placed by `m`
+/// with its strokes, background and shadow; and how far its shadow falls.
+fn painted_box(ap: &filmcraft_project::graphic::Appearance, text: Option<&Layout>, lb: [f32; 4], m: &Xform) -> ([f32; 4], (f32, f32)) {
+    let s = xform_scale(m).max(1e-6);
+    let stroke_out = ap
+        .strokes
+        .iter()
+        .flat_map(|stroke| std::iter::once(stroke.style).chain(stroke.runs.iter().copied()))
+        .filter(StrokeStyle::active)
+        .map(|stroke| {
+            if stroke.kind == 2 {
+                0.0
+            } else if stroke.kind == 1 {
+                stroke.width / 2.0
+            } else {
+                stroke.width
+            }
+        })
+        .fold(0.0f32, f32::max);
+    let overhang = text.map_or(0.0, |l| l.glyphs.iter().map(|g| g.size).fold(0.0f32, f32::max) * 0.35);
+    let mut bb = bbox_of(m, lb, overhang + stroke_out + 2.0 / s);
+    if let Some((_, pad, _)) = ap.background {
+        bb = union(bb, bbox_of(m, lb, pad + 1.0 / s));
+    }
+    let mut shadow_dev = (0.0f32, 0.0f32);
+    if let Some(sh) = &ap.shadow {
+        // the offset is in layer space, so it turns and scales with the layer
+        shadow_dev = (m[0] * sh.offset.0 + m[2] * sh.offset.1, m[1] * sh.offset.0 + m[3] * sh.offset.1);
+        let grow = (sh.size + sh.blur) * s + 2.0;
+        bb = union(bb, [bb[0] + shadow_dev.0 - grow, bb[1] + shadow_dev.1 - grow, bb[2] + shadow_dev.0 + grow, bb[3] + shadow_dev.1 + grow]);
+    }
+    (bb, shadow_dev)
+}
+
+/// VixL: the box the layers of a graphic clip paint within at `scale` of its canvas (whole pixels:
+/// left, top, right, bottom), which may start before the canvas and end past it. None when nothing
+/// shows.
+pub(crate) fn painted_bounds(item: &TrackItem, mt: Tick, canvas: (u32, u32), scale: f32) -> Option<[i64; 4]> {
+    let zoom = Affine::scale(scale as f64, scale as f64);
+    let boxes = item_layer_specs(item, mt, canvas).into_iter().filter(|(_, spec)| spec.enabled && spec.transform.opacity > 0.0).map(|(_, spec)| {
+        let text = match &spec.content {
+            LayerContent::Text(t) => Some(text_layout(t)),
+            LayerContent::Shape(_) => None,
+        };
+        painted_box(&spec.appearance, text.as_deref(), layer_local_bounds(&spec), &xform(&zoom.then_apply(&layer_matrix(&spec)))).0
+    });
+    let all = boxes.filter(|b| b.iter().all(|v| v.is_finite()) && b[0] <= b[2] && b[1] <= b[3]).reduce(union)?;
+    Some([all[0].floor() as i64, all[1].floor() as i64, all[2].ceil() as i64, all[3].ceil() as i64])
+}
+
 /// Rasterise one layer with layer→device transform `m`, clipped to a `cw`×`ch` canvas.
 pub fn raster_layer(spec: &LayerSpec, m: &Xform, cw: usize, ch: usize) -> Option<LayerRaster> {
     if !spec.enabled || spec.transform.opacity <= 0.0 {
@@ -436,33 +486,7 @@ pub fn raster_layer(spec: &LayerSpec, m: &Xform, cw: usize, ch: usize) -> Option
         LayerContent::Shape(sh) => Some(shape_path(sh).transformed(m)),
         _ => None,
     };
-    let stroke_out = ap
-        .strokes
-        .iter()
-        .flat_map(|stroke| std::iter::once(stroke.style).chain(stroke.runs.iter().copied()))
-        .filter(StrokeStyle::active)
-        .map(|stroke| {
-            if stroke.kind == 2 {
-                0.0
-            } else if stroke.kind == 1 {
-                stroke.width / 2.0
-            } else {
-                stroke.width
-            }
-        })
-        .fold(0.0f32, f32::max);
-    let overhang = text.as_ref().map_or(0.0, |l| l.glyphs.iter().map(|g| g.size).fold(0.0f32, f32::max) * 0.35);
-    let mut bb = bbox_of(m, lb, overhang + stroke_out + 2.0 / s);
-    if let Some((_, pad, _)) = ap.background {
-        bb = union(bb, bbox_of(m, lb, pad + 1.0 / s));
-    }
-    let mut shadow_dev = (0.0f32, 0.0f32);
-    if let Some(sh) = &ap.shadow {
-        // the offset is in layer space, so it turns and scales with the layer
-        shadow_dev = (m[0] * sh.offset.0 + m[2] * sh.offset.1, m[1] * sh.offset.0 + m[3] * sh.offset.1);
-        let grow = (sh.size + sh.blur) * s + 2.0;
-        bb = union(bb, [bb[0] + shadow_dev.0 - grow, bb[1] + shadow_dev.1 - grow, bb[2] + shadow_dev.0 + grow, bb[3] + shadow_dev.1 + grow]);
-    }
+    let (bb, shadow_dev) = painted_box(ap, text.as_deref(), lb, m);
     // clip to the canvas, keeping enough margin for blur to read content just outside it
     let margin = ap.shadow.as_ref().map_or(2.0, |sh| (sh.blur + sh.size) * s + shadow_dev.0.abs().max(shadow_dev.1.abs()) + 2.0);
     let x0 = bb[0].floor().max(-margin) as i32;

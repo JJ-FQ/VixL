@@ -16,7 +16,7 @@ use super::*;
 use filmcraft_geom::{Affine, Vec2};
 use filmcraft_project::{EffectInstance, ParamValue, find_effect};
 use filmcraft_render::effects::FxCtx;
-use filmcraft_render::gpufx::FxOp;
+use filmcraft_render::gpufx::{FxOp, Resample};
 use filmcraft_render::plan::{LayerFx, execute_cpu};
 use filmcraft_time::Tick;
 
@@ -599,6 +599,71 @@ fn transform_motion_blur_matches_the_cpu() {
     }
 }
 
+/// A Transform that puts a `from`-sized image on a canvas of `to`: the mean of `samples`.
+fn onto(samples: &[Affine], to: (u32, u32), opacity: f32) -> FxOp {
+    let one = |m: &Affine| Resample { inv: m.inverse(), rect: [0, to.0, 0, to.1], opacity, size: to };
+    match samples {
+        [m] => FxOp::Resample(one(m)),
+        _ => FxOp::MotionResample(samples.iter().map(one).collect()),
+    }
+}
+
+/// VixL: a Transform may put the picture on a canvas of another size than its working image, larger
+/// or smaller, sharp or blurred by its movement; what follows it works on that canvas.
+#[test]
+fn a_canvas_of_another_size_matches_the_cpu() {
+    let Some((dev, q)) = device() else {
+        eprintln!("no GPU adapter; skipping");
+        return;
+    };
+    let mut c = GpuCompositor::new(&dev, &q);
+    let (w, h) = (64u32, 40u32);
+    let px = picture(w, h);
+    let frame = VideoFrame::rgba_f32(w, h, px.clone());
+    let turned = |x: f64, deg: f64| Affine::motion(Vec2::new(x, 50.0), Vec2::new(1.4, 1.4), deg, Vec2::new(32.0, 20.0));
+    let moving = [turned(40.0, 0.0), turned(60.0, 8.0), turned(80.0, 16.0)];
+    let back = Affine::translate(-20.0, -10.0);
+    let wide = |id: &str, params: &[(&str, ParamValue)]| FxOp::eval(&effect(id, params), &cx(Tick::ZERO, 1.0), 128, 96).expect("GPU op");
+    let blur = || wide("gaussian_blur", &[("blurriness", fl(6.0))]);
+    let sharp = || wide("unsharp_mask", &[("amount", fl(200.0)), ("radius", fl(4.0))]);
+    for (what, ops, size) in [
+        ("larger", vec![onto(&moving[1..2], (128, 96), 1.0)], (128, 96)),
+        ("larger, blurred by its movement", vec![onto(&moving, (128, 96), 0.8)], (128, 96)),
+        ("smaller", vec![onto(&[back], (30, 25), 1.0)], (30, 25)),
+        ("as wide as it was high", vec![onto(&[Affine::translate(0.0, 24.0)], (40, 64), 1.0), FxOp::BlackWhite], (40, 64)),
+        ("effects after", vec![FxOp::BlackWhite, onto(&moving, (128, 96), 1.0), blur(), sharp()], (128, 96)),
+        ("there and back", vec![onto(&moving, (128, 96), 1.0), sharp(), onto(&[back], (w, h), 1.0), FxOp::BlackWhite], (w, h)),
+        ("one after another", vec![onto(&moving, (128, 96), 1.0), onto(&moving, (100, 90), 1.0), onto(&moving, (128, 96), 1.0)], (128, 96)),
+    ] {
+        let fx = LayerFx { size: (w, h), decimation: 1, turns: 0, ops };
+        assert!(fx.ops.iter().all(FxOp::gpu_ok) && fx.result_size() == size, "{what}");
+        let mut cpu = filmcraft_render::Image { w: w as usize, h: h as usize, px: px.clone() };
+        for op in &fx.ops {
+            op.apply(&mut cpu);
+        }
+        let (gw, gh, gpu) = c.effect_image(&frame, &fx).expect("effect image");
+        assert_eq!((gw as usize, gh as usize), (cpu.w, cpu.h), "{what}");
+        let (worst, flips) = compare(&cpu.px, &gpu);
+        assert!(worst < EXACT * 2.0 && flips == 0.0, "{what}: {worst}, {flips}");
+    }
+    // composited, the layer is as large as its effects leave it; without a stage too
+    let fx = LayerFx { size: (w, h), decimation: 1, turns: 0, ops: vec![onto(&moving, (128, 96), 1.0), blur()] };
+    let layer = PlanLayer { fx: Some(Arc::new(fx)), ..PlanLayer::new(Arc::new(frame), Affine::translate(20.0, 12.0), 0.8, Blend::Normal) };
+    assert_eq!(layer.size(), (128, 96));
+    let plan = FramePlan::Layers { width: 160, height: 120, layers: vec![PlanLayer::new(yuv_frame(160, 120), Affine::IDENTITY, 1.0, Blend::Normal), layer] };
+    let cpu = execute_cpu(&plan).over_black_rgba8();
+    for stage in [true, false] {
+        let mut c = GpuCompositor::new(&dev, &q);
+        if !stage {
+            c.fx = None;
+        }
+        c.composite(&plan);
+        let (_, _, gpu) = c.read_output().expect("readback");
+        let (p99, mean, _) = stats8(&cpu, &gpu, &interior(&plan));
+        assert!(p99 <= 6 && mean < 1.5, "stage {stage}: p99 {p99}, mean {mean}");
+    }
+}
+
 /// Hostile values: non-finite parameters stay on the CPU (`gpu_ok` is false), huge radii and
 /// sizes are capped as on the CPU and run in bounded time on the GPU.
 #[test]
@@ -668,6 +733,9 @@ fn hostile_parameters_are_bounded() {
     assert_eq!(gpu.len(), w * h * 4);
     // a working image larger than any texture is refused, not attempted
     assert!(c.effect_image(&frame, &LayerFx { size: (1 << 20, 4), decimation: 1, turns: 0, ops: vec![FxOp::BlackWhite] }).is_none());
+    // nor is a canvas a Transform makes of such a size
+    let huge = onto(&[Affine::IDENTITY], (1 << 20, 4), 1.0);
+    assert!(c.effect_image(&frame, &LayerFx { size: (w as u32, h as u32), decimation: 1, turns: 0, ops: vec![huge] }).is_none());
     // and the refusal ends its frame: the next frame, which uses no effect, releases the working
     // images the first one pooled
     c.composite(&FramePlan::Layers { width: w, height: h, layers: vec![PlanLayer::new(Arc::new(frame), Affine::IDENTITY, 1.0, Blend::Normal)] });

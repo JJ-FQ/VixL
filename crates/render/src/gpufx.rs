@@ -27,6 +27,9 @@ pub struct Resample {
     pub rect: [u32; 4],
     /// Alpha scale applied afterwards (Transform's Opacity; 1 = none).
     pub opacity: f32,
+    /// VixL: size of the result: the working image's own, or that of the canvas a Transform puts
+    /// the picture on (`crate::canvas`).
+    pub size: (u32, u32),
 }
 
 /// One evaluated effect.
@@ -277,23 +280,25 @@ fn resample_ok(r: &Resample) -> bool {
 /// `img` resampled by `r` (the CPU reference of [`FxOp::Resample`]).
 fn resampled(img: &Image, r: &Resample) -> Image {
     let mut out = match (&r.inv, r.rect[0]) {
-        (Some(m), u32::MAX) => img.transformed(img.w, img.h, m), // mip path (CPU only)
-        (Some(inv), _) => resample_cpu(img, inv, r.rect),
-        (None, _) => Image::new(img.w, img.h),
+        (Some(m), u32::MAX) => img.transformed(r.size.0 as usize, r.size.1 as usize, m), // mip path (CPU only)
+        (Some(inv), _) => resample_cpu(img, inv, r),
+        (None, _) => Image::new(r.size.0 as usize, r.size.1 as usize),
     };
     out.scale_alpha(r.opacity);
     out
 }
 
-/// `Image::transformed` without the mip path: the destination rectangle it writes and the inverse.
-fn resample(w: usize, h: usize, m: &Affine, opacity: f32) -> Resample {
-    let Some(inv) = m.inverse() else { return Resample { inv: None, rect: [0; 4], opacity } };
-    let b = m.bounds(&filmcraft_geom::Rect::new(0.0, 0.0, w as f64, h as f64));
+/// `Image::transformed` of a `from`-sized image into a `to`-sized one without the mip path: the
+/// destination rectangle it writes and the inverse.
+fn resample(from: (usize, usize), to: (usize, usize), m: &Affine, opacity: f32) -> Resample {
+    let ((w, h), size) = (to, (to.0 as u32, to.1 as u32));
+    let Some(inv) = m.inverse() else { return Resample { inv: None, rect: [0; 4], opacity, size } };
+    let b = m.bounds(&filmcraft_geom::Rect::new(0.0, 0.0, from.0 as f64, from.1 as f64));
     let y0 = (b.y.floor().max(0.0) as usize).min(h);
     let y1 = (b.bottom().ceil().max(0.0) as usize).min(h);
     let x0 = (b.x.floor().max(0.0) as usize).min(w);
     let x1 = (b.right().ceil().max(0.0) as usize).min(w);
-    Resample { inv: Some(inv), rect: [x0 as u32, x1 as u32, y0.min(y1) as u32, y1 as u32], opacity }
+    Resample { inv: Some(inv), rect: [x0 as u32, x1 as u32, y0.min(y1) as u32, y1 as u32], opacity, size }
 }
 
 /// Whether `Image::transformed` would take its mip (downsample) path for `m` on a `w`×`h` image.
@@ -307,6 +312,34 @@ fn minifies(m: &Affine, w: usize, h: usize) -> bool {
 }
 
 impl FxOp {
+    /// VixL: a `from`-sized image placed on a canvas `to` large, as the mean of its time samples (a
+    /// map and an opacity each; one: just placed). None when a sample of several zooms out by half
+    /// or more, which needs the CPU's mip path (`crate::vfx::place_samples`).
+    pub(crate) fn place(samples: &[(Affine, f32)], from: (usize, usize), to: (usize, usize)) -> Option<FxOp> {
+        if let [(m, op)] = samples {
+            if minifies(m, from.0, from.1) {
+                // the CPU's mip path (`Image::transformed` with the forward map; `rect` u32::MAX
+                // marks it as not GPU-reproducible)
+                return Some(FxOp::Resample(Resample { inv: Some(*m), rect: [u32::MAX; 4], opacity: *op, size: (to.0 as u32, to.1 as u32) }));
+            }
+            return Some(FxOp::Resample(resample(from, to, m, *op)));
+        }
+        if samples.iter().any(|(m, _)| minifies(m, from.0, from.1)) {
+            return None;
+        }
+        Some(FxOp::MotionResample(samples.iter().map(|(m, op)| resample(from, to, m, *op)).collect()))
+    }
+
+    /// VixL: the size of the image this op leaves, given a `size` one: only placing a picture
+    /// ([`place`](Self::place)) changes it.
+    pub fn size_after(&self, size: (u32, u32)) -> (u32, u32) {
+        match self {
+            FxOp::Resample(r) => r.size,
+            FxOp::MotionResample(v) => v.first().map_or(size, |r| r.size),
+            _ => size,
+        }
+    }
+
     /// A Three-Way Color Corrector with neutral controls (and any other op: false): it leaves the
     /// image untouched, HDR values included.
     pub fn is_identity_three_way(&self) -> bool {
@@ -479,9 +512,9 @@ impl FxOp {
                         .then_apply(&Affine::translate(-(l as f64) * fw, -(t as f64) * fh));
                     if minifies(&m, w, h) {
                         // negative crops zoom out: the CPU's mip path (see `transform`)
-                        return Some(FxOp::Resample(Resample { inv: Some(m), rect: [u32::MAX; 4], opacity: 1.0 }));
+                        return Some(FxOp::Resample(Resample { inv: Some(m), rect: [u32::MAX; 4], opacity: 1.0, size: (w as u32, h as u32) }));
                     }
-                    FxOp::Resample(resample(w, h, &m, 1.0))
+                    FxOp::Resample(resample((w, h), (w, h), &m, 1.0))
                 } else {
                     FxOp::crop_rect(w, h, l, t, r, bt, f(e, "feather", cx) * cx.px_scale)
                 }
@@ -494,19 +527,7 @@ impl FxOp {
                 // VixL: with its own shutter angle, the mean of the picture placed at each time
                 // sample (`vfx::distort::transform_fx`); one placement when nothing moves within
                 // the shutter. A sample that zooms out by half or more needs the CPU's mip path.
-                let samples = crate::vfx::transform_samples(e, cx, w, h);
-                if let [(m, op)] = samples.as_slice() {
-                    if minifies(m, w, h) {
-                        // the CPU's mip path (`Image::transformed` with the forward map; `rect`
-                        // u32::MAX marks it): CPU only
-                        return Some(FxOp::Resample(Resample { inv: Some(*m), rect: [u32::MAX; 4], opacity: *op }));
-                    }
-                    FxOp::Resample(resample(w, h, m, *op))
-                } else if samples.iter().any(|(m, _)| minifies(m, w, h)) {
-                    return None;
-                } else {
-                    FxOp::MotionResample(samples.iter().map(|(m, op)| resample(w, h, m, *op)).collect())
-                }
+                return FxOp::place(&crate::vfx::transform_samples(e, cx, w, h), (w, h), (w, h));
             }
             "horizontal_flip" => FxOp::HFlip,
             "vertical_flip" => FxOp::VFlip,
@@ -912,9 +933,7 @@ impl FxOp {
                 *img = resampled(img, r);
             }
             FxOp::MotionResample(v) => {
-                let parts: Vec<Image> = v.par_iter().map(|r| resampled(img, r)).collect();
-                let inv = 1.0 / parts.len().max(1) as f32;
-                img.px.par_iter_mut().enumerate().for_each(|(i, x)| *x = parts.iter().map(|p| p.px[i]).sum::<f32>() * inv);
+                *img = mean(v.len(), |k| v.get(k).map_or_else(|| Image::new(img.w, img.h), |r| resampled(img, r)));
             }
             FxOp::HFlip => {
                 let w = img.w;
@@ -1203,10 +1222,14 @@ pub(crate) fn limit(v: [f32; 3], max: f32, comp: f32, axis: u32) -> [f32; 3] {
 }
 
 /// The body of `Image::transformed` (no mip path) for a precomputed inverse and rectangle.
-fn resample_cpu(src: &Image, inv: &Affine, rect: [u32; 4]) -> Image {
-    let (w, h) = (src.w, src.h);
+fn resample_cpu(src: &Image, inv: &Affine, r: &Resample) -> Image {
+    let (sw, sh) = (src.w as f64, src.h as f64);
+    let (w, h) = (r.size.0 as usize, r.size.1 as usize);
     let mut out = Image::new(w, h);
-    let [x0, x1, y0, y1] = rect.map(|v| v as usize);
+    if out.w != w || w == 0 {
+        return out;
+    }
+    let [x0, x1, y0, y1] = r.rect.map(|v| v as usize);
     let (x1, y1) = (x1.min(w), y1.min(h));
     let (x0, y0) = (x0.min(x1), y0.min(y1));
     let axis_aligned = inv.b == 0.0 && inv.c == 0.0;
@@ -1216,13 +1239,26 @@ fn resample_cpu(src: &Image, inv: &Affine, rect: [u32; 4]) -> Image {
             let px = x as f64 + 0.5;
             let (u, v) =
                 if axis_aligned { (inv.a * px + inv.e, inv.d * py + inv.f) } else { (inv.a * px + inv.c * py + inv.e, inv.b * px + inv.d * py + inv.f) };
-            if u < -1.0 || v < -1.0 || u > w as f64 + 1.0 || v > h as f64 + 1.0 {
+            if u < -1.0 || v < -1.0 || u > sw + 1.0 || v > sh + 1.0 {
                 continue;
             }
             row[x * 4..x * 4 + 4].copy_from_slice(&src.sample_bilinear(u as f32, v as f32));
         }
     });
     out
+}
+
+/// VixL: the mean of `n` pictures of one size (the time samples of a motion blur), added up one
+/// after the other so that only two are held at once.
+pub(crate) fn mean(n: usize, part: impl Fn(usize) -> Image) -> Image {
+    let mut sum = part(0);
+    for k in 1..n {
+        let next = part(k);
+        sum.px.par_iter_mut().zip(next.px.par_iter()).for_each(|(a, b)| *a += b);
+    }
+    let share = 1.0 / n.max(1) as f32;
+    sum.px.par_iter_mut().for_each(|v| *v *= share);
+    sum
 }
 
 #[cfg(test)]
