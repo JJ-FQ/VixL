@@ -123,7 +123,7 @@ impl Display {
             let instance = eframe::wgpu::Instance::new(eframe::wgpu::InstanceDescriptor::new_without_display_handle().with_env());
             let adapter = pollster::block_on(instance.request_adapter(&eframe::wgpu::RequestAdapterOptions::default())).ok();
             adapter.and_then(|a| pollster::block_on(a.request_device(&eframe::wgpu::DeviceDescriptor::default())).ok()).map(|(d, q)| {
-                let c = filmcraft_gpu::GpuCompositor::new(&d, &q);
+                let c = filmcraft_gpu::GpuCompositor::for_preview(&d, &q);
                 (c, d)
             })
         } else {
@@ -612,6 +612,75 @@ struct Args {
     workers: usize,
     json: Option<String>,
     repeat: usize,
+    /// Only measure what planning a frame costs ([`plan_costs`]).
+    plan: bool,
+}
+
+/// VixL: what a frame costs the frame workers and the upload when a graphics card draws it, without
+/// one: plans 24 frames spread over the scenario for a device that runs every step, each twice (the
+/// source frames of the second are decoded), and prints for the second the median and the slowest
+/// time to plan it and to convert its texels, how many plan as one picture drawn on the CPU, how
+/// many effect passes the rest leave to the card, and the median MB of new pictures to upload.
+fn plan_costs(s: &Session, seq: ItemId, name: &str, res: &str, scale: f32) {
+    use filmcraft_render::plan::{DeviceCaps, FramePlan, PlanLayer, PlanStep, plan_frame};
+    let provider = s.media.provider(s.project.clone(), s.services.clone());
+    let opts = filmcraft_render::RenderOptions { scale, captions: true, ..Default::default() };
+    let rate = s.project.sequence(seq).expect("seq").settings.frame_rate;
+    let mut seen = std::collections::HashSet::new();
+    let (mut plans, mut converts, mut uploads, mut on_cpu, mut ops) = (Vec::new(), Vec::new(), Vec::new(), 0, Vec::new());
+    for i in 0..24 {
+        let t = rate.tick_of(i * 23 + 5);
+        plan_frame(&s.project, seq, t, opts, DeviceCaps::ALL, &provider);
+        let t0 = Instant::now();
+        let plan = plan_frame(&s.project, seq, t, opts, DeviceCaps::ALL, &provider);
+        plans.push(t0.elapsed().as_secs_f64() * 1e3);
+        let t0 = Instant::now();
+        std::hint::black_box(filmcraft_gpu::prepare_with(&plan, true));
+        converts.push(t0.elapsed().as_secs_f64() * 1e3);
+        let (mut new, mut passes) = (0usize, 0usize);
+        let mut layer = |l: &PlanLayer| {
+            passes += l.fx.as_ref().map_or(0, |f| f.ops.len());
+            let (id, bytes) = match &l.frame.data {
+                filmcraft_frame::PixelData::RgbaF32(d) => (d.as_ptr() as usize, d.len() * 2),
+                filmcraft_frame::PixelData::Rgba8(d) => (d.as_ptr() as usize, d.len()),
+                filmcraft_frame::PixelData::Yuv8 { planes, .. } => (planes[0].as_ptr() as usize, planes.iter().map(|p| p.len()).sum()),
+                filmcraft_frame::PixelData::Yuv16 { planes, .. } => (planes[0].as_ptr() as usize, planes.iter().map(|p| p.len() * 2).sum()),
+            };
+            if seen.insert((id, l.frame.width, l.frame.height)) {
+                new += bytes;
+            }
+        };
+        match &plan {
+            FramePlan::Image(img) => {
+                on_cpu += 1;
+                new += img.px.len() * 2;
+            }
+            FramePlan::Layers { layers, .. } => layers.iter().for_each(&mut layer),
+            FramePlan::Composite { steps, .. } => {
+                let mut adjust = 0;
+                for step in steps {
+                    match step {
+                        PlanStep::Layers(l) => l.iter().for_each(&mut layer),
+                        PlanStep::Transition { inputs, .. } => inputs.iter().flatten().for_each(&mut layer),
+                        PlanStep::Adjust { ops, .. } => adjust += ops.len(),
+                    }
+                }
+                passes += adjust;
+            }
+        }
+        uploads.push(new as f64 / 1e6);
+        ops.push(passes as f64);
+    }
+    println!(
+        "{:<26} plan {:>7.1} ms (max {:>7.1})  convert {:>6.1} ms (max {:>6.1})  upload {:>6.1} MB  drawn on the CPU {on_cpu:>2}/24  effects on the card {:>2.0}",
+        format!("{name} {res}"),
+        pct(&plans, 0.5),
+        pct(&plans, 1.0),
+        pct(&converts, 0.5),
+        pct(&converts, 1.0),
+        pct(&uploads, 0.5),
+        pct(&ops, 0.5)
+    );
 }
 
 fn parse_args() -> Args {
@@ -624,6 +693,7 @@ fn parse_args() -> Args {
         workers: FrameServer::default_workers(),
         json: None,
         repeat: 1,
+        plan: false,
     };
     let mut it = std::env::args().skip(1);
     while let Some(x) = it.next() {
@@ -645,6 +715,7 @@ fn parse_args() -> Args {
             }
             "--cpu" => a.gpu = false,
             "--gpu" => a.gpu = true,
+            "--plan" => a.plan = true,
             "--seconds" => a.seconds = it.next().and_then(|v| v.parse().ok()).unwrap_or(8.0),
             "--refresh" => a.refresh = it.next().and_then(|v| v.parse().ok()).unwrap_or(60.0),
             "--workers" => a.workers = it.next().and_then(|v| v.parse().ok()).unwrap_or(a.workers),
@@ -652,7 +723,7 @@ fn parse_args() -> Args {
             "--json" => a.json = it.next(),
             "--help" | "-h" => {
                 println!(
-                    "bench_playback [--scenario h264-1080,stack3,stack3-blend,stack3-fx,h264-2160,hevc-2160,vp9-2160,av1-2160,demo,after-preview,seek-storm,vixl-1440,vixl-shorts,vixl-ffa,vixl-ffa-shorts] [--res full,half,quarter,eighth,sixteenth] [--cpu|--gpu] [--seconds 8] [--refresh 60] [--workers N] [--repeat N] [--json out.json]"
+                    "bench_playback [--scenario h264-1080,stack3,stack3-blend,stack3-fx,h264-2160,hevc-2160,vp9-2160,av1-2160,demo,after-preview,seek-storm,vixl-1440,vixl-shorts,vixl-ffa,vixl-ffa-shorts,vixl-glow,vixl-stack] [--res full,half,quarter,eighth,sixteenth] [--cpu|--gpu|--plan] [--seconds 8] [--refresh 60] [--workers N] [--repeat N] [--json out.json]"
                 );
                 std::process::exit(0);
             }
@@ -900,6 +971,108 @@ fn ffa_sequence(s: &mut Session, shorts: bool) -> Option<ItemId> {
     Some(seq)
 }
 
+/// VixL: titles under stacked effects at 60 fps, over game footage with Lumetri Color. `vixl-glow`
+/// (2560 × 1440): three titles, each with its own glow (VR Glow pulsing by keyframes, Wonder Glow,
+/// Alpha Glow with a drop shadow), and an adjustment layer on top with a VR Glow keyed on and off.
+/// `vixl-stack` (the same frame): titles with a gradient, bevel, glow and shadow, two of them
+/// moving; RGB Split, a shake and grain on the footage; an adjustment layer at 70 % with a glow, a
+/// vignette and a grade.
+fn stacked_sequence(s: &mut Session, glow: bool) -> Option<ItemId> {
+    let game = import(s, &fixture("g1440p60.mp4")?);
+    let rate = FrameRate::FPS_60;
+    let (w, h) = (2560u32, 1440u32);
+    let (wf, hf) = (w as f64, h as f64);
+    let grade: (&str, &[(&str, f64)]) = ("lumetri", &[("temperature", 18.0), ("contrast", 22.0), ("saturation", 115.0)]);
+    let footage: &[(&str, &[(&str, f64)])] =
+        if glow { &[grade] } else { &[grade, ("rgb_split", &[("amount", 6.0)]), ("camera_shake", &[("amount", 12.0)]), ("noise", &[("amount", 8.0)])] };
+    let seq = s
+        .edit("stacked bench", |p, st| {
+            let settings = SequenceSettings { width: w, height: h, frame_rate: rate, ..SequenceSettings::default() };
+            let seq = p.new_sequence("Stacked bench", settings, 5, 1, None);
+            vixl_clip(p, seq, 0, game, (0.0, 0.0, 10.0), 100.0, None, footage);
+            st.active_sequence = Some(seq);
+            st.open_sequences = vec![seq];
+            st.playheads.insert(seq, Tick::ZERO);
+            Ok(seq)
+        })
+        .ok()?;
+    let adj = ItemId(s.execute("file.newAdjustmentLayer", json!({"seconds": 10})).ok()?["item"].as_u64()?);
+    let mut titles = Vec::new();
+    for (i, (text, size, y)) in [("ELIMINATED", 200.0, 0.25), ("+100", 160.0, 0.5), ("3 KILLS IN 4 SECONDS", 90.0, 0.82)].into_iter().enumerate() {
+        let r = s
+            .execute("graphics.newText", json!({"text": text, "size": size, "track": i + 1, "time": 0, "seconds": 10, "position": [wf * 0.5, hf * y]}))
+            .ok()?;
+        titles.push(filmcraft_project::ClipId(r["clip"].as_u64()?));
+    }
+    let fx = |id: &str, params: &[(&str, f64)], keyed: &[(&str, &[(f64, f64)])]| {
+        let mut e = find_effect(id).unwrap_or_else(|| panic!("effect {id}")).instance();
+        resolve_auto_points(&mut e, (w, h), (w, h));
+        for (name, v) in params {
+            if let Some(x) = e.params.get_mut(*name) {
+                x.value = ParamValue::Float(*v);
+            }
+        }
+        for (name, keys) in keyed {
+            if let Some(x) = e.params.get_mut(*name) {
+                for (at, v) in *keys {
+                    x.put_keyframe(Tick::from_seconds_f64(*at), ParamValue::Float(*v));
+                }
+            }
+        }
+        e
+    };
+    let pulse: &[(f64, f64)] = &[(0.0, 0.6), (1.0, 1.6), (2.0, 0.6), (3.0, 1.6), (4.0, 0.6), (5.0, 1.6), (6.0, 0.6), (7.0, 1.6), (8.0, 0.6), (10.0, 1.6)];
+    let turn: &[(f64, f64)] = &[(0.0, -4.0), (5.0, 4.0), (10.0, -4.0)];
+    let stacks: [Vec<filmcraft_project::EffectInstance>; 3] = if glow {
+        [
+            vec![fx("vr_glow", &[("threshold", 40.0)], &[("brightness", pulse)])],
+            vec![fx("wonder_glow", &[("threshold", 30.0)], &[])],
+            vec![fx("alpha_glow", &[("glow", 25.0)], &[]), fx("drop_shadow", &[], &[])],
+        ]
+    } else {
+        [
+            vec![
+                fx("four_color_gradient", &[], &[]),
+                fx("bevel_alpha", &[], &[]),
+                fx("vr_glow", &[("threshold", 40.0)], &[("brightness", pulse)]),
+                fx("drop_shadow", &[], &[]),
+            ],
+            vec![
+                fx("four_color_gradient", &[], &[]),
+                fx("alpha_glow", &[("glow", 25.0)], &[]),
+                fx("drop_shadow", &[], &[]),
+                fx("transform", &[], &[("rotation", turn)]),
+            ],
+            vec![fx("stroke", &[], &[]), fx("wonder_glow", &[("threshold", 30.0)], &[]), fx("drop_shadow", &[], &[])],
+        ]
+    };
+    s.edit("stacked bench layers", |p, _| {
+        let mut top = p
+            .make_track_item(adj, TrackKind::Video, Tick::ZERO, TimeRange::new(Tick::ZERO, rate.snap(Tick::from_seconds_f64(10.0))), rate)
+            .expect("adjustment");
+        if glow {
+            top.effects.push(fx("vr_glow", &[("threshold", 60.0)], &[("brightness", &[(0.0, 0.0), (1.0, 1.0), (8.0, 1.0), (10.0, 0.0)])]));
+        } else {
+            for e in [fx("vr_glow", &[("threshold", 70.0)], &[]), fx("vignette", &[], &[]), fx("lumetri", &[("contrast", 12.0)], &[])] {
+                top.effects.push(e);
+            }
+            if let Some(o) = top.effect_mut("opacity").and_then(|o| o.params.get_mut("opacity")) {
+                o.value = ParamValue::Float(70.0);
+            }
+        }
+        let q = p.sequence_mut(seq).expect("seq");
+        q.video_tracks[4].items.push(top);
+        for it in q.video_tracks.iter_mut().flat_map(|tr| &mut tr.items) {
+            if let Some(i) = titles.iter().position(|id| *id == it.id) {
+                it.effects.extend(stacks[i].iter().cloned());
+            }
+        }
+        Ok(())
+    })
+    .ok()?;
+    Some(seq)
+}
+
 /// Build the session for a scenario (None when its fixtures are unavailable).
 pub fn scenario_session(name: &str) -> Option<(Session, ItemId)> {
     let mut s = Session::default();
@@ -997,6 +1170,8 @@ pub fn scenario_session(name: &str) -> Option<(Session, ItemId)> {
         "vixl-shorts" => vixl_sequence(&mut s, true)?,
         "vixl-ffa" => ffa_sequence(&mut s, false)?,
         "vixl-ffa-shorts" => ffa_sequence(&mut s, true)?,
+        "vixl-glow" => stacked_sequence(&mut s, true)?,
+        "vixl-stack" => stacked_sequence(&mut s, false)?,
         _ => {
             eprintln!("unknown scenario {name}");
             return None;
@@ -1021,7 +1196,9 @@ pub fn cli_main() {
     println!(
         "lat = queue→ready per job, svc = worker time per job, cpu/j = worker thread CPU, src/j = source fetch (decode) wall, srcC/j = its thread CPU,\nui = present time on the UI thread (GPU upload+draw / texture conversion), cpu ms/f = process CPU per due frame, cores = CPU cores that rate needs at the sequence fps,\nseeks/dec = decoder restarts / samples decoded, waste = finished jobs for frames never due, canc = jobs cancelled while running (all times ms)\n"
     );
-    print_header();
+    if !args.plan {
+        print_header();
+    }
     let mut out = Vec::new();
     for name in &args.scenarios {
         for (res_name, scale) in &args.res {
@@ -1032,6 +1209,10 @@ pub fn cli_main() {
                 println!("{name}: skipped (fixtures unavailable: is ffmpeg installed?)");
                 continue;
             };
+            if args.plan {
+                plan_costs(&s, seq, name, res_name, *scale);
+                continue;
+            }
             let fps = s.project.sequence(seq).map(|q| q.settings.frame_rate.as_f64()).unwrap_or(24.0);
             for rep_i in 0..args.repeat {
                 // A fresh frame server per run so caches start cold, as after opening a project.

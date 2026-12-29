@@ -310,21 +310,27 @@ file ──► codecs (MP4/MOV, MKV, audio)        demux + decode, GOP-aware see
   Balance, Leave Color, Change to Color, Color Pass, Color Replace, Channel Mix, ASC CDL, Gamma
   Correction, Levels, Extract, Invert, Posterize, Alpha Adjust, Gaussian Blur and Directional Blur
   (and their legacy aliases), Camera Blur, Sharpen, Unsharp Mask, Crop, Edge Feather, Transform,
-  Horizontal / Vertical Flip, Mirror, Offset, Vignette and Video Limiter. When every enabled effect of a media clip is in
-  that set (unmasked, with finite parameters, and no Transform shrinking the picture below half
-  size, which the CPU pre-filters), the plan hands the GPU the clip's source with
+  Horizontal / Vertical Flip, Mirror, Offset, Vignette and Video Limiter; and (VixL, `render::look`)
+  Alpha, Echo, Edge, Wonder and VR Glow, Drop Shadow, Bevel Alpha, VR and Channel Blur, 4-Color Gradient, Ramp,
+  Gradient, RGB Split, Camera Shake, Wiggle, Noise, Strobe, Circle, Grid, Color Key, Luma Key, Emboss,
+  Find Edges, Replicate, Mosaic, Linear Wipe, Rounded Crop, Magnify, Twirl, Wave Warp, Lens
+  Distortion, Spherize, Corner Pin, Basic 3D and 3D Rotate. When every enabled effect of a media clip
+  is in that set (with finite parameters), the plan hands the GPU the clip's source with
   the effects' parameters evaluated at that time: the source is drawn into an `Rgba32Float`
+  (`Rgba16Float` for a monitor, half the memory traffic: `GpuCompositor::for_preview`)
   working image at the size the CPU decodes it, each effect runs as compute passes with the CPU
   reference's math (effects, then Motion, then Opacity / blend, as on the CPU), and the result is
-  placed like any layer. An adjustment layer that covers the whole frame at 100 % opacity in
-  Normal, unmasked and with only effects from that set, is a step of the plan: its effects run the
-  same way on the composite of the tracks below it, and the result replaces it before the tracks
-  above are drawn. The plan is made for the device that composites it (`plan::DeviceCaps`, part
+  placed like any layer. A title whose picture changes goes the same way: its layers are composed on
+  the CPU (once, while only effects over all of them move), on the part of its frame that they cover,
+  and the effects run on the GPU. Masks of effects and of Opacity are rasterised on the CPU, kept
+  (`render::mask::Cover`) and mixed in by the GPU. An adjustment layer
+  with only effects from that set is a step of the plan: its effects run the
+  same way on the composite of the tracks below it, and the result replaces it, as far as its opacity,
+  masks and frame let it through, or is blended over it, before the tracks above are drawn. The plan is made for the device that composites it (`plan::DeviceCaps`, part
   of the monitor's frame key and of the export's renderer pool): on one without an effect stage,
   or for a frame larger than its textures, the adjustment layer sends the frame to the CPU
   renderer on the thread that plans it, not on the UI thread or inside a renderer. Other standard
-  effects, effect and opacity masks, the other adjustment layers,
-  nested sequences (except a plain one, whose own layers go into the plan: same frame size and
+  effects, adjustment layers with one of them, nested sequences (except a plain one, whose own layers go into the plan: same frame size and
   colour settings as its parent, nothing on the clip that changes the picture, every layer inside
   blended normally) and non-dissolve transitions are rendered on the CPU for that layer or frame
   and handed to the GPU as an image (a layer image keeps its clip's blend mode), so both paths
@@ -549,7 +555,8 @@ with different vertex counts hold). Feather, Opacity and Expansion are ordinary 
   (the effect only applies inside); Opacity masks scale the clip's layer before Motion, so they
   follow the clip's transform. Adjustment-layer masks are in sequence pixels.
 - **GPU.** `filmcraft-gpu::GpuMask` evaluates the same coverage and mix in WGSL (compute), tested
-  to agree with the CPU within 3·10⁻⁶. Layers with masks are CPU-rendered images in frame plans.
+  to agree with the CPU within 3·10⁻⁶. Frame plans carry the coverage the CPU evaluated
+  (`Cover`, kept while the mask holds still) and the effect stage mixes with it (`FxOp::Masked`).
 - **Editing.** `masks.*` commands (add / remove / set / moveVertex / translate / addVertex /
   removeVertex / toggleVertexSmooth / roundCorners / select / list; `masks.add` takes a
   `cornerRadius` for a rounded rectangle); keyframe commands take `"mask": n`. The

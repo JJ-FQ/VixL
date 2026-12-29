@@ -182,6 +182,37 @@ The title alone went from 89 to 0.1 ms a frame at Full (7.9 to 0.03 ms at 1/2); 
 drop shadow, still on the CPU, from 48.6 to 24.9 ms. The CPU reference render of the same frame
 (exports with GPU rendering off) went from 376 to 261 ms at Full.
 
+## Results (VixL: stacked effects on the GPU, before → after)
+
+Glows, shadows, gradients, RGB Split, shake, grain, keys and warps had no GPU version, so one of them
+on a clip rendered that clip on the CPU for every frame, and one on an adjustment layer (or an
+adjustment layer with an opacity, a blend mode or a mask) the whole frame. They now run in the GPU
+effect stage (`render::look`, `gpu::look.wgsl`): a blur of any radius as a line pass each way on a small
+picture (`render::soft_blur`), the light of several blurs put together in one pass. Masks and an
+adjustment layer's opacity and blend mode are steps there too, and a moving title is composed and
+processed only where its text and its light are (`canvas::Area::part`).
+
+Bench scenarios (`bench_playback --scenario vixl-glow,vixl-stack --plan`), 2560×1440 at 60 fps over
+game footage with Lumetri: `vixl-glow` has three titles, each with its glow, and a keyed VR Glow on an
+adjustment layer; `vixl-stack` three titles with gradient, bevel, glow and shadow, RGB Split, Camera
+Shake and Noise on the footage, and a glow, a vignette and a grade on an adjustment layer at 70 %. What
+a frame costs before the GPU draws it, pictures decoded, median of 24 frames, 4-core cloud container,
+2026-12-29:
+
+| Scenario, preview resolution | Plan | To upload | Frames drawn on the CPU |
+|---|---|---|---|
+| `vixl-glow`, Full | 1366 → 0.1 ms | 29.5 → 5.5 MB | 24 → 0 of 24 |
+| `vixl-glow`, 1/2 | 283 → 0.2 ms | 7.4 → 5.5 MB | 24 → 0 of 24 |
+| `vixl-stack`, Full | 2051 → 0.2 ms | 29.5 → 5.5 MB | 24 → 0 of 24 |
+| `vixl-stack`, 1/2 | 415 → 0.2 ms | 7.4 → 5.5 MB | 24 → 0 of 24 |
+
+(The upload that is left is the decoded footage.) The GPU's own time is not measured here: the container
+only has a software Vulkan device, which shares its four cores with everything else.
+
+Still on the CPU: Stroke, Long Shadow, Glint, Roughen Edges, Turbulent Displace, Volumetric Rays, Lens
+Flare, Light Leaks, Ultra Key, Clone, Median, the other VR effects, effects that read other frames or tracks, and
+a nested sequence with effects. On a title that holds still they are drawn once.
+
 ## Results (VixL: Transform motion blur on the GPU, moving titles, before → after)
 
 The `vixl-ffa` (2560×1440) and `vixl-ffa-shorts` (1080×1920) scenarios have the structure of a
