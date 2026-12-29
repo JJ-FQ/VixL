@@ -18,6 +18,7 @@ use filmcraft_project::{
     ClipId, EffectInstance, ItemId, ItemKind, Label, Mask, MaskMode, MaskPath, MediaClip, MediaRef, ParamValue, Project, SequenceSettings, TrackItem,
     TrackKind, Transition, TransitionId, find_effect,
 };
+use filmcraft_render::plan::PlanStep;
 use filmcraft_render::{RenderOptions, SourceMap, render_sequence};
 use filmcraft_testkit::golden::{Rgba8, Tolerance, assert_golden, diff};
 use filmcraft_time::{FrameRate, TICKS_PER_SECOND, Tick, TimeRange};
@@ -874,7 +875,8 @@ fn gpu_blend_modes_match_cpu_render() {
 }
 
 /// Inside a transition the CPU mixes the clips and composites the result Normal, ignoring their
-/// blend modes: the plan does the same (Screen clips cross-dissolving on V2 over V1).
+/// blend modes: the plan does the same (Screen clips cross-dissolving on V2 over V1), as a step that
+/// mixes the two clips on the GPU.
 #[test]
 fn gpu_transition_of_blended_clips_matches_cpu_render() {
     let Some((dev, q)) = device("gpu blend parity", false) else {
@@ -898,8 +900,10 @@ fn gpu_transition_of_blended_clips_matches_cpu_render() {
         filmcraft_render::plan::DeviceCaps::ALL,
         &s.sources,
     );
-    let filmcraft_render::plan::FramePlan::Layers { layers, .. } = &plan else { panic!("planned as a CPU image") };
-    assert!(layers.iter().all(|l| l.blend == filmcraft_render::Blend::Normal));
+    let filmcraft_render::plan::FramePlan::Composite { steps, .. } = &plan else { panic!("not planned as steps for the GPU") };
+    let [PlanStep::Layers(below), PlanStep::Transition { inputs: [from, to], .. }] = steps.as_slice() else { panic!("not V1 under one transition") };
+    assert_eq!((below.len(), from.len(), to.len()), (1, 1, 1));
+    assert!([below, from, to].into_iter().flatten().all(|l| l.blend == filmcraft_render::Blend::Normal));
     let mut c = filmcraft_gpu::GpuCompositor::new(&dev, &q);
     c.composite(&plan);
     let (gw, gh, mut px) = c.read_output().expect("GPU readback");
@@ -912,11 +916,11 @@ fn gpu_transition_of_blended_clips_matches_cpu_render() {
 /// Standard effect chains run on the GPU: every clip below plans as a GPU layer with its effects
 /// (no CPU-rendered image), including keyframed parameters, transformed clips, partial opacity
 /// and blend modes, and matches the CPU render with the GPU parity tolerance (p99 ≤ 6, mean < 1.5
-/// away from layer outlines) at three times. A clip with an effect the GPU stage lacks (Emboss)
+/// away from layer outlines) at three times. A clip with an effect the GPU stage lacks (Median)
 /// still falls back to a CPU layer image.
 #[test]
 fn gpu_effect_chains_match_cpu_render() {
-    let mut b = Builder::new(5);
+    let mut b = Builder::new(6);
     let (bg, dunes, aurora, bars, sunset) =
         (b.demo(DemoScene::OceanSunset), b.demo(DemoScene::Dunes), b.demo(DemoScene::Aurora), b.media(Generator::BarsAndTone), b.demo(DemoScene::OceanSunset));
     let v1 = b.place(0, bg, 0, 48);
@@ -950,6 +954,9 @@ fn gpu_effect_chains_match_cpu_render() {
     let v5 = b.place(4, sunset, 0, 48);
     b.fixed(v5, "motion", &[("scale", fl(25.0)), ("position", pt(60.0, 140.0))]);
     b.effect(v5, "emboss", &[]);
+    let v6 = b.place(5, sunset, 0, 48);
+    b.fixed(v6, "motion", &[("scale", fl(20.0)), ("position", pt(150.0, 155.0))]);
+    b.effect(v6, "median", &[]);
     let mut s = b.at(12);
     let plan = filmcraft_render::plan::plan_frame(
         &s.project,
@@ -960,12 +967,12 @@ fn gpu_effect_chains_match_cpu_render() {
         &s.sources,
     );
     let filmcraft_render::plan::FramePlan::Layers { layers, .. } = &plan else { panic!("planned as a CPU image") };
-    assert_eq!(layers.len(), 5);
-    for (i, l) in layers.iter().take(4).enumerate() {
+    assert_eq!(layers.len(), 6);
+    for (i, l) in layers.iter().take(5).enumerate() {
         let fx = l.fx.as_ref().unwrap_or_else(|| panic!("V{}: not a GPU effect layer", i + 1));
         assert!(!fx.ops.is_empty());
     }
-    assert!(layers[4].fx.is_none(), "Emboss is rendered on the CPU");
+    assert!(layers[5].fx.is_none(), "Median is rendered on the CPU");
     let Some((dev, q)) = device("gpu effect parity", true) else {
         return;
     };
@@ -993,7 +1000,7 @@ fn gpu_effect_chains_match_cpu_render() {
     let opts = RenderOptions { scale: 0.5, ..RenderOptions::default() };
     let plan = filmcraft_render::plan::plan_frame(&s.project, s.seq, RATE.tick_of(s.frame), opts, c.caps(), &s.sources);
     let filmcraft_render::plan::FramePlan::Layers { layers, .. } = &plan else { panic!("½: planned as a CPU image") };
-    assert!(layers.iter().take(4).all(|l| l.fx.is_some()));
+    assert!(layers.iter().take(5).all(|l| l.fx.is_some()));
     c.composite(&plan);
     let (gw, gh, mut px) = c.read_output().expect("GPU readback");
     px.as_chunks_mut::<4>().0.iter_mut().for_each(|p| p[3] = 255);
