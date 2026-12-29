@@ -5,8 +5,8 @@
 //! (so ½/¼ playback resolution renders the same look). Colour-grading math runs on display-encoded
 //! straight colour where artists expect it (contrast, levels, posterize), linear light elsewhere.
 
-use filmcraft_color::{GradeSpace, hsl_to_rgb, linear_to_srgb, luma709, rgb_to_hsl, srgb_to_linear};
-use filmcraft_geom::{Affine, Vec2};
+use filmcraft_color::{GradeSpace, hsl_to_rgb, linear_to_srgb, rgb_to_hsl, srgb_to_linear};
+use filmcraft_geom::Vec2;
 use filmcraft_project::{EffectInstance, ParamValue};
 use filmcraft_time::Tick;
 use rayon::prelude::*;
@@ -137,12 +137,12 @@ pub fn apply(img: &mut Image, e: &EffectInstance, cx: &FxCtx) {
     if !e.enabled || img.w == 0 || img.h == 0 {
         return;
     }
-    if crate::vfx::apply(img, e, cx) {
-        return;
-    }
     // effects with a GPU implementation: evaluated parameters + CPU reference (`gpufx`)
     if let Some(op) = crate::gpufx::FxOp::eval(e, cx, img.w, img.h).filter(|op| e.effect != "lumetri" || op.gpu_ok()) {
         op.apply(img);
+        return;
+    }
+    if crate::vfx::apply(img, e, cx) {
         return;
     }
     match e.effect.as_str() {
@@ -152,369 +152,6 @@ pub fn apply(img: &mut Image, e: &EffectInstance, cx: &FxCtx) {
             if r > 0 {
                 median(img, r);
             }
-        }
-        "noise" => {
-            let amt = f(e, "amount", cx) / 100.0;
-            let colored = b(e, "color");
-            let clip = b(e, "clip");
-            let frame = noise_frame_seed(cx);
-            let w = img.w;
-            img.px.par_chunks_mut(w * 4).enumerate().for_each(|(y, row)| {
-                for x in 0..w {
-                    let p = &mut row[x * 4..x * 4 + 4];
-                    let a = p[3];
-                    if a <= 0.0 {
-                        continue;
-                    }
-                    let n0 = hash3(x, y, frame) - 0.5;
-                    let ns = if colored { [n0, hash3(x, y, frame + 7777) - 0.5, hash3(x, y, frame + 99_991) - 0.5] } else { [n0; 3] };
-                    let c = enc([p[0] / a, p[1] / a, p[2] / a]);
-                    let mut o = [c[0] + ns[0] * amt, c[1] + ns[1] * amt, c[2] + ns[2] * amt];
-                    if clip {
-                        o = o.map(|v| v.clamp(0.0, 1.0));
-                    }
-                    let o = dec(o);
-                    p[0] = o[0] * a;
-                    p[1] = o[1] * a;
-                    p[2] = o[2] * a;
-                }
-            });
-        }
-        "mosaic" => {
-            let bx = f(e, "horizontal", cx).max(1.0) as usize;
-            let by = f(e, "vertical", cx).max(1.0) as usize;
-            mosaic(img, bx, by);
-        }
-        "find_edges" => {
-            let inv = b(e, "invert");
-            let blend = f(e, "blend", cx) / 100.0;
-            let src = img.clone();
-            let w = img.w;
-            img.px.par_chunks_mut(w * 4).enumerate().for_each(|(y, row)| {
-                for x in 0..w {
-                    let l = |dx: isize, dy: isize| {
-                        let p = src.get_clamped(x as isize + dx, y as isize + dy);
-                        luma709(p[0], p[1], p[2])
-                    };
-                    let gx = l(1, -1) + 2.0 * l(1, 0) + l(1, 1) - l(-1, -1) - 2.0 * l(-1, 0) - l(-1, 1);
-                    let gy = l(-1, 1) + 2.0 * l(0, 1) + l(1, 1) - l(-1, -1) - 2.0 * l(0, -1) - l(1, -1);
-                    let mut m = (gx * gx + gy * gy).sqrt().min(1.0);
-                    if !inv {
-                        m = 1.0 - m;
-                    }
-                    let o = src.get(x, y);
-                    let a = o[3];
-                    for k in 0..3 {
-                        row[x * 4 + k] = m * a * (1.0 - blend) + o[k] * blend;
-                    }
-                }
-            });
-        }
-        "emboss" => {
-            let dir = (f(e, "direction", cx) as f64).to_radians();
-            let relief = f(e, "relief", cx) * cx.px_scale.max(0.25);
-            let contrast = f(e, "contrast", cx) / 100.0;
-            let blend = f(e, "blend", cx) / 100.0;
-            let (dx, dy) = ((dir.cos() as f32) * relief, (-dir.sin() as f32) * relief);
-            let src = img.clone();
-            let w = img.w;
-            img.px.par_chunks_mut(w * 4).enumerate().for_each(|(y, row)| {
-                for x in 0..w {
-                    let a = src.sample_bilinear_clamped(x as f32 + 0.5 + dx, y as f32 + 0.5 + dy);
-                    let bq = src.sample_bilinear_clamped(x as f32 + 0.5 - dx, y as f32 + 0.5 - dy);
-                    let v = srgb_to_linear((0.5 + (luma709(a[0], a[1], a[2]) - luma709(bq[0], bq[1], bq[2])) * contrast * 2.0).clamp(0.0, 1.0));
-                    let o = src.get(x, y);
-                    for k in 0..3 {
-                        row[x * 4 + k] = v * o[3] * (1.0 - blend) + o[k] * blend;
-                    }
-                }
-            });
-        }
-        "replicate" => {
-            let n = f(e, "count", cx).clamp(1.0, 16.0) as usize;
-            let src = img.clone();
-            let (w, h) = (img.w, img.h);
-            img.px.par_chunks_mut(w * 4).enumerate().for_each(|(y, row)| {
-                for x in 0..w {
-                    let u = (x * n) % w;
-                    let v = (y * n) % h;
-                    let s = src.sample_bilinear_clamped((u as f32 + 0.5) + (n as f32 - 1.0) * 0.5 / n as f32, v as f32 + 0.5);
-                    row[x * 4..x * 4 + 4].copy_from_slice(&s);
-                }
-            });
-        }
-        "strobe" => {
-            let period = f(e, "period", cx).max(0.001) as f64;
-            let dur = f(e, "duration", cx) as f64;
-            if (cx.seconds % period) < dur {
-                let c = color(e, "color", cx);
-                let blend = f(e, "blend", cx) / 100.0;
-                let lc = dec([c[0], c[1], c[2]]);
-                img.map_rgb(|o, _, _| [lc[0] + (o[0] - lc[0]) * blend, lc[1] + (o[1] - lc[1]) * blend, lc[2] + (o[2] - lc[2]) * blend]);
-            }
-        }
-        "twirl" => {
-            let c = point(e, "center", cx, img);
-            let ang = (f(e, "angle", cx) as f64).to_radians();
-            let rad = f(e, "radius", cx) as f64 / 100.0 * (img.w.min(img.h) as f64);
-            warp(img, |x, y| {
-                let (dx, dy) = (x - c.x, y - c.y);
-                let d = (dx * dx + dy * dy).sqrt();
-                if d >= rad {
-                    return (x, y);
-                }
-                let k = 1.0 - d / rad;
-                let a = ang * k * k;
-                let (s, co) = a.sin_cos();
-                (c.x + dx * co - dy * s, c.y + dx * s + dy * co)
-            });
-        }
-        "wave_warp" => {
-            let hgt = f(e, "height", cx) as f64 * cx.px_scale as f64;
-            let wid = (f(e, "width", cx) as f64 * cx.px_scale as f64).max(1.0);
-            let dir = (f(e, "direction", cx) as f64).to_radians();
-            let phase = cx.seconds * f(e, "speed", cx) as f64 * std::f64::consts::TAU;
-            let (ux, uy) = (dir.sin(), -dir.cos());
-            warp(img, |x, y| {
-                let along = x * ux + y * uy;
-                let off = hgt * (along / wid * std::f64::consts::TAU - phase).sin();
-                (x - uy * off, y + ux * off)
-            });
-        }
-        "lens_distortion" => {
-            let k = f(e, "curvature", cx) as f64 / 100.0;
-            let (cxp, cyp) = (
-                img.w as f64 / 2.0 + f(e, "h_decentering", cx) as f64 / 100.0 * img.w as f64 / 2.0,
-                img.h as f64 / 2.0 + f(e, "v_decentering", cx) as f64 / 100.0 * img.h as f64 / 2.0,
-            );
-            let norm = (img.w as f64 / 2.0).hypot(img.h as f64 / 2.0);
-            warp(img, |x, y| {
-                let (dx, dy) = ((x - cxp) / norm, (y - cyp) / norm);
-                let r2 = dx * dx + dy * dy;
-                let s = 1.0 - k * r2;
-                (cxp + dx * s * norm, cyp + dy * s * norm)
-            });
-        }
-        "basic_3d" => {
-            let sw = (f(e, "swivel", cx) as f64).to_radians();
-            let tl = (f(e, "tilt", cx) as f64).to_radians();
-            // authored in full-resolution pixels; the focal length follows the working image (#1920)
-            let dist = f(e, "distance", cx) as f64 * cx.px_scale as f64;
-            let (w, h) = (img.w as f64, img.h as f64);
-            let focal = w.max(h) * 1.2;
-            // inverse perspective mapping: ray through (x,y) intersected with rotated plane
-            warp_opt(img, |x, y| {
-                let (px, py) = (x - w / 2.0, y - h / 2.0);
-                let (ss, cs) = sw.sin_cos();
-                let (st, ct) = tl.sin_cos();
-                // plane normal after rotation (Ry(swivel) * Rx(tilt)) of (0,0,1)
-                let n = [ss * ct, -st, cs * ct];
-                let u = [cs, 0.0, -ss];
-                let v = [ss * st, ct, cs * st];
-                let z0 = focal + dist * 10.0;
-                let dir = [px, py, focal];
-                let denom = n[0] * dir[0] + n[1] * dir[1] + n[2] * dir[2];
-                if denom.abs() < 1e-9 {
-                    return None;
-                }
-                let tt = (n[2] * z0) / denom;
-                if tt <= 0.0 {
-                    return None;
-                }
-                let hit = [dir[0] * tt, dir[1] * tt, dir[2] * tt - z0];
-                let su = hit[0] * u[0] + hit[1] * u[1] + hit[2] * u[2];
-                let sv = hit[0] * v[0] + hit[1] * v[1] + hit[2] * v[2];
-                Some((su + w / 2.0, sv + h / 2.0))
-            });
-        }
-        "drop_shadow" => {
-            let c = color(e, "color", cx);
-            let op = f(e, "opacity", cx) / 100.0;
-            let dir = (f(e, "direction", cx) as f64).to_radians();
-            let dist = f(e, "distance", cx) as f64 * cx.px_scale as f64;
-            let soft = f(e, "softness", cx) * cx.px_scale * 0.5;
-            let only = b(e, "only");
-            let (dx, dy) = (dir.sin() * dist, -dir.cos() * dist);
-            let lc = dec([c[0], c[1], c[2]]);
-            let mut sh = img.transformed(img.w, img.h, &Affine::translate(dx, dy));
-            sh.px.par_chunks_mut(4).for_each(|p| {
-                let a = p[3] * op;
-                p[0] = lc[0] * a;
-                p[1] = lc[1] * a;
-                p[2] = lc[2] * a;
-                p[3] = a;
-            });
-            if soft > 0.3 {
-                gaussian(&mut sh, soft, soft, false);
-            }
-            if !only {
-                crate::blend::composite(&mut sh, img, 1.0, crate::blend::Blend::Normal);
-            }
-            *img = sh;
-        }
-        "bevel_alpha" => {
-            let th = f(e, "thickness", cx) * cx.px_scale;
-            let ang = (f(e, "angle", cx) as f64).to_radians();
-            let inten = f(e, "intensity", cx) / 100.0;
-            let src = img.clone();
-            let (lx, ly) = (ang.cos() as f32, -ang.sin() as f32);
-            let w = img.w;
-            img.px.par_chunks_mut(w * 4).enumerate().for_each(|(y, row)| {
-                for x in 0..w {
-                    let a = |dx: f32, dy: f32| src.sample_bilinear_clamped(x as f32 + 0.5 + dx, y as f32 + 0.5 + dy)[3];
-                    let gx = a(th, 0.0) - a(-th, 0.0);
-                    let gy = a(0.0, th) - a(0.0, -th);
-                    let shade = -(gx * lx + gy * ly) * inten;
-                    let p = &mut row[x * 4..x * 4 + 4];
-                    for k in 0..3 {
-                        p[k] = (p[k] + shade * p[3]).clamp(0.0, p[3]);
-                    }
-                }
-            });
-        }
-        "ultra_key" | "color_key" => key(img, e, cx),
-        "luma_key" => {
-            let th = f(e, "threshold", cx) / 100.0;
-            let cut = f(e, "cutoff", cx) / 100.0;
-            let invert = b(e, "invert");
-            img.px.par_chunks_mut(4).for_each(|p| {
-                if p[3] <= 0.0 {
-                    return;
-                }
-                let l = linear_to_srgb(luma709(p[0] / p[3], p[1] / p[3], p[2] / p[3]).max(0.0));
-                // keying out brights measures Cutoff / Threshold from white: the same ramp, mirrored
-                let l = if invert { 1.0 - l } else { l };
-                let a = if l <= cut {
-                    0.0
-                } else if l >= th.max(cut + 1e-3) {
-                    1.0
-                } else {
-                    (l - cut) / (th - cut).max(1e-3)
-                };
-                for v in p.iter_mut() {
-                    *v *= a;
-                }
-            });
-        }
-        "four_color_gradient" => {
-            let cs = [color(e, "c1", cx), color(e, "c2", cx), color(e, "c3", cx), color(e, "c4", cx)];
-            let op = f(e, "opacity", cx) / 100.0;
-            let (w, h) = (img.w as f32, img.h as f32);
-            // a point left at its NaN default sits a quarter in from its corner of the frame
-            let at = |id: &str, fx: f32, fy: f32| {
-                let v = e.param(id).map(|p| p.vec2_at(cx.t)).unwrap_or(Vec2::new(f64::NAN, f64::NAN));
-                let px = |v: f64, frac: f32, size: f32| if v.is_finite() { v as f32 * cx.px_scale } else { frac * size };
-                (px(v.x, fx, w), px(v.y, fy, h))
-            };
-            let pts = [at("p1", 0.25, 0.25), at("p2", 0.75, 0.25), at("p3", 0.25, 0.75), at("p4", 0.75, 0.75)];
-            let blend_exp = 1.0 + f(e, "blend", cx) / 100.0;
-            fill_over(img, op, |x, y| {
-                let mut acc = [0.0f32; 3];
-                let mut wsum = 0.0;
-                for (i, p) in pts.iter().enumerate() {
-                    let d = ((x - p.0).powi(2) + (y - p.1).powi(2)).sqrt().max(1.0);
-                    let wgt = 1.0 / d.powf(blend_exp);
-                    for k in 0..3 {
-                        acc[k] += cs[i][k] * wgt;
-                    }
-                    wsum += wgt;
-                }
-                dec(acc.map(|v| v / wsum))
-            });
-        }
-        "ramp" => {
-            let s = point(e, "start", cx, img);
-            let en = point(e, "end", cx, img);
-            let sc = color(e, "start_color", cx);
-            let ec = color(e, "end_color", cx);
-            let radial = choice(e, "shape") == 1;
-            let blend = f(e, "blend", cx) / 100.0;
-            let (vx, vy) = (en.x - s.x, en.y - s.y);
-            let len2 = (vx * vx + vy * vy).max(1e-9);
-            fill_over(img, 1.0 - blend, |x, y| {
-                let t = if radial {
-                    ((x as f64 - s.x).hypot(y as f64 - s.y) / len2.sqrt()) as f32
-                } else {
-                    (((x as f64 - s.x) * vx + (y as f64 - s.y) * vy) / len2) as f32
-                }
-                .clamp(0.0, 1.0);
-                dec([sc[0] + (ec[0] - sc[0]) * t, sc[1] + (ec[1] - sc[1]) * t, sc[2] + (ec[2] - sc[2]) * t])
-            });
-        }
-        "circle" => {
-            let c = point(e, "center", cx, img);
-            let r = f(e, "radius", cx) * cx.px_scale;
-            let col = color(e, "color", cx);
-            let op = f(e, "opacity", cx) / 100.0;
-            let lc = dec([col[0], col[1], col[2]]);
-            let w = img.w;
-            img.px.par_chunks_mut(w * 4).enumerate().for_each(|(y, row)| {
-                for x in 0..w {
-                    let d = ((x as f64 + 0.5 - c.x).hypot(y as f64 + 0.5 - c.y)) as f32;
-                    let a = (r - d + 0.5).clamp(0.0, 1.0) * op;
-                    if a > 0.0 {
-                        let p = &mut row[x * 4..x * 4 + 4];
-                        for k in 0..3 {
-                            p[k] = lc[k] * a + p[k] * (1.0 - a);
-                        }
-                        p[3] = a + p[3] * (1.0 - a);
-                    }
-                }
-            });
-        }
-        "grid" => {
-            let size = (f(e, "size", cx) * cx.px_scale).max(1.0);
-            let border = f(e, "border", cx) * cx.px_scale;
-            let col = color(e, "color", cx);
-            let op = f(e, "opacity", cx) / 100.0;
-            let lc = dec([col[0], col[1], col[2]]);
-            let w = img.w;
-            let (ox, oy) = (img.w as f32 / 2.0, img.h as f32 / 2.0);
-            img.px.par_chunks_mut(w * 4).enumerate().for_each(|(y, row)| {
-                for x in 0..w {
-                    let gx = ((x as f32 - ox).rem_euclid(size)).min(size - (x as f32 - ox).rem_euclid(size));
-                    let gy = ((y as f32 - oy).rem_euclid(size)).min(size - (y as f32 - oy).rem_euclid(size));
-                    let a = ((border * 0.5 - gx.min(gy) + 0.5).clamp(0.0, 1.0)) * op;
-                    if a > 0.0 {
-                        let p = &mut row[x * 4..x * 4 + 4];
-                        for k in 0..3 {
-                            p[k] = lc[k] * a + p[k] * (1.0 - a);
-                        }
-                        p[3] = a + p[3] * (1.0 - a);
-                    }
-                }
-            });
-        }
-        "lens_flare" => {
-            let c = point(e, "center", cx, img);
-            let br = f(e, "brightness", cx) / 100.0;
-            let blend = f(e, "blend", cx) / 100.0;
-            let (w, h) = (img.w as f64, img.h as f64);
-            let (mx, my) = (w / 2.0, h / 2.0);
-            let scale = w.max(h);
-            let wi = img.w;
-            img.px.par_chunks_mut(wi * 4).enumerate().for_each(|(y, row)| {
-                for x in 0..wi {
-                    let (px, py) = (x as f64 + 0.5, y as f64 + 0.5);
-                    let d = (px - c.x).hypot(py - c.y) / scale;
-                    let mut add = [1.0f32, 0.9, 0.7].map(|k| k * (0.35 * (-d * 18.0).exp() + 0.08 * (-d * 3.0).exp()) as f32);
-                    for (i, (t, rad, tint)) in [(0.5, 0.05, [0.4f32, 0.6, 1.0]), (1.3, 0.03, [1.0, 0.5, 0.3]), (1.7, 0.08, [0.4, 1.0, 0.5])].iter().enumerate()
-                    {
-                        let gx = c.x + (mx - c.x) * 2.0 * t / 2.0 * 2.0;
-                        let gy = c.y + (my - c.y) * 2.0 * t / 2.0 * 2.0;
-                        let dd = (px - gx).hypot(py - gy) / scale;
-                        let ring = (1.0 - ((dd - rad) / 0.01).abs()).max(0.0) as f32 * 0.15 + if dd < *rad { 0.06 } else { 0.0 };
-                        let _ = i;
-                        for k in 0..3 {
-                            add[k] += tint[k] * ring;
-                        }
-                    }
-                    let p = &mut row[x * 4..x * 4 + 4];
-                    for k in 0..3 {
-                        p[k] += add[k] * br * (1.0 - blend) * p[3].max(0.0);
-                    }
-                }
-            });
         }
         "timecode" | "clip_name" => {
             let (text, family) = if e.effect == "timecode" { (cx.timecode.to_string(), "JetBrains Mono") } else { (cx.clip_name.to_string(), "Inter") };
@@ -527,44 +164,13 @@ pub fn apply(img: &mut Image, e: &EffectInstance, cx: &FxCtx) {
     }
 }
 
-/// Fill a generated colour over the image at `op` opacity (Generate category), within the
-/// layer's own alpha: a gradient on a text layer colours the text, not the frame around it.
-///
-/// VixL: the fill used to be opaque everywhere, so 4-Color Gradient or Ramp on a text clip (a
-/// layer transparent but for its text) covered the whole frame. An opaque picture, such as a
-/// video clip, looks the same either way.
-pub(crate) fn fill_over(img: &mut Image, op: f32, f: impl Fn(f32, f32) -> [f32; 3] + Sync) {
-    let w = img.w;
-    img.px.par_chunks_mut(w * 4).enumerate().for_each(|(y, row)| {
-        for x in 0..w {
-            let p = &mut row[x * 4..x * 4 + 4];
-            if p[3] <= 0.0 {
-                continue;
-            }
-            let c = f(x as f32 + 0.5, y as f32 + 0.5);
-            // premultiplied: the fill at the pixel's own alpha
-            let a = p[3];
-            for k in 0..3 {
-                p[k] = c[k] * a * op + p[k] * (1.0 - op);
-            }
-        }
-    });
-}
-
 pub(crate) fn warp(img: &mut Image, f: impl Fn(f64, f64) -> (f64, f64) + Sync) {
-    warp_opt(img, |x, y| Some(f(x, y)));
-}
-
-pub(crate) fn warp_opt(img: &mut Image, f: impl Fn(f64, f64) -> Option<(f64, f64)> + Sync) {
     let src = img.clone();
     let w = img.w;
     img.px.par_chunks_mut(w * 4).enumerate().for_each(|(y, row)| {
         for x in 0..w {
-            let p = match f(x as f64 + 0.5, y as f64 + 0.5) {
-                Some((u, v)) => src.sample_bilinear(u as f32, v as f32),
-                None => [0.0; 4],
-            };
-            row[x * 4..x * 4 + 4].copy_from_slice(&p);
+            let (u, v) = f(x as f64 + 0.5, y as f64 + 0.5);
+            row[x * 4..x * 4 + 4].copy_from_slice(&src.sample_bilinear(u as f32, v as f32));
         }
     });
 }
@@ -588,54 +194,6 @@ pub(crate) fn crop_px(img: &mut Image, x0: f32, x1: f32, y0: f32, y1: f32, fe: f
                 for v in &mut row[x * 4..x * 4 + 4] {
                     *v *= a;
                 }
-            }
-        }
-    });
-}
-
-pub(crate) fn key(img: &mut Image, e: &EffectInstance, cx: &FxCtx) {
-    let ultra = e.effect == "ultra_key";
-    let kc = if ultra { color(e, "key_color", cx) } else { color(e, "color", cx) };
-    let kycc = filmcraft_color::rgb_to_ycbcr(kc[0], kc[1], kc[2], filmcraft_color::Matrix::Bt709);
-    let (tol, soft, spill, output) = if ultra {
-        let tol = 0.05 + f(e, "tolerance", cx) / 100.0 * 0.25 + f(e, "transparency", cx) / 100.0 * 0.05;
-        (tol, 0.05 + f(e, "soften", cx) / 100.0 * 0.2 + f(e, "pedestal", cx) / 100.0 * 0.05, f(e, "spill", cx) / 100.0, choice(e, "output"))
-    } else {
-        (f(e, "tolerance", cx) / 255.0 * 0.6 + 0.01, f(e, "feather", cx) / 50.0 * 0.2 + 0.01, 0.0, 0)
-    };
-    let dom = if kc[1] >= kc[0] && kc[1] >= kc[2] {
-        1
-    } else if kc[2] >= kc[0] {
-        2
-    } else {
-        0
-    };
-    img.px.par_chunks_mut(4).for_each(|p| {
-        if p[3] <= 0.0 {
-            return;
-        }
-        let c = enc([p[0] / p[3], p[1] / p[3], p[2] / p[3]]);
-        let ycc = filmcraft_color::rgb_to_ycbcr(c[0], c[1], c[2], filmcraft_color::Matrix::Bt709);
-        let d = ((ycc[1] - kycc[1]).powi(2) + (ycc[2] - kycc[2]).powi(2)).sqrt() + (ycc[0] - kycc[0]).abs() * 0.15;
-        let alpha = ((d - tol) / soft).clamp(0.0, 1.0);
-        let mut o = c;
-        if spill > 0.0 {
-            let others = (o[(dom + 1) % 3] + o[(dom + 2) % 3]) / 2.0;
-            if o[dom] > others {
-                o[dom] -= (o[dom] - others) * spill;
-            }
-        }
-        let a = p[3] * alpha;
-        let lo = dec(o);
-        match output {
-            1 => {
-                p.copy_from_slice(&[alpha * p[3], alpha * p[3], alpha * p[3], p[3]]);
-            }
-            _ => {
-                p[0] = lo[0] * a;
-                p[1] = lo[1] * a;
-                p[2] = lo[2] * a;
-                p[3] = a;
             }
         }
     });
@@ -855,13 +413,12 @@ fn transpose(img: &Image) -> Image {
     out
 }
 
-/// Gaussian blur via 3 box passes per axis (O(1) per pixel for any radius).
+/// Gaussian blur (`crate::soft_blur`), the edge pixels repeated past the frame or transparent there.
 pub fn gaussian(img: &mut Image, sigma_x: f32, sigma_y: f32, repeat_edge: bool) {
-    let (rx, ry) = gaussian_boxes(img.w, img.h, sigma_x, sigma_y);
-    box_blur(img, &rx, &ry, repeat_edge);
+    crate::soft_blur::Blur::new(img.w, img.h, sigma_x, sigma_y, repeat_edge).apply(img);
 }
 
-/// The box radii [`gaussian`] runs on a `w`×`h` image, per axis (empty: that axis is untouched).
+/// The box radii approximating a Gaussian on a `w`×`h` image, per axis (empty: that axis is untouched).
 pub(crate) fn gaussian_boxes(w: usize, h: usize, sigma_x: f32, sigma_y: f32) -> (Vec<u32>, Vec<u32>) {
     // beyond a few image sizes every radius gives the same (flat) result; cap to keep box sizes sane
     let sigma_x = if sigma_x.is_finite() { sigma_x.min(w.max(8) as f32 * 2.0) } else { 0.0 };
@@ -945,21 +502,6 @@ pub(crate) fn median(img: &mut Image, r: isize) {
                 buf.select_nth_unstable_by(mid, |a, b| a.total_cmp(b));
                 row[x * 4 + k] = buf[mid];
             }
-        }
-    });
-}
-
-pub(crate) fn mosaic(img: &mut Image, bx: usize, by: usize) {
-    let (w, h) = (img.w, img.h);
-    let bw = (w as f32 / bx as f32).max(1.0);
-    let bh = (h as f32 / by as f32).max(1.0);
-    let src = img.clone();
-    img.px.par_chunks_mut(w * 4).enumerate().for_each(|(y, row)| {
-        let cy = ((y as f32 / bh).floor() + 0.5) * bh;
-        for x in 0..w {
-            let cxp = ((x as f32 / bw).floor() + 0.5) * bw;
-            let p = src.sample_bilinear_clamped(cxp, cy);
-            row[x * 4..x * 4 + 4].copy_from_slice(&p);
         }
     });
 }

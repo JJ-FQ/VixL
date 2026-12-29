@@ -9,6 +9,8 @@
 //! op to the GPU when [`FxOp::gpu_ok`] says the shader covers it (finite numbers, no minifying
 //! resample), otherwise the clip is rendered on the CPU as before.
 
+use std::sync::Arc;
+
 use filmcraft_color::{hsl_to_rgb, linear_to_srgb, luma709, rgb_to_hsl};
 use filmcraft_geom::Affine;
 use filmcraft_project::EffectInstance;
@@ -16,9 +18,11 @@ use rayon::prelude::*;
 
 use crate::effects::{FxCtx, b, choice, color, dec, enc, f, gaussian_boxes, grade_space, lift_scale, on, point, text};
 use crate::image::Image;
+use crate::look::{Look, Over, Shade};
+use crate::mask::Cover;
+use crate::soft_blur::Blur;
 
-/// A bilinear resample of the working image through an affine map (`Image::transformed` at a
-/// magnification or mild minification: no mip pre-filter).
+/// A bilinear resample of the working image through an affine map (`Image::transformed`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Resample {
     /// Destination pixel → source pixel (None: singular map, the result is transparent).
@@ -30,6 +34,21 @@ pub struct Resample {
     /// VixL: size of the result: the working image's own, or that of the canvas a Transform puts
     /// the picture on (`crate::canvas`).
     pub size: (u32, u32),
+    /// VixL: how many times the image is halved first (`Image::downsample2`, when it is shown at
+    /// half its size or less); `inv` leads to pixels of the halved image.
+    pub halvings: u32,
+}
+
+/// VixL: the picture `ops` leave, as far as `cover` · `opacity` lets it through: over what it was
+/// before them (`keep`; an effect's masks, an adjustment layer's opacity), or over nothing (a clip's
+/// opacity masks). The ops leave a picture of the size they get.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Masked {
+    pub ops: Vec<FxOp>,
+    /// None: the same everywhere.
+    pub cover: Option<Arc<Cover>>,
+    pub opacity: f32,
+    pub keep: bool,
 }
 
 /// One evaluated effect.
@@ -107,12 +126,6 @@ pub enum FxOp {
     Posterize {
         n: f32,
     },
-    /// Three box passes per axis approximating a Gaussian (radii per pass; empty: axis untouched).
-    Gaussian {
-        rx: Vec<u32>,
-        ry: Vec<u32>,
-        repeat: bool,
-    },
     /// `steps` bilinear (edge-clamped) taps along `(dx, dy)` centred on the pixel.
     DirectionalBlur {
         dx: f32,
@@ -148,7 +161,7 @@ pub enum FxOp {
     },
     Resample(Resample),
     /// VixL: Transform's motion blur: the mean of the image resampled at each time sample (each
-    /// with its Opacity), as `vfx::distort::transform_fx` blurs it.
+    /// with its Opacity), as `vfx::transform_samples` spreads them.
     MotionResample(Vec<Resample>),
     HFlip,
     VFlip,
@@ -225,10 +238,23 @@ pub enum FxOp {
         aspect: f32,
         gpu_capable: bool,
     },
+    /// VixL: a blur, a glow, a shadow, or a change of single pixels (`crate::look`).
+    Look(Look),
+    /// VixL: other operations on a copy of the picture, then put together with it.
+    Over(Box<Over>),
+    /// VixL: effects limited to masks, or weakened.
+    Masked(Box<Masked>),
+    /// VixL: one after the other (none: nothing changes).
+    Chain(Vec<FxOp>),
 }
 
-/// Effect ids [`FxOp::eval`] understands (the GPU-capable standard effects).
-pub const GPU_EFFECTS: &[&str] = &[
+/// Whether [`FxOp::eval`] understands `effect` (a GPU-capable standard effect).
+pub fn on_gpu(effect: &str) -> bool {
+    GPU_EFFECTS.contains(&effect) || crate::look::EFFECTS.contains(&effect)
+}
+
+/// The effects [`on_gpu`] that are not a [`Look`].
+const GPU_EFFECTS: &[&str] = &[
     "brightness_contrast",
     "proc_amp",
     "tint",
@@ -267,67 +293,80 @@ pub const GPU_EFFECTS: &[&str] = &[
     "lumetri",
 ];
 
+/// VixL: the sigma from which Unsharp Mask blurs with `crate::soft_blur`; a finer one keeps the box
+/// blur it always had, so that a sharpened picture looks as it did.
+const SOFT_UNSHARP: f32 = 5.0;
+
 /// VixL: the most time samples a [`FxOp::MotionResample`] the GPU runs (Transform takes seven).
 pub const MAX_MOTION_SAMPLES: usize = 16;
 
-/// Whether the GPU can run `r` (not the CPU's mip path, finite).
+/// Whether the GPU can run `r` (finite).
 fn resample_ok(r: &Resample) -> bool {
-    r.rect[0] != u32::MAX
-        && r.opacity.is_finite()
-        && r.inv.as_ref().is_none_or(|m| [m.a, m.b, m.c, m.d, m.e, m.f].iter().all(|v| v.is_finite() && v.abs() < 1e7))
+    r.opacity.is_finite() && r.inv.as_ref().is_none_or(|m| [m.a, m.b, m.c, m.d, m.e, m.f].iter().all(|v| v.is_finite() && v.abs() < 1e7))
 }
 
 /// `img` resampled by `r` (the CPU reference of [`FxOp::Resample`]).
 fn resampled(img: &Image, r: &Resample) -> Image {
-    let mut out = match (&r.inv, r.rect[0]) {
-        (Some(m), u32::MAX) => img.transformed(r.size.0 as usize, r.size.1 as usize, m), // mip path (CPU only)
-        (Some(inv), _) => resample_cpu(img, inv, r),
-        (None, _) => Image::new(r.size.0 as usize, r.size.1 as usize),
+    let mut out = match &r.inv {
+        Some(inv) if r.halvings == 0 => resample_cpu(img, inv, r),
+        Some(inv) => {
+            let mut small = img.downsample2();
+            for _ in 1..r.halvings {
+                small = small.downsample2();
+            }
+            resample_cpu(&small, inv, r)
+        }
+        None => Image::new(r.size.0 as usize, r.size.1 as usize),
     };
     out.scale_alpha(r.opacity);
     out
 }
 
-/// `Image::transformed` of a `from`-sized image into a `to`-sized one without the mip path: the
-/// destination rectangle it writes and the inverse.
+/// `Image::transformed` of a `from`-sized image into a `to`-sized one: how often it halves the image
+/// first, the destination rectangle it writes and the inverse.
 fn resample(from: (usize, usize), to: (usize, usize), m: &Affine, opacity: f32) -> Resample {
-    let ((w, h), size) = (to, (to.0 as u32, to.1 as u32));
-    let Some(inv) = m.inverse() else { return Resample { inv: None, rect: [0; 4], opacity, size } };
+    let size = (to.0 as u32, to.1 as u32);
+    let (mut from, mut m, mut halvings) = (from, *m, 0);
+    if m.inverse().is_some() {
+        while minifies(&m, from) {
+            from = ((from.0 / 2).max(1), (from.1 / 2).max(1));
+            m = m.then_apply(&Affine::scale(2.0, 2.0));
+            halvings += 1;
+        }
+    }
+    let Some(inv) = m.inverse() else { return Resample { inv: None, rect: [0; 4], opacity, size, halvings: 0 } };
     let b = m.bounds(&filmcraft_geom::Rect::new(0.0, 0.0, from.0 as f64, from.1 as f64));
-    let y0 = (b.y.floor().max(0.0) as usize).min(h);
-    let y1 = (b.bottom().ceil().max(0.0) as usize).min(h);
-    let x0 = (b.x.floor().max(0.0) as usize).min(w);
-    let x1 = (b.right().ceil().max(0.0) as usize).min(w);
-    Resample { inv: Some(inv), rect: [x0 as u32, x1 as u32, y0.min(y1) as u32, y1 as u32], opacity, size }
+    let y0 = (b.y.floor().max(0.0) as usize).min(to.1);
+    let y1 = (b.bottom().ceil().max(0.0) as usize).min(to.1);
+    let x0 = (b.x.floor().max(0.0) as usize).min(to.0);
+    let x1 = (b.right().ceil().max(0.0) as usize).min(to.0);
+    Resample { inv: Some(inv), rect: [x0 as u32, x1 as u32, y0.min(y1) as u32, y1 as u32], opacity, size, halvings }
 }
 
-/// Whether `Image::transformed` would take its mip (downsample) path for `m` on a `w`×`h` image.
-fn minifies(m: &Affine, w: usize, h: usize) -> bool {
+/// Whether `Image::transformed` halves a `w`×`h` image it places with `m` (not for ever: a halved one is
+/// less than four pixels wide or high in the end).
+fn minifies(m: &Affine, (w, h): (usize, usize)) -> bool {
     let sx = (m.a * m.a + m.b * m.b).sqrt();
     let sy = (m.c * m.c + m.d * m.d).sqrt();
-    let minify = 1.0 / sx.min(sy).max(1e-6);
-    // (a non-finite factor: keep such maps off the GPU; `apply` still hands them to the CPU's
-    // `Image::transformed`, which decides as before)
-    !minify.is_finite() || minify >= 2.0 && w >= 4 && h >= 4
+    1.0 / sx.min(sy).max(1e-6) >= 2.0 && w >= 4 && h >= 4
 }
 
 impl FxOp {
     /// VixL: a `from`-sized image placed on a canvas `to` large, as the mean of its time samples (a
-    /// map and an opacity each; one: just placed). None when a sample of several zooms out by half
-    /// or more, which needs the CPU's mip path (`crate::vfx::place_samples`).
-    pub(crate) fn place(samples: &[(Affine, f32)], from: (usize, usize), to: (usize, usize)) -> Option<FxOp> {
-        if let [(m, op)] = samples {
-            if minifies(m, from.0, from.1) {
-                // the CPU's mip path (`Image::transformed` with the forward map; `rect` u32::MAX
-                // marks it as not GPU-reproducible)
-                return Some(FxOp::Resample(Resample { inv: Some(*m), rect: [u32::MAX; 4], opacity: *op, size: (to.0 as u32, to.1 as u32) }));
-            }
-            return Some(FxOp::Resample(resample(from, to, m, *op)));
+    /// map and an opacity each; one: just placed).
+    pub(crate) fn place(samples: &[(Affine, f32)], from: (usize, usize), to: (usize, usize)) -> FxOp {
+        match samples {
+            [(m, op)] => FxOp::Resample(resample(from, to, m, *op)),
+            _ => FxOp::MotionResample(samples.iter().map(|(m, op)| resample(from, to, m, *op)).collect()),
         }
-        if samples.iter().any(|(m, _)| minifies(m, from.0, from.1)) {
-            return None;
+    }
+
+    /// VixL: this op as far as `cover` lets it (None: everywhere).
+    pub(crate) fn within(self, cover: Option<Arc<Cover>>) -> FxOp {
+        match cover {
+            Some(_) => FxOp::Masked(Box::new(Masked { ops: vec![self], cover, opacity: 1.0, keep: true })),
+            None => self,
         }
-        Some(FxOp::MotionResample(samples.iter().map(|(m, op)| resample(from, to, m, *op)).collect()))
     }
 
     /// VixL: the size of the image this op leaves, given a `size` one: only placing a picture
@@ -336,6 +375,7 @@ impl FxOp {
         match self {
             FxOp::Resample(r) => r.size,
             FxOp::MotionResample(v) => v.first().map_or(size, |r| r.size),
+            FxOp::Chain(v) => v.iter().fold(size, |s, op| op.size_after(s)),
             _ => size,
         }
     }
@@ -448,13 +488,11 @@ impl FxOp {
             "gaussian_blur" | "gaussian_blur_legacy" => {
                 let r = f(e, "blurriness", cx) * cx.px_scale * 0.5;
                 let dims = choice(e, "dimensions");
-                let (rx, ry) = gaussian_boxes(w, h, if dims == 2 { 0.0 } else { r }, if dims == 1 { 0.0 } else { r });
-                FxOp::Gaussian { rx, ry, repeat: b(e, "repeat_edge") }
+                FxOp::blur(Blur::new(w, h, if dims == 2 { 0.0 } else { r }, if dims == 1 { 0.0 } else { r }, b(e, "repeat_edge")))
             }
             "camera_blur" => {
                 let r = f(e, "percent", cx) * cx.px_scale * 0.3;
-                let (rx, ry) = gaussian_boxes(w, h, r, r);
-                FxOp::Gaussian { rx, ry, repeat: true }
+                FxOp::blur(Blur::new(w, h, r, r, true))
             }
             "directional_blur" | "directional_blur_legacy" => {
                 let len = f(e, "length", cx) * cx.px_scale * 2.0;
@@ -498,8 +536,16 @@ impl FxOp {
             }
             "unsharp_mask" => {
                 let r = f(e, "radius", cx) * cx.px_scale;
+                let (amount, threshold) = (f(e, "amount", cx) / 100.0, f(e, "threshold", cx) / 255.0);
+                if r.is_finite() && r >= SOFT_UNSHARP {
+                    return Some(FxOp::Look(Look {
+                        pre: Shade::Keep,
+                        blurs: vec![(Blur::new(w, h, r, r, true), 1.0)],
+                        post: Shade::Unsharp { amount, threshold },
+                    }));
+                }
                 let (rx, ry) = gaussian_boxes(w, h, r, r);
-                FxOp::Unsharp { rx, ry, amount: f(e, "amount", cx) / 100.0, threshold: f(e, "threshold", cx) / 255.0 }
+                FxOp::Unsharp { rx, ry, amount, threshold }
             }
             "crop" => {
                 let l = f(e, "left", cx) / 100.0;
@@ -510,10 +556,6 @@ impl FxOp {
                     let (fw, fh) = (w as f64, h as f64);
                     let m = Affine::scale(1.0 / (1.0 - (l + r) as f64), 1.0 / (1.0 - (t + bt) as f64))
                         .then_apply(&Affine::translate(-(l as f64) * fw, -(t as f64) * fh));
-                    if minifies(&m, w, h) {
-                        // negative crops zoom out: the CPU's mip path (see `transform`)
-                        return Some(FxOp::Resample(Resample { inv: Some(m), rect: [u32::MAX; 4], opacity: 1.0, size: (w as u32, h as u32) }));
-                    }
                     FxOp::Resample(resample((w, h), (w, h), &m, 1.0))
                 } else {
                     FxOp::crop_rect(w, h, l, t, r, bt, f(e, "feather", cx) * cx.px_scale)
@@ -525,9 +567,9 @@ impl FxOp {
             }
             "transform" => {
                 // VixL: with its own shutter angle, the mean of the picture placed at each time
-                // sample (`vfx::distort::transform_fx`); one placement when nothing moves within
-                // the shutter. A sample that zooms out by half or more needs the CPU's mip path.
-                return FxOp::place(&crate::vfx::transform_samples(e, cx, w, h), (w, h), (w, h));
+                // sample (`vfx::transform_samples`); one placement when nothing moves within the
+                // shutter
+                FxOp::place(&crate::vfx::transform_samples(e, cx, w, h), (w, h), (w, h))
             }
             "horizontal_flip" => FxOp::HFlip,
             "vertical_flip" => FxOp::VFlip,
@@ -691,8 +733,16 @@ impl FxOp {
                     gpu_capable,
                 }
             }
-            _ => return None,
+            _ => return crate::look::eval(e, cx, w, h),
         })
+    }
+
+    /// VixL: the picture blurred.
+    fn blur(b: Blur) -> FxOp {
+        if b.is_none() {
+            return FxOp::Chain(Vec::new());
+        }
+        FxOp::Look(Look { pre: Shade::Keep, blurs: vec![(b, 1.0)], post: Shade::Blurred })
     }
 
     fn crop_rect(w: usize, h: usize, l: f32, t: f32, r: f32, b: f32, feather: f32) -> FxOp {
@@ -720,7 +770,10 @@ impl FxOp {
             FxOp::Extract { lo, hi, soft, .. } => fin(&[*lo, *hi, *soft]),
             FxOp::Invert { blend, .. } => blend.is_finite(),
             FxOp::Posterize { n } => n.is_finite(),
-            FxOp::Gaussian { .. } => true,
+            FxOp::Look(l) => l.gpu_ok(),
+            FxOp::Over(o) => o.gpu_ok(),
+            FxOp::Masked(m) => m.opacity.is_finite() && m.ops.iter().all(FxOp::gpu_ok),
+            FxOp::Chain(v) => v.iter().all(FxOp::gpu_ok),
             FxOp::DirectionalBlur { dx, dy, .. } => fin(&[*dx, *dy]),
             FxOp::Bokeh { boost, threshold, sides, rot, rr, rings, .. } => fin(&[*boost, *threshold, *rot, *rr]) && *sides <= 8 && *rings <= 12,
             FxOp::Unsharp { amount, threshold, .. } => fin(&[*amount, *threshold]),
@@ -920,7 +973,19 @@ impl FxOp {
                 let n = *n;
                 img.map_rgb(|c, _, _| dec(enc(c).map(|v| (v * n).round() / n)));
             }
-            FxOp::Gaussian { rx, ry, repeat } => crate::effects::box_blur(img, rx, ry, *repeat),
+            FxOp::Look(l) => l.apply(img),
+            FxOp::Masked(m) => {
+                let before = m.keep.then(|| img.clone());
+                for op in &m.ops {
+                    op.apply(img);
+                }
+                match before {
+                    Some(before) => crate::mask::mix(img, &before, m.cover.as_deref(), m.opacity),
+                    None => crate::mask::scale_by(img, m.cover.as_deref(), m.opacity),
+                }
+            }
+            FxOp::Over(o) => o.apply(img),
+            FxOp::Chain(v) => v.iter().for_each(|op| op.apply(img)),
             FxOp::DirectionalBlur { dx, dy, steps } => crate::effects::directional_taps(img, *dx, *dy, *steps as usize),
             FxOp::Bokeh { levels, boost, threshold, sides, rot, rr, rings } => {
                 if *rings > 0 {
@@ -1314,7 +1379,7 @@ mod tests {
         }
     }
 
-    /// Transform with its own shutter angle blurs the motion (`vfx::distort::transform_fx`). VixL:
+    /// Transform with its own shutter angle blurs the motion (`vfx::transform_samples`). VixL:
     /// the GPU keeps that blur (`MotionResample`, the mean of the time samples) instead of sending
     /// the effect to the CPU, matches the CPU's blur, and places a Transform that does not move
     /// within the shutter once, as without the blur.
@@ -1353,8 +1418,14 @@ mod tests {
         let px: Vec<f32> = (0..w * h).flat_map(|i| [(i % w) as f32 / w as f32, (i / w) as f32 / h as f32, 0.5, 1.0]).collect();
         let mut gpu = Image { w, h, px: px.clone() };
         op.apply(&mut gpu);
-        let mut cpu = Image { w, h, px };
-        crate::vfx::apply(&mut cpu, &e, &cx);
+        // the picture placed at each time sample, one after the other, and their mean
+        let source = Image { w, h, px };
+        let placed: Vec<Image> = crate::vfx::transform_samples(&e, &cx, w, h).iter().map(|(m, _)| source.transformed(w, h, m)).collect();
+        assert_eq!(placed.len(), 7);
+        let mut cpu = Image::new(w, h);
+        for (i, v) in cpu.px.iter_mut().enumerate() {
+            *v = placed.iter().map(|p| p.px[i]).sum::<f32>() / 7.0;
+        }
         let worst = gpu.px.iter().zip(&cpu.px).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
         assert!(worst < 1e-4, "{worst}");
         e.params.get_mut("shutter_angle").unwrap().value = ParamValue::Float(0.0);

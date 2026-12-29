@@ -309,41 +309,6 @@ pub fn stroke(img: &mut Image, e: &EffectInstance, cx: &FxCtx) {
     });
 }
 
-/// Gradient (26.2): linear / radial / reflected / diamond ramp with midpoint and scatter.
-pub fn gradient(img: &mut Image, e: &EffectInstance, cx: &FxCtx) {
-    let s = pv(e, "start", cx, img);
-    let en = pv(e, "end", cx, img);
-    let sc = cv(e, "start_color", cx);
-    let ec = cv(e, "end_color", cx);
-    let shape = chv(e, "shape");
-    let scatter = fv(e, "scatter", cx) / 100.0;
-    let mid = (fv(e, "midpoint", cx) / 100.0).clamp(0.01, 0.99);
-    let gamma = (0.5f32).ln() / mid.ln();
-    let blend = fv(e, "blend", cx) / 100.0;
-    let (vx, vy) = ((en.x - s.x) as f32, (en.y - s.y) as f32);
-    let l2 = (vx * vx + vy * vy).max(1e-6);
-    let l = l2.sqrt();
-    generate(img, |x, y, p| {
-        let (dx, dy) = (x - s.x as f32, y - s.y as f32);
-        let along = (dx * vx + dy * vy) / l2;
-        let across = (-dx * vy + dy * vx) / l2;
-        let mut t = match shape {
-            1 => (dx * dx + dy * dy).sqrt() / l,
-            2 => along.abs(),
-            3 => along.abs() + across.abs(),
-            _ => along,
-        };
-        if scatter > 0.0 {
-            t += (hash01(x as i64, y as i64, 0, 13) - 0.5) * scatter * 0.1;
-        }
-        let t = t.clamp(0.0, 1.0).powf(gamma);
-        let c = dec(lerp3([sc[0], sc[1], sc[2]], [ec[0], ec[1], ec[2]], t));
-        let a = sc[3] + (ec[3] - sc[3]) * t;
-        let g = [c[0] * a, c[1] * a, c[2] * a, a];
-        [0, 1, 2, 3].map(|k| g[k] + (p[k] - g[k]) * blend)
-    });
-}
-
 /// Block Dissolve (Legacy): random blocks disappear as Transition Completion rises.
 pub fn block_dissolve(img: &mut Image, e: &EffectInstance, cx: &FxCtx) {
     let c = fv(e, "completion", cx) / 100.0;
@@ -377,7 +342,7 @@ pub fn block_dissolve(img: &mut Image, e: &EffectInstance, cx: &FxCtx) {
 
 /// Alpha from a wipe source g (0..1): pixels whose g is below the completion vanish first.
 #[inline]
-fn wipe_alpha(g: f32, c: f32, soft: f32) -> f32 {
+pub(crate) fn wipe_alpha(g: f32, c: f32, soft: f32) -> f32 {
     if soft <= 1e-4 {
         return if c <= 0.0 || g >= c { 1.0 } else { 0.0 };
     }
@@ -418,32 +383,6 @@ pub fn gradient_wipe(img: &mut Image, e: &EffectInstance, cx: &FxCtx) {
             if invert {
                 g = 1.0 - g;
             }
-            let a = wipe_alpha(g, c, soft);
-            for v in &mut row[x * 4..x * 4 + 4] {
-                *v *= a;
-            }
-        }
-    });
-}
-
-/// Linear Wipe (Legacy): a straight edge sweeps across at Wipe Angle.
-pub fn linear_wipe(img: &mut Image, e: &EffectInstance, cx: &FxCtx) {
-    let c = fv(e, "completion", cx) / 100.0;
-    if c <= 0.0 {
-        return;
-    }
-    let ang = fv(e, "angle", cx).to_radians();
-    let (dx, dy) = (ang.sin(), -ang.cos());
-    let (w, h) = (img.w as f32, img.h as f32);
-    // extent of the frame along the wipe direction
-    let corners = [(0.0, 0.0), (w, 0.0), (0.0, h), (w, h)].map(|(x, y)| x * dx + y * dy);
-    let (lo, hi) = (corners.iter().copied().fold(f32::INFINITY, f32::min), corners.iter().copied().fold(f32::NEG_INFINITY, f32::max));
-    let ext = (hi - lo).max(1.0);
-    let soft = fv(e, "feather", cx) * cx.px_scale / ext;
-    let wi = img.w;
-    img.px.par_chunks_mut(wi * 4).enumerate().for_each(|(y, row)| {
-        for x in 0..wi {
-            let g = ((x as f32 + 0.5) * dx + (y as f32 + 0.5) * dy - lo) / ext;
             let a = wipe_alpha(g, c, soft);
             for v in &mut row[x * 4..x * 4 + 4] {
                 *v *= a;

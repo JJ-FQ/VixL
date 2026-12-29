@@ -6,10 +6,11 @@
 //! clip whose enabled standard effects all have a GPU implementation ([`crate::gpufx`]) carries
 //! them as a [`LayerFx`]: their parameters evaluated at the frame's time, run by the GPU on the
 //! clip's working image before Motion places it, in the CPU's order (effects → Motion → Opacity /
-//! blend). Anything the shaders don't cover yet — other standard effects, masks, adjustment
-//! layers other than [`PlanStep::Adjust`]'s, nested sequences, transitions other than dissolves,
-//! dips and Push — is rendered on the CPU for that layer (or the whole frame) and handed over as a
-//! pre-composited image, so the GPU path is always exact with respect to the CPU reference.
+//! blend), and so does a title for those over its whole picture. Masks of these effects and of
+//! Opacity are ops among them ([`FxOp::Masked`]). Anything the shaders don't cover yet — other
+//! standard effects, nested sequences with effects, transitions other than dissolves, dips and Push —
+//! is rendered on the CPU for that layer (or the whole frame) and handed over as a pre-composited
+//! image, so the GPU path is always exact with respect to the CPU reference.
 //!
 //! A Push transition is planned as ordered [`PlanStep`] operations on isolated clip inputs: each
 //! side is drawn into its own image, the two are pushed together, and the result is composited (Normal) over
@@ -26,7 +27,7 @@ use filmcraft_project::{ItemId, ItemKind, Project, Sequence, TrackItem};
 use filmcraft_time::Tick;
 
 use crate::canvas::{self, Area, Fold, Work};
-use crate::gpufx::FxOp;
+use crate::gpufx::{FxOp, Masked};
 use crate::{Blend, RenderOptions, SourceProvider, motion_matrix, output_size};
 
 /// A GPU frame plan retains every resolved source frame. Nested sequences may share the same
@@ -122,11 +123,12 @@ pub enum PlanStep {
         progress: f32,
         scale: f32,
     },
-    /// An adjustment layer: `ops` run on the whole canvas of the tracks below, and the result
-    /// replaces it (full frame, opacity 100 %, Normal, no masks: anything else plans the frame on
-    /// the CPU).
+    /// An adjustment layer: `ops` run on the whole canvas of the tracks below (its opacity, masks
+    /// and frame among them, as [`FxOp::Masked`]), and the result replaces the canvas or, with a
+    /// blend mode, is composited over it at an opacity (`blend`).
     Adjust {
         ops: Vec<FxOp>,
+        blend: Option<(Blend, f32)>,
     },
 }
 
@@ -196,11 +198,11 @@ impl PlanStack {
         self.steps.push(PlanStep::Transition { inputs, effect, progress, scale });
     }
 
-    fn push_adjust(&mut self, ops: Vec<FxOp>) {
-        if self.exhausted || ops.is_empty() {
+    fn push_adjust(&mut self, ops: Vec<FxOp>, blend: Option<(Blend, f32)>) {
+        if self.exhausted || (ops.is_empty() && blend.is_none()) {
             return;
         }
-        self.steps.push(PlanStep::Adjust { ops });
+        self.steps.push(PlanStep::Adjust { ops, blend });
     }
 
     fn into_layers(self, width: usize, height: usize) -> Option<Vec<PlanLayer>> {
@@ -270,12 +272,12 @@ fn simple_transition(id: &str) -> bool {
     matches!(id, "cross_dissolve" | "dip_to_black" | "dip_to_white")
 }
 
-/// The standard effects of a media clip, but those `fold` takes, if the GPU can draw it (any blend
-/// mode, no opacity masks, every one enabled unmasked and with a GPU implementation; empty without
-/// effects or with effects off). None: the clip is rendered on the CPU.
+/// The standard effects of a media clip, but those `fold` takes, if the GPU can draw it (every one
+/// enabled with a GPU implementation; empty without effects or with effects off). None: the clip is
+/// rendered on the CPU.
 fn gpu_chain<'a>(project: &Project, item: &'a TrackItem, opts: RenderOptions, fold: &Fold) -> Option<Vec<&'a filmcraft_project::EffectInstance>> {
     let is_media = project.item(item.item).is_some_and(|p| matches!(p.kind, ItemKind::Media(_) | ItemKind::Subclip { .. }));
-    if !is_media || item.has_opacity_masks() {
+    if !is_media {
         return None;
     }
     if !opts.effects {
@@ -288,8 +290,7 @@ fn gpu_chain<'a>(project: &Project, item: &'a TrackItem, opts: RenderOptions, fo
         if !e.enabled || fold.effects.contains(&i) {
             continue;
         }
-        let masked = e.masks.iter().any(|m| m.mode != filmcraft_project::MaskMode::None);
-        if masked || !crate::gpufx::GPU_EFFECTS.contains(&e.effect.as_str()) {
+        if !crate::gpufx::on_gpu(&e.effect) {
             return None;
         }
         chain.push(e);
@@ -339,27 +340,29 @@ fn whole_frame_on_cpu(project: &Project, seq: &Sequence, t: Tick, scale: f32, ca
     !seq.settings.color.is_plain() || !layered_at(project, seq, t, scale, caps)
 }
 
+fn is_graphic(project: &Project, it: &TrackItem) -> bool {
+    project.item(it.item).is_some_and(|p| matches!(p.kind, ItemKind::Graphic { .. }))
+}
+
 fn is_adjustment(project: &Project, it: &TrackItem) -> bool {
     project.item(it.item).is_some_and(|p| matches!(p.kind, ItemKind::AdjustmentLayer { .. }))
 }
 
 /// The ops of an adjustment layer that can be a [`PlanStep::Adjust`] at `t` and render `scale` on
-/// a device that runs `caps`: the device adjusts a frame of this size, and the layer is opaque,
-/// Normal, unmasked, covering the whole frame, with every enabled standard effect unmasked and
-/// evaluating to an op the GPU runs (at the frame's size, as `adjustment_layer` applies them on the
+/// a device that runs `caps`, and how they mix with what is under them ([`PlanStep::Adjust`]'s
+/// `blend`): the device adjusts a frame of this size, and every enabled standard effect of the layer
+/// evaluates to an op the GPU runs (at the frame's size, as `adjustment_layer` applies them on the
 /// CPU). None sends the frame to the CPU. [`layered_at`] and [`push_adjustment`] both ask this, so
 /// [`is_cpu_frame`] knows which frames plan as one CPU image.
-fn adjustment_ops(project: &Project, seq: &Sequence, it: &TrackItem, t: Tick, scale: f32, caps: DeviceCaps) -> Option<Vec<FxOp>> {
+fn adjustment_ops(project: &Project, seq: &Sequence, it: &TrackItem, t: Tick, scale: f32, caps: DeviceCaps) -> Option<Adjusted> {
     let mt = it.effect_time_at(t);
     let (op, bl) = crate::opacity_blend(it, mt);
     let (w, h) = output_size(seq, scale);
-    if !caps.adjusts(w, h)
-        || op < 1.0 - 1e-6
-        || bl != Blend::Normal
-        || it.has_opacity_masks()
-        || !crate::adjustment_covers_output(seq, it, project, mt, scale, w, h)
-    {
+    if !caps.adjusts(w, h) {
         return None;
+    }
+    if op <= 0.0 {
+        return Some((Vec::new(), None));
     }
     let cx = crate::effects::FxCtx {
         t: mt,
@@ -373,15 +376,29 @@ fn adjustment_ops(project: &Project, seq: &Sequence, it: &TrackItem, t: Tick, sc
         frame_rate: seq.settings.frame_rate.as_f64(),
         working: seq.settings.color.working,
     };
-    it.effects
-        .iter()
-        .filter(|e| e.enabled && e.def().is_some_and(|d| !d.intrinsic))
+    let chain = it.effects.iter().filter(|e| e.enabled && e.def().is_some_and(|d| !d.intrinsic));
+    let mut ops: Vec<FxOp> = chain
         .map(|e| {
-            let gpu = e.masks.iter().all(|m| m.mode == filmcraft_project::MaskMode::None) && crate::gpufx::GPU_EFFECTS.contains(&e.effect.as_str());
-            if gpu { FxOp::eval(e, &cx, w, h).filter(FxOp::gpu_ok) } else { None }
+            let op = if crate::gpufx::on_gpu(&e.effect) { FxOp::eval(e, &cx, w, h).filter(FxOp::gpu_ok)? } else { return None };
+            Some(op.within(crate::mask::effect_cover(e, &cx, (0, 0), (w, h))))
         })
-        .collect()
+        .collect::<Option<_>>()?;
+    let cover = crate::adjustment_cover(project, seq, it, mt, scale, (w, h));
+    if bl == Blend::Normal {
+        // (without effects the picture mixed with itself)
+        if !ops.is_empty() && (cover.is_some() || op < 1.0 - 1e-6) {
+            ops = vec![FxOp::Masked(Box::new(Masked { ops, cover, opacity: op, keep: true }))];
+        }
+        return Some((ops, None));
+    }
+    if cover.is_some() {
+        ops.push(FxOp::Masked(Box::new(Masked { ops: Vec::new(), cover, opacity: 1.0, keep: false })));
+    }
+    Some((ops, Some((bl, op))))
 }
+
+/// What [`PlanStep::Adjust`] holds.
+type Adjusted = (Vec<FxOp>, Option<(Blend, f32)>);
 
 /// Whether the frame of `seq` at `t` and render `scale` can be planned as layers for a device that
 /// runs `caps`: no adjustment layer it can't run ([`adjustment_ops`]) and no transition the
@@ -417,7 +434,7 @@ pub(crate) fn layered_at(project: &Project, seq: &Sequence, t: Tick, scale: f32,
 /// already then).
 fn push_adjustment(sc: Scene, item: &TrackItem, out: &mut PlanStack) {
     match adjustment_ops(sc.project, sc.seq, item, sc.t, sc.opts.scale, sc.caps) {
-        Some(ops) => out.push_adjust(ops),
+        Some((ops, blend)) => out.push_adjust(ops, blend),
         None => out.cpu_only = true,
     }
 }
@@ -598,9 +615,7 @@ fn push_item(sc: Scene, item: &TrackItem, extra_opacity: f32, blend: Option<Blen
     }
     // Graphic clips without standard effects: the layers are rasterised (cached) into one tight
     // image the GPU places as a layer.
-    if !(opts.effects && item.has_standard_effects() || item.has_opacity_masks())
-        && project.item(item.item).is_some_and(|p| matches!(p.kind, ItemKind::Graphic { .. }))
-    {
+    if !(opts.effects && item.has_standard_effects() || item.has_opacity_masks()) && is_graphic(project, item) {
         let Some(size) = crate::source_size(project, item.item) else { return };
         let (w, h) = output_size(seq, opts.scale);
         let m = Affine::scale(opts.scale as f64, opts.scale as f64).then_apply(&motion_matrix(seq, item, size, None, mt));
@@ -621,10 +636,28 @@ fn push_item(sc: Scene, item: &TrackItem, extra_opacity: f32, blend: Option<Blen
         out.push(PlanLayer { opacity: op * layer.opacity * extra_opacity, blend: bl, ..layer });
         return;
     }
+    // VixL: a title whose effects all stand still is drawn once and kept: the same frame each time,
+    // so that the compositor converts and uploads it once
+    let still = match crate::source_size(project, item.item) {
+        Some(size) if opts.effects && is_graphic(project, item) => crate::still_layers::key(item, seq, opts, size),
+        _ => None,
+    };
+    let kept = |out: &mut PlanStack| {
+        let l = still.and_then(crate::still_layers::get_frame)?;
+        if l.frame.width > 0 && l.frame.height > 0 {
+            out.push(PlanLayer::new(l.frame, Affine::translate(l.x as f64, l.y as f64), l.opacity * extra_opacity, bl));
+        }
+        Some(())
+    };
+    if kept(out).is_some() {
+        return;
+    }
     // CPU-rendered layer (standard effects): drawn by the GPU as a pre-rendered image, only the
     // rectangle it covers where it does not fill the output (VixL: less to convert and upload)
     let tc = filmcraft_time::format_time(t, seq.settings.frame_rate, seq.settings.drop_frame, filmcraft_time::TimeDisplay::Timecode, 48_000);
     match crate::item_layer_ex(project, seq, item, t, opts, sources, crate::LayerWant { tc: &tc, allow_region: true }) {
+        // (kept from here on)
+        Some(_) if kept(out).is_some() => {}
         Some(crate::Layer::Region { image, x, y, opacity, .. }) => {
             if image.w > 0 && image.h > 0 {
                 out.push(PlanLayer::new(cpu_frame(image), Affine::translate(x as f64, y as f64), opacity * extra_opacity, bl));
@@ -675,7 +708,7 @@ fn media_on_gpu(sc: Scene, item: &TrackItem) -> Drawn {
     if input.is_none() && crate::colorman::needs_management(pipe, cs, &frame) || crate::media_interpolation(item, t, &src, seq.settings.frame_rate).is_some() {
         return Drawn::No;
     }
-    if !chain.is_empty() {
+    if !chain.is_empty() || item.has_opacity_masks() {
         // GPU effect stage: the working image the CPU would decode (`base_layer`), the
         // effects evaluated for it, placed as `item_layer` places it
         let (fw, fh) = upright(&frame);
@@ -686,9 +719,10 @@ fn media_on_gpu(sc: Scene, item: &TrackItem) -> Drawn {
         let cx = crate::effects::FxCtx { px_scale: px_scale.min(crate::MAX_EFFECT_PX_SCALE), mask_scale: px_scale, ..source_cx };
         let m = crate::from_working(&placing, opts.scale, px_scale);
         let shows = canvas::shown(&m, output_size(seq, opts.scale), (lw, lh));
-        let work = Work { cx: &cx, size: (lw, lh), start: Area::picture((lw, lh)), shows };
+        let work = Work { cx: &cx, size: (lw, lh), start: Area::picture((lw, lh)), content: Area::picture((lw, lh)).rect(), shows };
         let (steps, area) = canvas::steps(chain.into_iter(), &work);
-        let Some(ops) = canvas::ops(&steps, &work) else { return Drawn::No };
+        let Some(mut ops) = canvas::ops(&steps, &work) else { return Drawn::No };
+        ops.extend(opacity_masks(item, &cx, area));
         let fx = LayerFx { size: (lw as u32, lh as u32), decimation: n as u32, turns, ops };
         let matrix = m.then_apply(&area.to_plane());
         return Drawn::Layer(Box::new(PlanLayer { frame, matrix, opacity: fold.opacity, blend: Blend::Normal, fx: Some(Arc::new(fx)), input }));
@@ -710,16 +744,23 @@ fn media_on_gpu(sc: Scene, item: &TrackItem) -> Drawn {
     Drawn::Layer(Box::new(PlanLayer { input, ..PlanLayer::new(frame, m, fold.opacity, Blend::Normal) }))
 }
 
-/// VixL: a graphic clip (a title, a caption) whose only moving part is its top effects, each one
-/// the GPU runs (a drifting or popping-in Transform, motion blur included): the picture under them
-/// is composed once on the CPU (`graphic_base`, the same frame on every frame, so it is uploaded
-/// once) and the GPU runs the effects on it each frame, as for a media clip; Transforms at the end
-/// of them only place it. Its own opacity and blend are left to the caller. None: the clip is drawn as `item_layer_ex` draws it.
+/// VixL: the masks of `item`'s Opacity as the last of its ops, on the canvas `area` its effects leave
+/// (`crate::mask::apply_opacity_masks`).
+fn opacity_masks(item: &TrackItem, cx: &crate::effects::FxCtx, area: Area) -> Option<FxOp> {
+    let cover = crate::mask::opacity_cover(item, cx.t, cx.mask_scale, (area.x, area.y), (area.w, area.h))?;
+    Some(FxOp::Masked(Box::new(Masked { ops: Vec::new(), cover: Some(cover), opacity: 1.0, keep: false })))
+}
+
+/// VixL: a graphic clip (a title, a caption) that changes from frame to frame and whose top effects
+/// the GPU runs. When only they move (a drifting or popping-in Transform, motion blur included), the
+/// picture under them is composed once on the CPU (`GraphicBase`, the same frame on every frame, so it
+/// is uploaded once); when its layers move, once a frame. The GPU runs the effects on it each frame, as
+/// for a media clip; Transforms at the end of them only place it. Its own opacity and blend are left
+/// to the caller. None: the clip is drawn as `item_layer_ex` draws it.
 fn graphic_on_gpu(project: &Project, seq: &Sequence, item: &TrackItem, t: Tick, opts: RenderOptions) -> Option<PlanLayer> {
-    if !opts.effects || item.has_opacity_masks() || !project.item(item.item).is_some_and(|p| matches!(p.kind, ItemKind::Graphic { .. })) {
+    if !opts.effects || !is_graphic(project, item) || crate::still_layers::is_still(item) {
         return None;
     }
-    let tail = crate::still_layers::moving_tail(item)?;
     // as `item_layer_ex` sizes and places a graphic's composed layers
     let src_size = crate::source_size(project, item.item)?;
     let source_cx = crate::source_cx(project, seq, item, t);
@@ -729,13 +770,12 @@ fn graphic_on_gpu(project: &Project, seq: &Sequence, item: &TrackItem, t: Tick, 
     if fold.shrink() < MIN_FOLD_SHRINK {
         return None;
     }
-    let above = crate::above_base(item, over, Some(tail), &fold);
+    let above = crate::above_base(item, over, crate::still_layers::moving_tail(item), &fold);
+    let still = crate::still_layers::still_under(item, &above);
     let moving: Vec<&filmcraft_project::EffectInstance> =
         above.iter().filter(|i| !fold.effects.contains(i)).filter_map(|i| item.effects.get(*i)).filter(|e| e.enabled).collect();
-    let gpu = |e: &&filmcraft_project::EffectInstance| {
-        crate::gpufx::GPU_EFFECTS.contains(&e.effect.as_str()) && !e.masks.iter().any(|m| m.mode != filmcraft_project::MaskMode::None)
-    };
-    if !moving.iter().all(gpu) {
+    // (with nothing above its layers there is nothing for the GPU to do)
+    if !moving.iter().all(|e| crate::gpufx::on_gpu(&e.effect)) || !still && moving.is_empty() {
         return None;
     }
     let motion = motion_matrix(seq, item, src_size, crate::source_par(project, item.item), source_cx.t);
@@ -743,14 +783,15 @@ fn graphic_on_gpu(project: &Project, seq: &Sequence, item: &TrackItem, t: Tick, 
     let size = crate::graphic_size(src_size, want);
     let px_scale = size.0 as f32 / src_size.0.max(1) as f32;
     let cx = crate::effects::FxCtx { px_scale: px_scale.min(crate::MAX_EFFECT_PX_SCALE), mask_scale: px_scale, ..source_cx };
-    let (frame, start) = crate::GraphicBase { item, above: &above, seq, opts, src_size, want, still: true }.kept(&cx)?;
+    let (frame, crate::Composed { area: start, content }) = crate::GraphicBase { item, above: &above, seq, opts, src_size, want, still }.kept(&cx)?;
     if (frame.width as usize, frame.height as usize) != (start.w, start.h) {
         return None;
     }
     let m = crate::from_working(&motion.then_apply(&fold.place), opts.scale, px_scale);
-    let work = Work { cx: &cx, size, start, shows: canvas::shown(&m, output_size(seq, opts.scale), size) };
+    let work = Work { cx: &cx, size, start, content, shows: canvas::shown(&m, output_size(seq, opts.scale), size) };
     let (steps, area) = canvas::steps(moving.into_iter(), &work);
-    let ops = canvas::ops(&steps, &work)?;
+    let mut ops = canvas::ops(&steps, &work)?;
+    ops.extend(opacity_masks(item, &cx, area));
     let fx = (!ops.is_empty()).then(|| Arc::new(LayerFx { size: (frame.width, frame.height), decimation: 1, turns: 0, ops }));
     Some(PlanLayer { frame, matrix: m.then_apply(&area.to_plane()), opacity: fold.opacity, blend: Blend::Normal, fx, input: None })
 }
@@ -803,9 +844,14 @@ pub fn execute_cpu(plan: &FramePlan) -> crate::Image {
                         let mixed = crate::transitions::apply_scaled(effect, &a, &b, *progress, *scale);
                         crate::blend::composite(&mut canvas, &mixed, 1.0, Blend::Normal);
                     }
-                    PlanStep::Adjust { ops } => {
+                    PlanStep::Adjust { ops, blend } => {
+                        let below = blend.map(|mode| (canvas.clone(), mode));
                         for op in ops {
                             op.apply(&mut canvas);
+                        }
+                        if let Some((below, (mode, opacity))) = below {
+                            let adjusted = std::mem::replace(&mut canvas, below);
+                            crate::blend::composite(&mut canvas, &adjusted, opacity, mode);
                         }
                     }
                 }

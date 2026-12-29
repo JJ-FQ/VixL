@@ -80,13 +80,22 @@ impl Scene {
 
     /// A title on a canvas the size of the sequence's frame.
     fn title(scale: f64, effects: Vec<EffectInstance>) -> Self {
-        let mut p = Project::new("t");
-        let item = p.add_item("T", Label::Rose, ItemKind::Graphic { width: W, height: H, rate: FPS }, None);
-        Self::of(p, item, SourceMap::default(), scale, effects)
+        Self::title_in((W, H), scale, effects)
     }
 
-    fn of(mut p: Project, item: ItemId, map: SourceMap, scale: f64, effects: Vec<EffectInstance>) -> Self {
-        let seq = p.new_sequence("s", SequenceSettings { width: W, height: H, frame_rate: FPS, ..Default::default() }, 1, 1, None);
+    /// One on a `size` canvas, in a sequence of that size.
+    fn title_in((width, height): (u32, u32), scale: f64, effects: Vec<EffectInstance>) -> Self {
+        let mut p = Project::new("t");
+        let item = p.add_item("T", Label::Rose, ItemKind::Graphic { width, height, rate: FPS }, None);
+        Self::in_frame((width, height), p, item, SourceMap::default(), scale, effects)
+    }
+
+    fn of(p: Project, item: ItemId, map: SourceMap, scale: f64, effects: Vec<EffectInstance>) -> Self {
+        Self::in_frame((W, H), p, item, map, scale, effects)
+    }
+
+    fn in_frame((width, height): (u32, u32), mut p: Project, item: ItemId, map: SourceMap, scale: f64, effects: Vec<EffectInstance>) -> Self {
+        let seq = p.new_sequence("s", SequenceSettings { width, height, frame_rate: FPS, ..Default::default() }, 1, 1, None);
         let mut clip = p.make_track_item(item, TrackKind::Video, Tick::ZERO, TimeRange::new(Tick::ZERO, FPS.tick_of(48)), FPS).unwrap();
         clip.effect_mut("motion").unwrap().param_mut("scale").unwrap().value = fl(scale);
         clip.effects.extend(effects);
@@ -298,6 +307,61 @@ fn a_transform_brings_the_text_past_the_frame_into_view() {
             assert!(x0 <= 40 && x1 >= 300, "{} effects under, shutter {shutter}: {x0}..{x1}", under.len());
             // one picture for every frame
             assert!(Arc::ptr_eq(&s.layer(5).frame, &s.layer(12).frame));
+        }
+    }
+}
+
+/// VixL: a title's effects run on the part of its frame that its text covers and they reach, not on all
+/// of it, and show the same as on the whole frame: glows, a shadow, a gradient laid out by the frame, a
+/// crop, a mask, and a Transform with an effect after it.
+#[test]
+fn a_titles_effects_run_only_where_its_text_is() {
+    const FRAME: (u32, u32) = (1920, 1080);
+    // the text is a corner of its frame
+    let text = |(x, y): (f64, f64)| new_text_layer("VIXL", Vec2::new(x, y), 90.0);
+    let glow = || effect("alpha_glow", &[("glow", fl(30.0))]);
+    let blur = |by: f64| effect("gaussian_blur", &[("blurriness", fl(by))]);
+    let mut masked = effect("invert", &[]);
+    masked.masks.push(Mask::new("m", MaskPath::rect(0.0, 0.0, 420.0, 1080.0)));
+    let half = effect("transform", &[("anchor", at(960.0, 540.0)), ("position", at(960.0, 540.0)), ("scale_height", fl(50.0))]);
+    let stacks: Vec<(&str, Vec<EffectInstance>)> = vec![
+        ("an effect", vec![effect("invert", &[])]),
+        ("a glow", vec![glow()]),
+        ("glows", vec![glow(), effect("drop_shadow", &[]), effect("wonder_glow", &[("radius", fl(20.0))])]),
+        ("a gradient", vec![effect("four_color_gradient", &[]), glow()]),
+        ("a ramp", vec![effect("ramp", &[]), blur(8.0)]),
+        ("a crop", vec![effect("crop", &[("left", fl(18.0))]), glow()]),
+        ("a mask", vec![masked, glow()]),
+        ("a pop-in", vec![half, glow()]),
+    ];
+    // (this one is laid out by the picture's frame, and at 100 % it leaves the picture alone)
+    let whole_frame = || effect("gradient", &[("blend", fl(100.0))]);
+    let share = |(w, h): (u32, u32)| w as f64 * h as f64 / (FRAME.0 as f64 * FRAME.1 as f64);
+    for (what, effects) in stacks {
+        // (the second one so near the corner that its glow is cut there)
+        for place in [(300.0, 200.0), (1640.0, 1010.0)] {
+            // moving, so that its effects are run on every frame
+            let moving = |over: Vec<EffectInstance>| {
+                let mut t = text(place);
+                let p = t.params.get_mut("position").unwrap();
+                p.put_keyframe(Tick::ZERO, at(place.0, place.1));
+                p.put_keyframe(FPS.tick_of(24), at(place.0 + 48.0, place.1));
+                Scene::title_in(FRAME, 100.0, [t].into_iter().chain(over).chain(effects.clone()).collect())
+            };
+            let s = moving(vec![]);
+            let l = s.layer(3);
+            let fx = l.fx.as_ref().expect("on the GPU");
+            let mut size = fx.size;
+            let mut largest = share(size);
+            for op in &fx.ops {
+                size = op.size_after(size);
+                largest = largest.max(share(size));
+            }
+            assert!(largest < 0.35, "{what} at {place:?}: works on {largest:.2} of the frame");
+            let (part, whole) = (s.frame(3, 1.0), moving(vec![whole_frame()]).frame(3, 1.0));
+            let worst = part.px.iter().zip(&whole.px).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+            assert!(worst < 2e-3, "{what} at {place:?}: {worst} off the whole frame's");
+            assert!(part.px.iter().any(|v| *v > 0.1), "{what} at {place:?}: nothing shows");
         }
     }
 }

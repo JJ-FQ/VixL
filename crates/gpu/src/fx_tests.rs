@@ -20,6 +20,8 @@ use filmcraft_render::gpufx::{FxOp, Resample};
 use filmcraft_render::plan::{LayerFx, execute_cpu};
 use filmcraft_time::Tick;
 
+mod look;
+
 const EXACT: f32 = 1e-4;
 const FLIPS: f64 = 0.01;
 
@@ -222,6 +224,12 @@ fn cases() -> Vec<(&'static str, Vec<(&'static str, ParamValue)>, bool)> {
         ("crop", vec![("left", fl(10.0)), ("top", fl(5.0)), ("right", fl(20.0)), ("bottom", fl(15.0)), ("feather", fl(12.0))], false),
         ("crop", vec![("left", fl(12.0)), ("top", fl(5.0)), ("right", fl(20.0)), ("zoom", ParamValue::Bool(true))], false),
         ("crop", vec![("left", fl(70.0)), ("right", fl(70.0)), ("feather", fl(5000.0))], false),
+        // shown at half their size or less: halved first
+        ("crop", vec![("left", fl(-300.0)), ("zoom", ParamValue::Bool(true))], false),
+        ("transform", vec![("scale_height", fl(20.0))], false),
+        ("transform", vec![("scale_height", fl(45.0)), ("rotation", fl(30.0)), ("opacity", fl(60.0))], false),
+        ("transform", vec![("scale_height", fl(1.0))], false),
+        ("transform", vec![("scale_height", fl(0.0))], false),
         ("edge_feather", vec![("amount", fl(30.0))], false),
         ("transform", vec![("scale_height", fl(150.0)), ("rotation", fl(30.0)), ("position", pt(30.0, 20.0)), ("opacity", fl(60.0))], false),
         (
@@ -396,27 +404,75 @@ fn gpu_effects_match_cpu_exactly_with_fxc() {
 }
 
 fn effects_match_cpu_exactly(dev: &wgpu::Device, q: &wgpu::Queue) {
+    // (what a window waits for when it opens)
+    let t0 = std::time::Instant::now();
     let mut c = GpuCompositor::new(dev, q);
+    eprintln!("effect stage built in {:?}", t0.elapsed());
     assert!(c.fx.is_some(), "the effect stage did not build on this device (see the log for the pipeline error)");
     let (w, h) = (67u32, 41u32);
     let px = picture(w, h);
     let frame = VideoFrame::rgba_f32(w, h, px.clone());
     let mut failures = Vec::new();
-    for (id, params, steps) in cases() {
+    let (mut seen, mut changed) = (std::collections::BTreeSet::new(), std::collections::BTreeSet::new());
+    for (id, params, steps) in cases().into_iter().chain(look::cases()) {
         let e = effect(id, &params);
-        let op = FxOp::eval(&e, &cx(Tick::ZERO, 1.0), w as usize, h as usize).unwrap_or_else(|| panic!("{id} has no GPU op"));
-        assert!(op.gpu_ok(), "{id} {params:?}: not GPU-capable");
+        let op = FxOp::eval(&e, &cx(Tick(7_000_000), 1.0), w as usize, h as usize).unwrap_or_else(|| panic!("{id} has no GPU op"));
+        if !op.gpu_ok() {
+            failures.push(format!("{id} {params:?}: not GPU-capable"));
+            continue;
+        }
         let mut cpu = filmcraft_render::Image { w: w as usize, h: h as usize, px: px.clone() };
         op.apply(&mut cpu);
         let fx = LayerFx { size: (w, h), decimation: 1, turns: 0, ops: vec![op] };
         let (_, _, gpu) = c.effect_image(&frame, &fx).expect("effect image");
         let (worst, flips) = compare(&cpu.px, &gpu);
         eprintln!("{id} {params:?}: max rel diff {worst:.2e}, {:.3}% flipped", flips * 100.0);
+        if cpu.px != px {
+            changed.insert(id);
+        }
+        seen.insert(id);
         if worst > EXACT || flips > if steps { FLIPS } else { 0.0 } {
             failures.push(format!("{id} {params:?}: {worst:.2e}, flips {flips:.4}"));
         }
     }
     assert!(failures.is_empty(), "GPU effects differ from the CPU:\n{}", failures.join("\n"));
+    // (two pictures left alone are equal too)
+    assert_eq!(seen, changed, "effects no case of which does anything");
+}
+
+/// VixL: the monitor's compositor works on half floats: every effect shows what the exact one does, to
+/// a fraction of what an 8-bit monitor can show, also over the brightest and the darkest picture.
+#[test]
+fn a_preview_shows_what_an_export_does() {
+    let Some((dev, q)) = device() else {
+        eprintln!("no GPU adapter; skipping");
+        return;
+    };
+    let (mut exact, mut preview) = (GpuCompositor::new(&dev, &q), GpuCompositor::for_preview(&dev, &q));
+    let (w, h) = (67u32, 41u32);
+    let frame = VideoFrame::rgba_f32(w, h, picture(w, h));
+    let shown = |v: f32| filmcraft_color::linear_to_srgb(v.clamp(0.0, 1.0));
+    let mut failures = Vec::new();
+    for (id, params, _) in cases().into_iter().chain(look::cases()) {
+        let op = FxOp::eval(&effect(id, &params), &cx(Tick(7_000_000), 1.0), w as usize, h as usize).expect("op");
+        let fx = LayerFx { size: (w, h), decimation: 1, turns: 0, ops: vec![op] };
+        let (_, _, a) = exact.effect_image(&frame, &fx).expect("exact");
+        let (_, _, b) = preview.effect_image(&frame, &fx).expect("preview");
+        assert!(b.iter().all(|v| v.is_finite()), "{id} {params:?}");
+        // half a step of an 8-bit monitor (a threshold may fall the other way, and sharpening forty
+        // times over sharpens the rounding too)
+        let off = a.iter().zip(&b).filter(|(a, b)| (shown(**a) - shown(**b)).abs() > 0.5 / 255.0).count();
+        let most = if matches!(id, "sharpen" | "unsharp_mask") { a.len() / 40 } else { a.len() / 250 };
+        if off > most {
+            failures.push(format!("{id} {params:?}: {off} of {} values", a.len()));
+        }
+    }
+    assert!(failures.is_empty(), "the preview differs:\n{}", failures.join("\n"));
+    // light past what a half float holds stays finite
+    let hot = VideoFrame::rgba_f32(w, h, vec![60_000.0; (w * h * 4) as usize]);
+    let ops = ["alpha_glow", "wonder_glow", "wonder_glow"].map(|id| FxOp::eval(&effect(id, &[]), &cx(Tick(0), 1.0), w as usize, h as usize).expect("op"));
+    let (_, _, lit) = preview.effect_image(&hot, &LayerFx { size: (w, h), decimation: 1, turns: 0, ops: ops.to_vec() }).expect("preview");
+    assert!(lit.iter().all(|v| v.is_finite()));
 }
 
 /// #3465 review: a neutral Three-Way Color Corrector leaves every value alone on both paths,
@@ -601,7 +657,7 @@ fn transform_motion_blur_matches_the_cpu() {
 
 /// A Transform that puts a `from`-sized image on a canvas of `to`: the mean of `samples`.
 fn onto(samples: &[Affine], to: (u32, u32), opacity: f32) -> FxOp {
-    let one = |m: &Affine| Resample { inv: m.inverse(), rect: [0, to.0, 0, to.1], opacity, size: to };
+    let one = |m: &Affine| Resample { inv: m.inverse(), rect: [0, to.0, 0, to.1], opacity, size: to, halvings: 0 };
     match samples {
         [m] => FxOp::Resample(one(m)),
         _ => FxOp::MotionResample(samples.iter().map(one).collect()),
@@ -624,6 +680,12 @@ fn a_canvas_of_another_size_matches_the_cpu() {
     let moving = [turned(40.0, 0.0), turned(60.0, 8.0), turned(80.0, 16.0)];
     let back = Affine::translate(-20.0, -10.0);
     let wide = |id: &str, params: &[(&str, ParamValue)]| FxOp::eval(&effect(id, params), &cx(Tick::ZERO, 1.0), 128, 96).expect("GPU op");
+    // the 128×96 canvas on one of 90×70, shown from an image halved `n` times
+    let small = |n: u32| {
+        let shown = Affine::scale(0.6 / (1 << n) as f64, 0.6 / (1 << n) as f64);
+        let from_half = shown.then_apply(&Affine::scale((1 << n) as f64, (1 << n) as f64));
+        Resample { inv: from_half.inverse(), rect: [0, 90, 0, 70], opacity: 0.9, size: (90, 70), halvings: n }
+    };
     let blur = || wide("gaussian_blur", &[("blurriness", fl(6.0))]);
     let sharp = || wide("unsharp_mask", &[("amount", fl(200.0)), ("radius", fl(4.0))]);
     for (what, ops, size) in [
@@ -633,6 +695,14 @@ fn a_canvas_of_another_size_matches_the_cpu() {
         ("as wide as it was high", vec![onto(&[Affine::translate(0.0, 24.0)], (40, 64), 1.0), FxOp::BlackWhite], (40, 64)),
         ("effects after", vec![FxOp::BlackWhite, onto(&moving, (128, 96), 1.0), blur(), sharp()], (128, 96)),
         ("there and back", vec![onto(&moving, (128, 96), 1.0), sharp(), onto(&[back], (w, h), 1.0), FxOp::BlackWhite], (w, h)),
+        (
+            "shrinking as it moves",
+            vec![
+                onto(&[turned(40.0, 0.0), turned(60.0, 8.0)], (128, 96), 1.0),
+                FxOp::MotionResample([1, 0, 2].map(|n| Resample { halvings: n, ..small(n) }).to_vec()),
+            ],
+            (90, 70),
+        ),
         ("one after another", vec![onto(&moving, (128, 96), 1.0), onto(&moving, (100, 90), 1.0), onto(&moving, (128, 96), 1.0)], (128, 96)),
     ] {
         let fx = LayerFx { size: (w, h), decimation: 1, turns: 0, ops };
@@ -680,9 +750,6 @@ fn hostile_parameters_are_bounded() {
         effect("offset", &[("shift", pt(f64::INFINITY, 0.0))]),
         effect("levels", &[("in_black", fl(f64::NEG_INFINITY))]),
         effect("transform", &[("scale_height", fl(1e300))]),
-        // minifying resamples (the CPU's mip path) stay on the CPU
-        effect("transform", &[("scale_height", fl(20.0))]),
-        effect("crop", &[("left", fl(-300.0)), ("zoom", ParamValue::Bool(true))]),
         effect("vignette", &[("amount", fl(f64::NAN))]),
         effect("vignette", &[("midpoint", fl(f64::INFINITY))]),
         effect("vignette", &[("roundness", fl(f64::NAN))]),
@@ -712,8 +779,15 @@ fn hostile_parameters_are_bounded() {
     }
     // huge radii: box radii capped by the image size
     let op = FxOp::eval(&effect("gaussian_blur", &[("blurriness", fl(1e30))]), &cx(Tick::ZERO, 1.0), w, h);
-    let Some(FxOp::Gaussian { rx, ry, .. }) = op else { panic!("{op:?}") };
-    assert!(rx.iter().chain(&ry).all(|r| *r as usize <= 4 * w.max(h).max(8)), "{rx:?} {ry:?}");
+    let Some(FxOp::Look(look)) = op else { panic!("{op:?}") };
+    assert!(!look.blurs.is_empty());
+    for (blur, _) in &look.blurs {
+        // (at most 64 pixels per cell, and a kernel no wider than the picture four times over)
+        for (axis, len) in [(&blur.x, w), (&blur.y, h)] {
+            assert!((1..=64).contains(&axis.n) && axis.s.is_finite(), "{axis:?}");
+            assert!(axis.s as usize <= 4 * len.max(8) && axis.cells(len as u32) as usize <= len + 8, "{axis:?}");
+        }
+    }
     let Some((dev, q)) = device() else {
         eprintln!("no GPU adapter; skipping");
         return;

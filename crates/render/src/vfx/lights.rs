@@ -3,17 +3,7 @@
 use filmcraft_project::EffectInstance;
 use rayon::prelude::*;
 
-use super::{
-    Affine, FxCtx, Image, add_light, alpha_of, blend_simple, blur_plane, bv, chv, cv, fbm, fv, generate, hash01, highlights, lerp3, lin, luma, over, pv,
-    smoothstep,
-};
-use crate::effects::gaussian;
-
-fn blurred(src: &Image, sigma: f32) -> Image {
-    let mut g = src.clone();
-    gaussian(&mut g, sigma, sigma, false);
-    g
-}
+use super::{Affine, FxCtx, Image, add_light, blend_simple, bv, chv, cv, fbm, fv, generate, hash01, highlights, lerp3, lin, luma, pv, smoothstep};
 
 /// Add `light` (premultiplied linear) to `img`: Add or Screen.
 fn add_image(img: &mut Image, light: &Image, gain: [f32; 3], screen: bool) {
@@ -31,18 +21,6 @@ fn add_image(img: &mut Image, light: &Image, gain: [f32; 3], screen: bool) {
     });
 }
 
-fn saturate_image(img: &mut Image, sat: f32) {
-    if (sat - 1.0).abs() < 1e-4 {
-        return;
-    }
-    img.px.par_chunks_mut(4).for_each(|p| {
-        let l = luma([p[0], p[1], p[2]]);
-        for v in &mut p[..3] {
-            *v = (l + (*v - l) * sat).max(0.0);
-        }
-    });
-}
-
 /// Replace the hue of a light buffer with `c` (keeping its luminance), by `k`.
 fn tint(img: &mut Image, c: [f32; 3], k: f32) {
     if k <= 0.0 {
@@ -54,67 +32,6 @@ fn tint(img: &mut Image, c: [f32; 3], k: f32) {
             p[i] += (l * c[i] * 1.5 - p[i]) * k;
         }
     });
-}
-
-/// Echo Glow: glow repeated in widening echoes that fade by Decay.
-pub fn echo_glow(img: &mut Image, e: &EffectInstance, cx: &FxCtx) {
-    let hi = highlights(img, fv(e, "threshold", cx) / 100.0, 0.1);
-    let n = fv(e, "echoes", cx).clamp(1.0, 12.0) as usize;
-    let r = fv(e, "radius", cx) * cx.px_scale * 0.5;
-    let spread = fv(e, "spread", cx).max(1.0);
-    let inten = fv(e, "intensity", cx) / 100.0;
-    let decay = 1.0 - fv(e, "decay", cx) / 100.0;
-    let col = lin(cv(e, "color", cx));
-    let layers: Vec<(Image, f32)> = (0..n).into_par_iter().map(|i| (blurred(&hi, r * spread.powi(i as i32)), decay.powi(i as i32))).collect();
-    let mut acc = Image::new(img.w, img.h);
-    for (l, wgt) in &layers {
-        acc.px.par_iter_mut().zip(l.px.par_iter()).for_each(|(a, b)| *a += b * wgt);
-    }
-    let norm = inten / layers.iter().map(|l| l.1).sum::<f32>().max(1e-6) * 2.0;
-    tint(&mut acc, col, 1.0);
-    add_image(img, &acc, [norm; 3], false);
-}
-
-/// Sobel edge strength of display luma.
-fn edges(img: &Image) -> Vec<f32> {
-    let w = img.w;
-    let mut out = vec![0.0f32; img.w * img.h];
-    out.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
-        for (x, o) in row.iter_mut().enumerate() {
-            let l = |dx: isize, dy: isize| {
-                let p = img.get_clamped(x as isize + dx, y as isize + dy);
-                filmcraft_color::linear_to_srgb(luma([p[0], p[1], p[2]]).clamp(0.0, 1.0)) * p[3].min(1.0) + 0.0
-            };
-            let gx = l(1, -1) + 2.0 * l(1, 0) + l(1, 1) - l(-1, -1) - 2.0 * l(-1, 0) - l(-1, 1);
-            let gy = l(-1, 1) + 2.0 * l(0, 1) + l(1, 1) - l(-1, -1) - 2.0 * l(0, -1) - l(1, -1);
-            *o = (gx * gx + gy * gy).sqrt() / 4.0;
-        }
-    });
-    out
-}
-
-/// Edge Glow: coloured glow along the picture's edges.
-pub fn edge_glow(img: &mut Image, e: &EffectInstance, cx: &FxCtx) {
-    let th = fv(e, "threshold", cx) / 100.0;
-    let width = fv(e, "width", cx) * cx.px_scale;
-    let r = fv(e, "radius", cx) * cx.px_scale * 0.5;
-    let inten = fv(e, "intensity", cx) / 100.0;
-    let col = lin(cv(e, "color", cx));
-    let mut m: Vec<f32> = edges(img).into_iter().map(|v| smoothstep(th, th + 0.1, v)).collect();
-    if width > 1.0 {
-        m = blur_plane(&m, img.w, img.h, width * 0.5).into_iter().map(|v| (v * 3.0).min(1.0)).collect();
-    }
-    let core = m.clone();
-    let halo = blur_plane(&m, img.w, img.h, r);
-    let mut light = Image::new(img.w, img.h);
-    light.px.par_chunks_mut(4).enumerate().for_each(|(i, p)| {
-        let v = (core[i] * 0.6 + halo[i] * 1.6) * inten;
-        p.copy_from_slice(&[col[0] * v, col[1] * v, col[2] * v, v.min(1.0)]);
-    });
-    if bv(e, "only") {
-        *img = Image::new(img.w, img.h);
-    }
-    add_image(img, &light, [1.0; 3], false);
 }
 
 /// Sum of `a^k · src(p − k·d)` for k = 0…len (an exponentially decaying streak), by doubling.
@@ -201,39 +118,6 @@ pub fn light_leaks(img: &mut Image, e: &EffectInstance, cx: &FxCtx) {
     });
 }
 
-/// RGB Split: red and blue sampled from opposite offsets (linear or radial from a centre).
-pub fn rgb_split(img: &mut Image, e: &EffectInstance, cx: &FxCtx) {
-    let amt = fv(e, "amount", cx) * cx.px_scale;
-    if amt.abs() < 1e-3 {
-        return;
-    }
-    let radial = chv(e, "mode") == 1;
-    let ang = fv(e, "angle", cx).to_radians();
-    let c = pv(e, "center", cx, img);
-    let blend = fv(e, "blend", cx) / 100.0;
-    let maxd = ((img.w as f64).hypot(img.h as f64) / 2.0) as f32;
-    let src = img.clone();
-    let w = img.w;
-    img.px.par_chunks_mut(w * 4).enumerate().for_each(|(y, row)| {
-        for x in 0..w {
-            let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
-            let (ox, oy) = if radial {
-                let (dx, dy) = (px - c.x as f32, py - c.y as f32);
-                (dx / maxd * amt, dy / maxd * amt)
-            } else {
-                (ang.cos() * amt, ang.sin() * amt)
-            };
-            let r = src.sample_bilinear(px - ox, py - oy);
-            let g = src.get(x, y);
-            let b = src.sample_bilinear(px + ox, py + oy);
-            let o = [r[0], g[1], b[2], r[3].max(g[3]).max(b[3])];
-            for k in 0..4 {
-                row[x * 4 + k] = o[k] + (g[k] - o[k]) * blend;
-            }
-        }
-    });
-}
-
 /// Volumetric Rays: light shafts radiating from a source point (radial blur of the highlights).
 pub fn volumetric_rays(img: &mut Image, e: &EffectInstance, cx: &FxCtx) {
     let c = pv(e, "center", cx, img);
@@ -276,23 +160,6 @@ pub fn volumetric_rays(img: &mut Image, e: &EffectInstance, cx: &FxCtx) {
         *img = Image::new(fw, fh);
     }
     add_image(img, &rays, col.map(|v| v * inten * 2.5), false);
-}
-
-/// Wonder Glow: a rich multi-scale glow (three radii) with saturation and colour controls.
-pub fn wonder_glow(img: &mut Image, e: &EffectInstance, cx: &FxCtx) {
-    let mut hi = highlights(img, fv(e, "threshold", cx) / 100.0, 0.15);
-    saturate_image(&mut hi, fv(e, "saturation", cx) / 100.0);
-    if bv(e, "use_color") {
-        tint(&mut hi, lin(cv(e, "color", cx)), 1.0);
-    }
-    let r = fv(e, "radius", cx) * cx.px_scale * 0.5;
-    let inten = fv(e, "intensity", cx) / 100.0;
-    let parts: Vec<(Image, f32)> = [(0.25f32, 0.45f32), (1.0, 0.35), (3.0, 0.2)].par_iter().map(|&(k, wgt)| (blurred(&hi, r * k), wgt)).collect();
-    let mut acc = Image::new(img.w, img.h);
-    for (p, wgt) in &parts {
-        acc.px.par_iter_mut().zip(p.px.par_iter()).for_each(|(a, b)| *a += b * wgt);
-    }
-    add_image(img, &acc, [inten * 1.5; 3], chv(e, "mode") == 1);
 }
 
 /// Lens Flare (26.5 rebuild): core glow, halo, ghosts along the line through the frame centre and
@@ -350,40 +217,5 @@ pub fn lens_flare(img: &mut Image, e: &EffectInstance, cx: &FxCtx) {
             let k = br * (1.0 - blend);
             add_light(p, [add[0] * tintc[0] * k, add[1] * tintc[1] * k, add[2] * tintc[2] * k]);
         }
-    });
-}
-
-/// Alpha Glow (Legacy): glow outward from the alpha edges, Start Color fading to End Color.
-pub fn alpha_glow(img: &mut Image, e: &EffectInstance, cx: &FxCtx) {
-    let r = fv(e, "glow", cx) * cx.px_scale * 0.5;
-    if r <= 0.3 {
-        return;
-    }
-    let bright = fv(e, "brightness", cx) / 255.0;
-    let sc = lin(cv(e, "start_color", cx));
-    let ec = lin(cv(e, "end_color", cx));
-    let use_end = bv(e, "use_end");
-    let fade = bv(e, "fade_out");
-    let a = alpha_of(img);
-    let g = blur_plane(&a, img.w, img.h, r);
-    img.px.par_chunks_mut(4).enumerate().for_each(|(i, p)| {
-        let gv = (g[i] * 2.0).min(1.0);
-        let k = if fade {
-            gv * bright
-        } else if gv > 0.02 {
-            bright
-        } else {
-            0.0
-        };
-        if k <= 0.0 || p[3] >= 1.0 {
-            return;
-        }
-        let col = if use_end { lerp3(ec, sc, gv) } else { sc };
-        // glow behind the layer
-        let under = [col[0] * k, col[1] * k, col[2] * k, k];
-        let front = [p[0], p[1], p[2], p[3]];
-        let mut o = under;
-        over(&mut o, front);
-        p.copy_from_slice(&o);
     });
 }

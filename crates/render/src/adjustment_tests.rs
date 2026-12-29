@@ -445,7 +445,7 @@ fn a_gpu_adjustment_layer_plans_as_an_adjust_step() {
         let plan = crate::plan::plan_frame(&s.p, s.seq, R.tick_of(12), opts, crate::plan::DeviceCaps::ALL, &s.map);
         let crate::plan::FramePlan::Composite { steps, .. } = &plan else { panic!("at {scale}: not planned as steps") };
         assert!(
-            steps.iter().any(|st| matches!(st, crate::plan::PlanStep::Adjust { ops } if ops.len() == 3)),
+            steps.iter().any(|st| matches!(st, crate::plan::PlanStep::Adjust { ops, blend: None } if ops.len() == 3)),
             "at {scale}: no Adjust step with the three effects"
         );
         let got = crate::plan::execute_cpu(&plan);
@@ -457,33 +457,98 @@ fn a_gpu_adjustment_layer_plans_as_an_adjust_step() {
     }
 }
 
-/// Every adjustment layer the GPU step doesn't cover yet keeps the whole frame on the CPU: an
-/// effect without a GPU implementation, one whose parameters the GPU doesn't run (a shrinking
-/// Transform, also one blurring its motion), an opacity below 100 %, a blend mode, a Motion that
-/// leaves part of the frame out. `is_cpu_frame` says so before planning, so the export
-/// doesn't take a GPU renderer for the frame.
+/// An ocean under an adjustment layer that inverts it.
+fn inverted() -> (Scene, ClipId) {
+    let mut s = scene(2);
+    let ocean = media(&mut s.p, &mut s.map, GeneratorSource::demo(DemoScene::OceanSunset));
+    place(&mut s.p, s.seq, 0, ocean);
+    let adj = adjustment(&mut s.p, s.seq, 1);
+    fx(&mut s, adj, "invert");
+    (s, adj)
+}
+
+/// An adjustment layer with an effect that has no GPU implementation, alone or among others, keeps the
+/// whole frame on the CPU.
 #[test]
 fn an_adjustment_layer_the_gpu_cant_run_plans_the_frame_on_the_cpu() {
-    let base = || {
-        let mut s = scene(2);
-        let ocean = media(&mut s.p, &mut s.map, GeneratorSource::demo(DemoScene::OceanSunset));
-        place(&mut s.p, s.seq, 0, ocean);
-        let adj = adjustment(&mut s.p, s.seq, 1);
-        fx(&mut s, adj, "invert");
-        (s, adj)
+    for scale in [1.0, 0.5] {
+        let opts = RenderOptions { scale, ..Default::default() };
+        for id in ["roughen_edges", "median"] {
+            let (mut s, adj) = inverted();
+            assert!(!matches!(
+                crate::plan::plan_frame(&s.p, s.seq, R.tick_of(12), opts, crate::plan::DeviceCaps::ALL, &s.map),
+                crate::plan::FramePlan::Image(_)
+            ));
+            assert!(!crate::plan::is_cpu_frame(&s.p, s.seq, R.tick_of(12), opts, crate::plan::DeviceCaps::ALL), "at {scale}: the plain layer goes to the GPU");
+            fx(&mut s, adj, id);
+            fx(&mut s, adj, "tint");
+            let plan = crate::plan::plan_frame(&s.p, s.seq, R.tick_of(12), opts, crate::plan::DeviceCaps::ALL, &s.map);
+            assert!(matches!(plan, crate::plan::FramePlan::Image(_)), "{id} at {scale}: should be rendered on the CPU");
+            assert!(
+                crate::plan::is_cpu_frame(&s.p, s.seq, R.tick_of(12), opts, crate::plan::DeviceCaps::ALL),
+                "{id} at {scale}: the export should not hand it to the GPU"
+            );
+        }
+    }
+}
+
+/// VixL: whatever an adjustment layer mixes its effects with (an opacity, a blend mode, masks of its
+/// own or of an effect, a frame that Motion makes smaller than the output, a Transform that shrinks the
+/// picture) it stays a step for the GPU, and the plan draws what the CPU renderer does.
+#[test]
+fn an_adjustment_layer_mixed_with_what_is_under_it_stays_on_the_gpu() {
+    use filmcraft_project::{Mask, MaskMode, MaskPath};
+    let mode = |name: &str| filmcraft_project::effect::BLEND_MODES.iter().position(|b| *b == name).unwrap() as u32;
+    let (multiply, screen, dissolve) = (mode("Multiply"), mode("Screen"), mode("Dissolve"));
+    let mask = |s: &mut Scene, a: ClipId, effect: &str, mode: MaskMode| {
+        let mut m = Mask::new("m", MaskPath::ellipse(filmcraft_geom::Vec2::new(150.0, 90.0), filmcraft_geom::Vec2::new(90.0, 60.0)));
+        m.feather.value = ParamValue::Float(30.0);
+        m.mode = mode;
+        clip(s, a).effect_mut(effect).unwrap().masks.push(m);
     };
-    let multiply = filmcraft_project::effect::BLEND_MODES.iter().position(|b| *b == "Multiply").unwrap() as u32;
-    let cases: Vec<(&str, Box<dyn Fn(&mut Scene, ClipId)>)> = vec![
-        ("an effect without a GPU implementation", Box::new(|s, a| fx(s, a, "emboss"))),
+    type Change<'a> = Box<dyn Fn(&mut Scene, ClipId) + 'a>;
+    let half = |s: &mut Scene, a: ClipId| set(s, a, "opacity", "opacity", ParamValue::Float(50.0));
+    let cases: Vec<(&str, Change)> = vec![
+        ("opacity 50 %", Box::new(half)),
+        ("Multiply", Box::new(|s, a| set(s, a, "opacity", "blend", ParamValue::Choice(multiply)))),
         (
-            "a Transform that shrinks the frame (the CPU's mip path)",
+            "Screen at 50 %",
+            Box::new(|s, a| {
+                set(s, a, "opacity", "blend", ParamValue::Choice(screen));
+                half(s, a);
+            }),
+        ),
+        (
+            "Dissolve at 50 %",
+            Box::new(|s, a| {
+                set(s, a, "opacity", "blend", ParamValue::Choice(dissolve));
+                half(s, a);
+            }),
+        ),
+        ("a mask on its Opacity", Box::new(|s, a| mask(s, a, "opacity", MaskMode::Add))),
+        ("a mask on its effect", Box::new(|s, a| mask(s, a, "invert", MaskMode::Subtract))),
+        ("Motion at 50 %", Box::new(|s, a| set(s, a, "motion", "scale", ParamValue::Float(50.0)))),
+        (
+            "all of it",
+            Box::new(|s, a| {
+                fx(s, a, "gaussian_blur");
+                set(s, a, "gaussian_blur", "blurriness", ParamValue::Float(12.0));
+                mask(s, a, "gaussian_blur", MaskMode::Add);
+                mask(s, a, "opacity", MaskMode::Add);
+                set(s, a, "motion", "scale", ParamValue::Float(80.0));
+                set(s, a, "opacity", "blend", ParamValue::Choice(screen));
+                half(s, a);
+            }),
+        ),
+        (
+            "a Transform that shrinks the frame",
             Box::new(|s, a| {
                 fx(s, a, "transform");
                 set(s, a, "transform", "scale_height", ParamValue::Float(40.0));
             }),
         ),
         (
-            "a shrinking Transform blurring its motion (the CPU's mip path)",
+            "a shrinking Transform blurring its motion",
             Box::new(|s, a| {
                 fx(s, a, "transform");
                 set(s, a, "transform", "shutter_override", ParamValue::Bool(true));
@@ -492,24 +557,23 @@ fn an_adjustment_layer_the_gpu_cant_run_plans_the_frame_on_the_cpu() {
                 moving(s, a);
             }),
         ),
-        ("opacity 50 %", Box::new(|s, a| set(s, a, "opacity", "opacity", ParamValue::Float(50.0)))),
-        ("Multiply", Box::new(move |s, a| set(s, a, "opacity", "blend", ParamValue::Choice(multiply)))),
-        ("Motion at 50 %", Box::new(|s, a| set(s, a, "motion", "scale", ParamValue::Float(50.0)))),
     ];
     for scale in [1.0, 0.5] {
         let opts = RenderOptions { scale, ..Default::default() };
-        let (s, _) = base();
-        assert!(!matches!(crate::plan::plan_frame(&s.p, s.seq, R.tick_of(12), opts, crate::plan::DeviceCaps::ALL, &s.map), crate::plan::FramePlan::Image(_)));
-        assert!(!crate::plan::is_cpu_frame(&s.p, s.seq, R.tick_of(12), opts, crate::plan::DeviceCaps::ALL), "at {scale}: the plain layer goes to the GPU");
+        let (s, _) = inverted();
+        let plain = render_sequence(&s.p, s.seq, R.tick_of(12), opts, &s.map);
         for (what, change) in &cases {
-            let (mut s, adj) = base();
+            let (mut s, adj) = inverted();
             change(&mut s, adj);
+            assert!(!crate::plan::is_cpu_frame(&s.p, s.seq, R.tick_of(12), opts, crate::plan::DeviceCaps::ALL), "{what} at {scale}");
             let plan = crate::plan::plan_frame(&s.p, s.seq, R.tick_of(12), opts, crate::plan::DeviceCaps::ALL, &s.map);
-            assert!(matches!(plan, crate::plan::FramePlan::Image(_)), "{what} at {scale}: should be rendered on the CPU");
-            assert!(
-                crate::plan::is_cpu_frame(&s.p, s.seq, R.tick_of(12), opts, crate::plan::DeviceCaps::ALL),
-                "{what} at {scale}: the export should not hand it to the GPU"
-            );
+            let crate::plan::FramePlan::Composite { steps, .. } = &plan else { panic!("{what} at {scale}: not planned as steps") };
+            let on_gpu = |st: &crate::plan::PlanStep| matches!(st, crate::plan::PlanStep::Adjust { ops, .. } if ops.iter().all(crate::gpufx::FxOp::gpu_ok));
+            assert!(steps.iter().any(on_gpu), "{what} at {scale}");
+            let want = render_sequence(&s.p, s.seq, R.tick_of(12), opts, &s.map);
+            assert!(max_diff(&want, &plain) > 0.05, "{what} at {scale}: changes nothing");
+            let d = max_diff(&crate::plan::execute_cpu(&plan), &want);
+            assert!(d < 2e-4, "{what} at {scale}: plan vs CPU renderer max diff {d}");
         }
     }
 }
@@ -620,7 +684,7 @@ fn a_push_under_an_adjustment_layer_plans_the_push_then_the_adjustment() {
                 let plan = crate::plan::plan_frame(&s.p, s.seq, R.tick_of(f), opts, crate::plan::DeviceCaps::ALL, &s.map);
                 let crate::plan::FramePlan::Composite { steps, .. } = &plan else { panic!("{what}: not planned as steps") };
                 assert!(
-                    matches!(steps.as_slice(), [crate::plan::PlanStep::Transition { .. }, crate::plan::PlanStep::Adjust { ops }] if ops.len() == 2),
+                    matches!(steps.as_slice(), [crate::plan::PlanStep::Transition { .. }, crate::plan::PlanStep::Adjust { ops, blend: None }] if ops.len() == 2),
                     "{what}: not the Push and then the adjustment layer"
                 );
                 let d = max_diff(&crate::plan::execute_cpu(&plan), &render_sequence(&s.p, s.seq, R.tick_of(f), opts, &s.map));

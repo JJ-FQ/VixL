@@ -20,11 +20,70 @@
 //! premultiplied working image: a masked effect is `lerp(original, effected, coverage)` per
 //! channel, an opacity mask scales the layer's premultiplied pixels.
 
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::{Arc, Mutex};
+
 use filmcraft_project::{EffectInstance, Mask, MaskMode};
 use filmcraft_time::Tick;
 use rayon::prelude::*;
 
 use crate::image::Image;
+
+/// VixL: how much of each pixel of a `w`×`h` canvas masks let through (0..1).
+#[derive(PartialEq)]
+pub struct Cover {
+    pub w: usize,
+    pub h: usize,
+    pub cov: Vec<f32>,
+    /// What it is [`kept`] under (0: not kept).
+    key: u64,
+}
+
+impl std::fmt::Debug for Cover {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Cover({}×{})", self.w, self.h)
+    }
+}
+
+/// Most bytes of covers kept between frames.
+const MAX_KEPT: usize = 128 << 20;
+
+/// VixL: the cover `make` draws, kept under what `key` hashes to: masks that hold still are drawn once,
+/// and it is the same cover each time, so that the GPU gets it once too.
+fn kept(key: impl Hash, (w, h): (usize, usize), make: impl FnOnce() -> Vec<f32>) -> Arc<Cover> {
+    static KEPT: Mutex<Vec<(u64, Arc<Cover>)>> = Mutex::new(Vec::new());
+    let mut hash = DefaultHasher::new();
+    (key, w, h).hash(&mut hash);
+    let key = hash.finish();
+    {
+        let mut kept = KEPT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(i) = kept.iter().position(|(k, _)| *k == key) {
+            let hit = kept.remove(i);
+            let cover = Arc::clone(&hit.1);
+            kept.push(hit);
+            return cover;
+        }
+    }
+    let cover = Arc::new(Cover { w, h, cov: make(), key });
+    let mut kept = KEPT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    kept.push((key, Arc::clone(&cover)));
+    let bytes = |c: &(u64, Arc<Cover>)| c.1.cov.len() * size_of::<f32>();
+    let mut held: usize = kept.iter().map(bytes).sum();
+    // the one used longest ago goes first
+    while held > MAX_KEPT && kept.len() > 1 {
+        held -= bytes(&kept.remove(0));
+    }
+    cover
+}
+
+/// The masks as they go into the key of [`kept`].
+fn hash_key(masks: &[FlatMask]) -> Vec<(Vec<[u32; 2]>, [u32; 3], bool, usize)> {
+    let one = |m: &FlatMask| {
+        let pts = m.pts.iter().map(|p| p.map(f32::to_bits)).collect();
+        (pts, [m.feather, m.expansion, m.opacity].map(f32::to_bits), m.inverted, m.mode as usize)
+    };
+    masks.iter().map(one).collect()
+}
 
 /// Flattening tolerance in working pixels.
 pub const FLATTEN_TOLERANCE: f64 = 0.05;
@@ -161,25 +220,57 @@ pub fn coverage(masks: &[FlatMask], w: usize, h: usize) -> Option<Vec<f32>> {
 
 /// Coverage of an effect's masks on a working image (`px_scale` working px per clip px).
 pub fn effect_coverage(masks: &[Mask], t: Tick, px_scale: f32, w: usize, h: usize) -> Option<Vec<f32>> {
-    coverage_at_area(masks, t, px_scale, (0, 0), (w, h))
+    coverage(&prepare(masks, t, px_scale), w, h)
 }
 
-/// `img = lerp(original, img, cov)` on premultiplied pixels.
-pub fn mix(img: &mut Image, original: &Image, cov: &[f32]) {
-    img.px.par_chunks_mut(4).zip(original.px.par_chunks(4)).zip(cov.par_iter()).for_each(|((p, o), &c)| {
-        for k in 0..4 {
-            p[k] = o[k] + (p[k] - o[k]) * c;
+/// `img = lerp(original, img, cov · opacity)` on premultiplied pixels (no cover: all of the picture).
+pub fn mix(img: &mut Image, original: &Image, cover: Option<&Cover>, opacity: f32) {
+    let w = img.w.max(1);
+    img.px.par_chunks_mut(w * 4).zip(original.px.par_chunks(w * 4)).enumerate().for_each(|(y, (row, before))| {
+        for (x, (p, o)) in row.as_chunks_mut::<4>().0.iter_mut().zip(before.as_chunks::<4>().0).enumerate() {
+            let c = opacity * cover.map_or(1.0, |c| c.at(x, y));
+            for k in 0..4 {
+                p[k] = o[k] + (p[k] - o[k]) * c;
+            }
         }
     });
 }
 
-/// Scale premultiplied pixels by coverage (opacity masks).
-pub fn scale_by(img: &mut Image, cov: &[f32]) {
-    img.px.par_chunks_mut(4).zip(cov.par_iter()).for_each(|(p, &c)| {
-        for v in p {
-            *v *= c;
+/// Scale premultiplied pixels by coverage (opacity masks) and `opacity`.
+pub fn scale_by(img: &mut Image, cover: Option<&Cover>, opacity: f32) {
+    let w = img.w.max(1);
+    img.px.par_chunks_mut(w * 4).enumerate().for_each(|(y, row)| {
+        for (x, p) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let c = opacity * cover.map_or(1.0, |c| c.at(x, y));
+            *p = p.map(|v| v * c);
         }
     });
+}
+
+impl Cover {
+    /// A cover that is not [`kept`].
+    pub fn new(w: usize, h: usize, cov: Vec<f32>) -> Self {
+        Self { w, h, cov, key: 0 }
+    }
+
+    /// The cover of a `from`-sized opaque frame that `m` places on a `to`-sized canvas.
+    pub(crate) fn frame(from: (usize, usize), m: &filmcraft_geom::Affine, to: (usize, usize)) -> Arc<Self> {
+        let key = ("frame", from, [m.a, m.b, m.c, m.d, m.e, m.f].map(f64::to_bits));
+        kept(key, to, || {
+            let placed = Image::filled(from.0, from.1, [1.0; 4]).transformed(to.0, to.1, m);
+            placed.px.as_chunks::<4>().0.iter().map(|p| p[3]).collect()
+        })
+    }
+
+    /// Both covers at once (of one size).
+    pub(crate) fn both(a: &Self, b: &Self) -> Arc<Self> {
+        kept(("both", a.key, b.key), (a.w, a.h), || a.cov.iter().zip(&b.cov).map(|(a, b)| a * b).collect())
+    }
+
+    /// (0 past its ends)
+    fn at(&self, x: usize, y: usize) -> f32 {
+        if x < self.w { self.cov.get(y * self.w + x).copied().unwrap_or(0.0) } else { 0.0 }
+    }
 }
 
 /// Apply an effect limited to its masks (Premiere: a masked effect only applies inside the mask).
@@ -190,19 +281,24 @@ pub fn apply_effect(img: &mut Image, e: &EffectInstance, cx: &crate::effects::Fx
 /// VixL: `apply` (what effect `e` does) limited to the masks of `e`, on a canvas whose top left is
 /// at `at` of the clip's picture (`crate::canvas`): masks are drawn on the picture.
 pub(crate) fn masked(img: &mut Image, e: &EffectInstance, cx: &crate::effects::FxCtx, at: (i64, i64), apply: impl FnOnce(&mut Image)) {
-    let cov = if e.enabled { coverage_at_area(&e.masks, cx.t, cx.mask_scale, at, (img.w, img.h)) } else { None };
-    let Some(cov) = cov else {
+    let Some(cover) = effect_cover(e, cx, at, (img.w, img.h)) else {
         apply(img);
         return;
     };
     let original = img.clone();
     apply(img);
-    mix(img, &original, &cov);
+    mix(img, &original, Some(&cover), 1.0);
 }
 
-/// VixL: [`effect_coverage`] on a canvas whose top left is at `at` of the picture.
-fn coverage_at_area(masks: &[Mask], t: Tick, px_scale: f32, at: (i64, i64), (w, h): (usize, usize)) -> Option<Vec<f32>> {
-    if masks.is_empty() {
+/// VixL: the cover of `e`'s masks on a `size` canvas whose top left is at `at` of the clip's picture.
+/// None: it applies everywhere.
+pub(crate) fn effect_cover(e: &EffectInstance, cx: &crate::effects::FxCtx, at: (i64, i64), size: (usize, usize)) -> Option<Arc<Cover>> {
+    if e.enabled { cover(&e.masks, cx.t, cx.mask_scale, at, size) } else { None }
+}
+
+/// VixL: [`effect_coverage`] on a canvas whose top left is at `at` of the picture, [`kept`].
+fn cover(masks: &[Mask], t: Tick, px_scale: f32, at: (i64, i64), (w, h): (usize, usize)) -> Option<Arc<Cover>> {
+    if masks.iter().all(|m| m.mode == MaskMode::None) {
         return None;
     }
     let mut flat = prepare(masks, t, px_scale);
@@ -211,15 +307,22 @@ fn coverage_at_area(masks: &[Mask], t: Tick, px_scale: f32, at: (i64, i64), (w, 
             *p = [p[0] - at.0 as f32, p[1] - at.1 as f32];
         }
     }
-    coverage(&flat, w, h)
+    let everywhere = || vec![1.0; w * h];
+    Some(kept(("masks", hash_key(&flat)), (w, h), || coverage(&flat, w, h).unwrap_or_else(everywhere)))
+}
+
+/// VixL: the cover of the masks of an item's Opacity effect, on a `size` canvas whose top left is at
+/// `at` of the clip's picture, which the masks are drawn on. None without masks.
+pub(crate) fn opacity_cover(item: &filmcraft_project::TrackItem, t: Tick, px_scale: f32, at: (i64, i64), size: (usize, usize)) -> Option<Arc<Cover>> {
+    let op = item.effect("opacity").filter(|e| e.enabled)?;
+    cover(&op.masks, t, px_scale, at, size)
 }
 
 /// Apply the masks of an item's Opacity effect to its layer (before Motion), if any. The layer's
 /// top left is at `at` of the clip's picture, which the masks are drawn on.
 pub fn apply_opacity_masks(img: &mut Image, item: &filmcraft_project::TrackItem, t: Tick, px_scale: f32, at: (i64, i64)) {
-    let Some(op) = item.effect("opacity").filter(|e| e.enabled && !e.masks.is_empty()) else { return };
-    if let Some(cov) = coverage_at_area(&op.masks, t, px_scale, at, (img.w, img.h)) {
-        scale_by(img, &cov);
+    if let Some(cover) = opacity_cover(item, t, px_scale, at, (img.w, img.h)) {
+        scale_by(img, Some(&cover), 1.0);
     }
 }
 

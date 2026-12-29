@@ -470,7 +470,7 @@ fn gpu_masked_mix_matches_cpu() {
     let gpu = g.mix(&masks, w, h, &original.px, &effected.px).expect("gpu mix");
     let cov = filmcraft_render::mask::coverage(&masks, w, h).unwrap();
     let mut cpu = effected.clone();
-    filmcraft_render::mask::mix(&mut cpu, &original, &cov);
+    filmcraft_render::mask::mix(&mut cpu, &original, Some(&filmcraft_render::mask::Cover::new(w, h, cov.clone())), 1.0);
     let worst = cpu.px.iter().zip(&gpu).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
     eprintln!("masked mix: max |cpu − gpu| = {worst:e}");
     assert!(worst < 2e-4, "{worst}");
@@ -608,7 +608,8 @@ fn hdr_input_gpu_matches_cpu() {
 #[test]
 fn gpu_adjustment_step_matches_cpu_between_layers() {
     use filmcraft_project::ParamValue;
-    use filmcraft_render::gpufx::FxOp;
+    use filmcraft_render::gpufx::{FxOp, Masked};
+    use filmcraft_render::mask::Cover;
     let Some((dev, q)) = device() else {
         eprintln!("no GPU adapter; skipping");
         return;
@@ -659,13 +660,33 @@ fn gpu_adjustment_step_matches_cpu_between_layers() {
         effect("lumetri", &[("contrast", 20.0), ("exposure", -0.25), ("vignette_amount", -3.0)]),
     ];
     let ops: Vec<FxOp> = chain.iter().map(|e| FxOp::eval(e, &cx, w, h).filter(FxOp::gpu_ok).expect("GPU op")).collect();
-    let plan =
-        FramePlan::Composite { width: w, height: h, steps: vec![PlanStep::Layers(vec![below]), PlanStep::Adjust { ops }, PlanStep::Layers(vec![above])] };
-    let reference = execute_cpu(&plan);
+    // the same effects as they are, weakened inside a mask, and blended over the picture: all of
+    // them, inside the mask, or some of their pixels
+    let cover = Arc::new(Cover::new(w, h, (0..w * h).map(|i| ((i % w) as f32 / 40.0).min(1.0)).collect()));
+    let masked = |ops: Vec<FxOp>, opacity, keep| FxOp::Masked(Box::new(Masked { ops, cover: Some(cover.clone()), opacity, keep }));
+    let inside = |ops: &[FxOp]| [ops, &[masked(Vec::new(), 1.0, false)]].concat();
+    for (ops, blend) in [
+        (ops.clone(), None),
+        (vec![masked(ops.clone(), 0.6, true)], None),
+        (vec![FxOp::Masked(Box::new(Masked { ops: ops.clone(), cover: None, opacity: 0.3, keep: true }))], None),
+        (ops.clone(), Some((Blend::Multiply, 1.0))),
+        (inside(&ops), Some((Blend::Screen, 0.5))),
+        (inside(&ops), Some((Blend::Dissolve, 0.5))),
+    ] {
+        let steps = vec![PlanStep::Layers(vec![below.clone()]), PlanStep::Adjust { ops, blend }, PlanStep::Layers(vec![above.clone()])];
+        adjustment_step_matches_cpu((&dev, &q), &FramePlan::Composite { width: w, height: h, steps });
+    }
+}
+
+fn adjustment_step_matches_cpu((dev, q): (&wgpu::Device, &wgpu::Queue), plan: &FramePlan) {
+    let FramePlan::Composite { width, height, steps } = plan else { panic!("steps") };
+    let (w, h) = (*width, *height);
+    let dissolves = steps.iter().any(|s| matches!(s, PlanStep::Adjust { blend: Some((Blend::Dissolve, _)), .. }));
+    let reference = execute_cpu(plan);
     // with the effect stage the step runs on the GPU; without one (a device that fails its
     // validation) the frame is composited on the CPU, with the same picture
     for stage in [true, false] {
-        let mut c = GpuCompositor::new(&dev, &q);
+        let mut c = GpuCompositor::new(dev, q);
         if stage && c.fx.is_none() {
             eprintln!("no effect stage on this device; skipping its half");
             continue;
@@ -674,11 +695,11 @@ fn gpu_adjustment_step_matches_cpu_between_layers() {
             c.fx = None;
         }
         // the Program monitor's path (sRGB over black)
-        c.composite_prepared(&plan, Some(&prepare(&plan)));
+        c.composite_prepared(plan, Some(&prepare(plan)));
         if stage {
             // the next frame reuses the step's working textures instead of making them again
             let created = c.fx.as_ref().map(fx::FxStage::created);
-            c.composite_prepared(&plan, Some(&prepare(&plan)));
+            c.composite_prepared(plan, Some(&prepare(plan)));
             assert_eq!(c.fx.as_ref().map(fx::FxStage::created), created, "the second frame made new working textures");
         }
         let (_, _, gpu) = c.read_output().expect("readback");
@@ -696,14 +717,16 @@ fn gpu_adjustment_step_matches_cpu_between_layers() {
         eprintln!("adjustment step, stage {stage}: p99 {p99}, mean {mean:.3}");
         assert!(p99 <= 6 && mean < 1.5, "adjustment step, stage {stage}: p99 {p99}, mean {mean}");
         // the export's path (linear premultiplied f32, no resolve)
-        let (ew, eh, px) = c.render_export_prepared(&plan, Some(&prepare(&plan))).expect("export render");
+        let (ew, eh, px) = c.render_export_prepared(plan, Some(&prepare(plan))).expect("export render");
         assert_eq!((ew as usize, eh as usize), (w, h));
         let worst = px.iter().zip(&reference.px).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
         eprintln!("adjustment step, stage {stage}, export: max |GPU - CPU| {worst}");
-        assert!(worst < 0.02, "stage {stage}: export render of the adjustment step differs by {worst}");
+        // (Dissolve shows a pixel or not: one of them may land on the other side)
+        let off = px.iter().zip(&reference.px).filter(|(a, b)| (*a - *b).abs() >= 0.02).count();
+        assert!(off <= if dissolves { px.len() / 1000 } else { 0 }, "stage {stage}: export render of the adjustment step differs by {worst} ({off} values)");
         let i = (30 * w + 55) * 4;
         assert_eq!(px.get(i..i + 4), Some(&[0.0, 0.0, 1.0, 1.0][..]), "the layer above the adjustment layer is untouched");
-        let (ew8, eh8, rgba8) = c.render_export_rgba8_prepared(&plan, Some(&prepare(&plan))).expect("export rgba8 render");
+        let (ew8, eh8, rgba8) = c.render_export_rgba8_prepared(plan, Some(&prepare(plan))).expect("export rgba8 render");
         assert_eq!((ew8 as usize, eh8 as usize), (w, h));
         assert_eq!(rgba8, filmcraft_render::Image { w, h, px }.over_black_rgba8(), "stage {stage}: export rgba8 matches float export over black");
         let want = if stage { (4, 0) } else { (0, 3) };

@@ -3,10 +3,11 @@
 use filmcraft_project::EffectInstance;
 use rayon::prelude::*;
 
-use super::{
-    Affine, FxCtx, Image, Tick, Vec2, affine_warp, blend_simple, bv, chv, clip_progress, cv, ease, fbm, fv, lin, noise1, offv, over, place, pv, smoothstep,
-};
-use crate::effects::{warp, warp_opt};
+use crate::gpufx::FxOp;
+use crate::look::{Look, Project, Shade};
+
+use super::{Affine, FxCtx, Image, Tick, Vec2, affine_warp, bv, chv, clip_progress, cv, ease, fbm, fv, lin, noise1, offv, place, pv, smoothstep};
+use crate::effects::warp;
 
 /// 3×3 projective matrix, row-major, mapping (x, y, 1).
 pub(crate) type H3 = [f64; 9];
@@ -37,7 +38,7 @@ pub(crate) fn h_inverse(m: &H3) -> Option<H3> {
     Some([co[0] / det, co[3] / det, co[6] / det, co[1] / det, co[4] / det, co[7] / det, co[2] / det, co[5] / det, co[8] / det])
 }
 
-#[inline]
+#[cfg(test)]
 pub(crate) fn h_apply(m: &H3, x: f64, y: f64) -> Option<(f64, f64)> {
     let w = m[6] * x + m[7] * y + m[8];
     if w.abs() < 1e-12 {
@@ -46,71 +47,176 @@ pub(crate) fn h_apply(m: &H3, x: f64, y: f64) -> Option<(f64, f64)> {
     Some(((m[0] * x + m[1] * y + m[2]) / w, (m[3] * x + m[4] * y + m[5]) / w))
 }
 
-/// Corner Pin: the layer's corners moved to four points (a projective warp).
-pub fn corner_pin(img: &mut Image, e: &EffectInstance, cx: &FxCtx) {
-    let (w, h) = (img.w as f64, img.h as f64);
-    let q = [pv(e, "upper_left", cx, img), pv(e, "upper_right", cx, img), pv(e, "lower_right", cx, img), pv(e, "lower_left", cx, img)];
-    let ident = [Vec2::new(0.0, 0.0), Vec2::new(w, 0.0), Vec2::new(w, h), Vec2::new(0.0, h)];
-    if q.iter().zip(&ident).all(|(a, b)| (*a - *b).length() < 1e-6) {
-        return;
-    }
-    let Some(inv) = h_inverse(&square_to_quad(q)) else { return };
-    warp_opt(img, |x, y| {
-        let (u, v) = h_apply(&inv, x, y)?;
-        (u >= -1e-3 && v >= -1e-3 && u <= 1.0 + 1e-3 && v <= 1.0 + 1e-3).then_some((u * w, v * h))
-    });
+/// VixL: Corner Pin, Basic 3D and 3D Rotate on a `w`×`h` picture as one projective map. None where they
+/// change nothing.
+pub(crate) fn projection(e: &EffectInstance, cx: &FxCtx, w: usize, h: usize) -> Option<Project> {
+    let img = Image { w, h, px: Vec::new() };
+    let (fw, fh) = (w as f64, h as f64);
+    let center = (fw / 2.0, fh / 2.0);
+    let (m, slack, front) = match e.effect.as_str() {
+        // the layer's corners moved to four points
+        "corner_pin" => {
+            let q = [pv(e, "upper_left", cx, &img), pv(e, "upper_right", cx, &img), pv(e, "lower_right", cx, &img), pv(e, "lower_left", cx, &img)];
+            let ident = [Vec2::new(0.0, 0.0), Vec2::new(fw, 0.0), Vec2::new(fw, fh), Vec2::new(0.0, fh)];
+            if q.iter().zip(&ident).all(|(a, b)| (*a - *b).length() < 1e-6) {
+                return None;
+            }
+            let i = h_inverse(&square_to_quad(q))?;
+            let around = |r: usize| i[r] * center.0 + i[r + 1] * center.1 + i[r + 2];
+            let m = [i[0] * fw, i[1] * fw, around(0) * fw, i[3] * fh, i[4] * fh, around(3) * fh, i[6], i[7], around(6)];
+            (m, [fw * 1e-3, fh * 1e-3], false)
+        }
+        // turned about its vertical axis, then its horizontal one, at a distance
+        "basic_3d" => {
+            let (ss, cs) = (fv(e, "swivel", cx) as f64).to_radians().sin_cos();
+            let (st, ct) = (fv(e, "tilt", cx) as f64).to_radians().sin_cos();
+            let focal = fw.max(fh) * 1.2;
+            // authored in full-resolution pixels; the focal length follows the working image (#1920)
+            let far = focal + fv(e, "distance", cx) as f64 * cx.px_scale as f64 * 10.0;
+            (plane([cs, 0.0, -ss], [ss * st, ct, cs * st], [ss * ct, -st, cs * ct], focal, far, center), [2.0; 2], true)
+        }
+        // turned about its centre (X, then Y, then Z) with perspective
+        _ => {
+            let turn = |id: &str| (fv(e, id, cx) as f64).to_radians();
+            let (ax, ay, az) = (turn("rot_x"), turn("rot_y"), turn("rot_z"));
+            let z = fv(e, "z", cx) as f64 * cx.px_scale as f64;
+            if ax.abs() < 1e-9 && ay.abs() < 1e-9 && az.abs() < 1e-9 && z.abs() < 1e-9 {
+                return None;
+            }
+            let persp = fv(e, "perspective", cx).clamp(0.0, 100.0) as f64;
+            let focal = if persp <= 0.0 { 1e7 } else { fw.max(fh) * (0.6 + (100.0 - persp) / 100.0 * 4.0) };
+            let ((sx, cxr), (sy, cy), (sz, cz)) = (ax.sin_cos(), ay.sin_cos(), az.sin_cos());
+            // the columns of R = Rz · Ry · Rx (screen y down; positive Z is clockwise like Rotation)
+            let u = [cz * cy, sz * cy, -sy];
+            let v = [cz * sy * sx - sz * cxr, sz * sy * sx + cz * cxr, cy * sx];
+            let n = [cz * sy * cxr + sz * sx, sz * sy * cxr - cz * sx, cy * cxr];
+            if bv(e, "hide_back") && n[2] < 0.0 {
+                return Some(Project { h: [0.0; 9], center: [0.0; 2], slack: [0.0; 2], front: true });
+            }
+            (plane(u, v, n, focal, focal + z, center), [2.0; 2], true)
+        }
+    };
+    // (any multiple of the map is the same one: keep its divisor near 1)
+    let size = (m[6].abs() * center.0 + m[7].abs() * center.1 + m[8].abs()).max(1e-300);
+    Some(Project { h: m.map(|v| (v / size) as f32), center: [center.0 as f32, center.1 as f32], slack: slack.map(|v| v as f32), front })
 }
 
-/// Magnify (and Magnify (Legacy)): a circular or square loupe.
-pub fn magnify(img: &mut Image, e: &EffectInstance, cx: &FxCtx) {
-    let c = pv(e, "center", cx, img);
-    let m = (fv(e, "magnification", cx) / 100.0).max(0.01) as f64;
-    let r = fv(e, "size", cx) * cx.px_scale;
-    let fe = fv(e, "feather", cx) * cx.px_scale;
-    let op = fv(e, "opacity", cx) / 100.0;
-    let square = chv(e, "shape") == 1;
-    let mode = chv(e, "mode");
-    let src = img.clone();
-    let w = img.w;
-    img.px.par_chunks_mut(w * 4).enumerate().for_each(|(y, row)| {
-        for x in 0..w {
-            let (dx, dy) = (x as f64 + 0.5 - c.x, y as f64 + 0.5 - c.y);
-            let d = if square { dx.abs().max(dy.abs()) } else { dx.hypot(dy) } as f32;
-            let k = if fe > 0.0 { ((r - d) / fe).clamp(0.0, 1.0) } else { (r - d + 0.5).clamp(0.0, 1.0) } * op;
-            if k <= 0.0 {
-                continue;
-            }
-            let s = src.sample_bilinear((c.x + dx / m) as f32, (c.y + dy / m) as f32);
-            let p = &mut row[x * 4..x * 4 + 4];
-            let base = Image::unpremul([p[0], p[1], p[2], p[3]]);
-            let sc = Image::unpremul(s);
-            let mixed = blend_simple(mode, base, sc);
-            let a = s[3];
-            let out = [mixed[0] * a, mixed[1] * a, mixed[2] * a, a];
-            for i in 0..4 {
-                p[i] += (out[i] - p[i]) * k;
-            }
-        }
-    });
+/// The map of a picture lying in the plane through (0, 0, `far`) with the axes `u`, `v` and the normal
+/// `n`, as seen from the origin at `focal` pixels: from pixels relative to `center` to source pixels,
+/// its divisor positive in front of the eye.
+fn plane(u: [f64; 3], v: [f64; 3], n: [f64; 3], focal: f64, far: f64, center: (f64, f64)) -> H3 {
+    // a ray d = (x, y, focal) meets the plane at d · t, t = n·c / n·d, c = (0, 0, far)
+    let nc = n[2] * far;
+    let s = if nc < 0.0 { -1.0 } else { 1.0 };
+    let den = [n[0], n[1], n[2] * focal].map(|k| k * s);
+    let row = |a: [f64; 3], mid: f64| {
+        let d = [a[0], a[1], a[2] * focal];
+        [0, 1, 2].map(|i| s * nc * d[i] + (mid - a[2] * far) * den[i])
+    };
+    let (a, b) = (row(u, center.0), row(v, center.1));
+    [a[0], a[1], a[2], b[0], b[1], b[2], den[0], den[1], den[2]]
 }
 
-/// Spherize: wraps the layer around a sphere of the given radius (centre magnified 2×).
-pub fn spherize(img: &mut Image, e: &EffectInstance, cx: &FxCtx) {
-    let r = (fv(e, "radius", cx) * cx.px_scale) as f64;
-    if r < 0.5 {
-        return;
-    }
-    let c = pv(e, "center", cx, img);
-    warp(img, |x, y| {
-        let (dx, dy) = (x - c.x, y - c.y);
-        let d = dx.hypot(dy);
-        if d >= r || d < 1e-9 {
-            return (x, y);
+/// VixL: the effects that only move, turn or scale the whole picture (Move, Spin, Wiggle, Grow, Shrink,
+/// Camera Shake, Spacer), on a `w`×`h` one. None for other effects.
+pub(crate) fn placement(e: &EffectInstance, cx: &FxCtx, w: usize, h: usize) -> Option<FxOp> {
+    let img = Image { w, h, px: Vec::new() };
+    let mid = Vec2::new(w as f64 / 2.0, h as f64 / 2.0);
+    let placed = |maps: Vec<Affine>| {
+        if maps.iter().all(Affine::is_identity) {
+            return Some(FxOp::Chain(Vec::new()));
         }
-        let n = d / r;
-        let k = 1.0 - 0.5 * (1.0 - n * n).sqrt();
-        (c.x + dx * k, c.y + dy * k)
-    });
+        let samples: Vec<(Affine, f32)> = maps.into_iter().map(|m| (m, 1.0)).collect();
+        Some(FxOp::place(&samples, (w, h), (w, h)))
+    };
+    match e.effect.as_str() {
+        "grow" | "shrink" => {
+            let p = ease(chv(e, "easing"), clip_progress(cx));
+            let (a, b) = (fv(e, "from", cx) as f64, fv(e, "to", cx) as f64);
+            placed(vec![place(pv(e, "center", cx, &img), Vec2::ZERO, ((a + (b - a) * p) / 100.0).max(1e-4), 0.0)])
+        }
+        "spin" => {
+            let p = ease(chv(e, "easing"), clip_progress(cx));
+            placed(vec![place(pv(e, "center", cx, &img), Vec2::ZERO, (fv(e, "scale", cx) as f64 / 100.0).max(1e-4), fv(e, "amount", cx) as f64 * p)])
+        }
+        "wiggle" => {
+            let t = cx.seconds * fv(e, "frequency", cx) as f64;
+            let seed = fv(e, "seed", cx).max(0.0) as u64;
+            let amt = (fv(e, "amount", cx) * cx.px_scale) as f64;
+            let dims = chv(e, "dimensions");
+            let ox = if dims == 2 { 0.0 } else { noise1(t, 0, seed) as f64 * amt * 1.6 };
+            let oy = if dims == 1 { 0.0 } else { noise1(t, 1, seed) as f64 * amt * 1.6 };
+            let rot = noise1(t, 2, seed) as f64 * fv(e, "rotation", cx) as f64 * 1.6;
+            let sc = 1.0 + noise1(t, 3, seed) as f64 * fv(e, "scale", cx) as f64 / 100.0 * 1.6;
+            placed(vec![place(mid, Vec2::new(ox, oy), sc.max(1e-3), rot)])
+        }
+        // the layer slides from Offset From to Offset To across the clip
+        "move" => {
+            let (p, kind) = (clip_progress(cx), chv(e, "easing"));
+            let (a, b) = (offv(e, "from", cx), offv(e, "to", cx));
+            let blur = fv(e, "motion_blur", cx) as f64 / 100.0;
+            let span = cx.env.map_or(0.0, |env| 1.0 / (env.frame_rate() * env.clip_seconds()).max(1.0));
+            let at = |k: f64| place(mid, a + (b - a) * ease(kind, p + k * blur * span), 1.0, 0.0);
+            placed(motion(blur > 0.0 && span > 0.0, at))
+        }
+        // layered smooth noise on position, rotation and zoom
+        "camera_shake" => {
+            let freq = fv(e, "frequency", cx) as f64;
+            let seed = fv(e, "seed", cx).max(0.0) as u64;
+            let amt = (fv(e, "amount", cx) * cx.px_scale) as f64;
+            let rot = fv(e, "rotation", cx) as f64;
+            let zoom = fv(e, "zoom", cx) as f64 / 100.0;
+            let octaves = fv(e, "complexity", cx).clamp(1.0, 6.0) as usize;
+            let blur = fv(e, "motion_blur", cx) as f64 / 100.0;
+            let fps = cx.env.map_or(30.0, |env| env.frame_rate());
+            let shake = |t: f64, ch: u64| -> f64 {
+                let (mut s, mut a, mut f, mut norm) = (0.0, 1.0, 1.0, 0.0);
+                for o in 0..octaves {
+                    s += noise1(t * freq * f, ch * 10 + o as u64, seed) as f64 * a;
+                    norm += a;
+                    a *= 0.5;
+                    f *= 2.0;
+                }
+                s / norm * 1.6
+            };
+            let at = |k: f64| {
+                let t = cx.seconds + k * blur / fps;
+                // zoom in a little with the shake so edges stay covered
+                let s = 1.0 + zoom * (0.5 + 0.5 * shake(t, 3));
+                place(mid, Vec2::new(shake(t, 0) * amt, shake(t, 1) * amt), s, shake(t, 2) * rot)
+            };
+            placed(motion(blur > 0.0, at))
+        }
+        // the layer inside margins (scaled to fit), with rounded corners and an optional background fill
+        "spacer" => {
+            let k = cx.px_scale as f64;
+            let l = fv(e, "left", cx) as f64 * k;
+            let side = |id: &str| if bv(e, "uniform") { l } else { fv(e, id, cx) as f64 * k };
+            let (t, r, b) = (side("top"), side("right"), side("bottom"));
+            let (fw, fh) = (w as f64, h as f64);
+            let (bw, bh) = ((fw - l - r).max(1.0), (fh - t - b).max(1.0));
+            let s = (bw / fw).min(bh / fh);
+            let (dw, dh) = (fw * s, fh * s);
+            let (x0, y0) = (l + (bw - dw) / 2.0, t + (bh - dh) / 2.0);
+            let m = Affine::translate(x0, y0).then_apply(&Affine::scale(s, s));
+            let mut ops = vec![FxOp::place(&[(m, 1.0)], (w, h), (w, h))];
+            let radius = (fv(e, "radius", cx) as f64 * k).min(dw.min(dh) / 2.0) as f32;
+            let fill = bv(e, "fill").then(|| lin(cv(e, "color", cx)));
+            if radius > 0.0 || fill.is_some() {
+                // (no rounded corners: nothing is cut)
+                let rect = if radius > 0.0 { [x0, y0, x0 + dw, y0 + dh].map(|v| v as f32) } else { [-1e6, -1e6, 1e6, 1e6] };
+                let round = Shade::RoundRect { rect, radius: radius.max(0.0), feather: 0.0, border: 0.0, border_color: [0.0; 3], fill };
+                ops.push(FxOp::Look(Look::shade(round)));
+            }
+            Some(FxOp::Chain(ops))
+        }
+        _ => None,
+    }
+}
+
+/// The map at each of five moments across the shutter (or at its middle alone).
+fn motion(blurred: bool, at: impl Fn(f64) -> Affine) -> Vec<Affine> {
+    if blurred { (0..5).map(|i| at(i as f64 / 4.0 - 0.5)).collect() } else { vec![at(0.0)] }
 }
 
 /// Turbulent Displace: fractal-noise displacement (turbulent, bulge, twist, directional), with
@@ -178,84 +284,6 @@ pub fn turbulent_displace(img: &mut Image, e: &EffectInstance, cx: &FxCtx) {
     });
 }
 
-/// 3D Rotate: rotates the layer about its centre in 3-D (X, then Y, then Z) with perspective.
-pub fn rotate_3d(img: &mut Image, e: &EffectInstance, cx: &FxCtx) {
-    let (ax, ay, az) = ((fv(e, "rot_x", cx) as f64).to_radians(), (fv(e, "rot_y", cx) as f64).to_radians(), (fv(e, "rot_z", cx) as f64).to_radians());
-    let z = fv(e, "z", cx) as f64 * cx.px_scale as f64;
-    if ax.abs() < 1e-9 && ay.abs() < 1e-9 && az.abs() < 1e-9 && z.abs() < 1e-9 {
-        return;
-    }
-    let persp = fv(e, "perspective", cx).clamp(0.0, 100.0) as f64;
-    let (w, h) = (img.w as f64, img.h as f64);
-    let f = if persp <= 0.0 { 1e7 } else { w.max(h) * (0.6 + (100.0 - persp) / 100.0 * 4.0) };
-    let hide = bv(e, "hide_back");
-    let (sx, cxr) = ax.sin_cos();
-    let (sy, cy) = ay.sin_cos();
-    let (sz, cz) = az.sin_cos();
-    // R = Rz · Ry · Rx (screen y down; positive Z is clockwise like Rotation)
-    let rx = [[1.0, 0.0, 0.0], [0.0, cxr, -sx], [0.0, sx, cxr]];
-    let ry = [[cy, 0.0, sy], [0.0, 1.0, 0.0], [-sy, 0.0, cy]];
-    let rz = [[cz, -sz, 0.0], [sz, cz, 0.0], [0.0, 0.0, 1.0]];
-    let mul = |a: [[f64; 3]; 3], b: [[f64; 3]; 3]| {
-        let mut o = [[0.0; 3]; 3];
-        for i in 0..3 {
-            for j in 0..3 {
-                o[i][j] = (0..3).map(|k| a[i][k] * b[k][j]).sum();
-            }
-        }
-        o
-    };
-    let r = mul(rz, mul(ry, rx));
-    let u = [r[0][0], r[1][0], r[2][0]];
-    let v = [r[0][1], r[1][1], r[2][1]];
-    let n = [r[0][2], r[1][2], r[2][2]];
-    let back = n[2] < 0.0;
-    if hide && back {
-        img.px.fill(0.0);
-        return;
-    }
-    let c = [0.0, 0.0, f + z];
-    let nc = n[0] * c[0] + n[1] * c[1] + n[2] * c[2];
-    warp_opt(img, |x, y| {
-        let d = [x - w / 2.0, y - h / 2.0, f];
-        let den = n[0] * d[0] + n[1] * d[1] + n[2] * d[2];
-        if den.abs() < 1e-12 {
-            return None;
-        }
-        let t = nc / den;
-        if t <= 0.0 {
-            return None;
-        }
-        let l = [d[0] * t - c[0], d[1] * t - c[1], d[2] * t - c[2]];
-        let su = l[0] * u[0] + l[1] * u[1] + l[2] * u[2];
-        let sv = l[0] * v[0] + l[1] * v[1] + l[2] * v[2];
-        Some((su + w / 2.0, sv + h / 2.0))
-    });
-}
-
-/// Transform: affine place, with optional shutter-angle motion blur when the override is on.
-pub fn transform_fx(img: &mut Image, e: &EffectInstance, cx: &FxCtx) {
-    let samples = transform_samples(e, cx, img.w, img.h);
-    let size = (img.w, img.h);
-    place_samples(img, &samples, size);
-}
-
-/// VixL: `img` placed on a canvas `w`×`h` large, the mean of its time `samples` (a map and an
-/// opacity each).
-pub(crate) fn place_samples(img: &mut Image, samples: &[(Affine, f32)], (w, h): (usize, usize)) {
-    let src = std::mem::replace(img, Image::new(0, 0));
-    *img = crate::gpufx::mean(samples.len(), |k| match samples.get(k) {
-        Some((m, op)) => {
-            let mut one = if m.is_identity() && (src.w, src.h) == (w, h) { src.clone() } else { src.transformed(w, h, m) };
-            if *op < 1.0 - 1e-5 {
-                one.scale_alpha(*op);
-            }
-            one
-        }
-        None => Image::new(w, h),
-    });
-}
-
 /// VixL: Transform's placement of a `w`×`h` picture (the map and its Opacity) at each time sample
 /// of its motion blur: seven spread over its own shutter angle (one sequence frame at 360°), or
 /// one without it. One too when nothing it animates changes within the shutter: the seven would
@@ -306,134 +334,6 @@ pub(crate) fn transform_samples(e: &EffectInstance, cx: &FxCtx, w: usize, h: usi
     v
 }
 
-/// Grow / Shrink: scale animated across the clip from Scale From to Scale To.
-pub fn grow(img: &mut Image, e: &EffectInstance, cx: &FxCtx) {
-    let p = ease(chv(e, "easing"), clip_progress(cx));
-    let (a, b) = (fv(e, "from", cx) as f64, fv(e, "to", cx) as f64);
-    let s = (a + (b - a) * p) / 100.0;
-    let c = pv(e, "center", cx, img);
-    place(img, c, Vec2::ZERO, s.max(1e-4), 0.0);
-}
-
-/// Accumulate `n` renders of `f(img, k)` for k in −0.5..0.5 (simple motion blur).
-fn motion_blurred(img: &mut Image, n: usize, f: impl Fn(&mut Image, f64) + Sync) {
-    if n <= 1 {
-        f(img, 0.0);
-        return;
-    }
-    let src = img.clone();
-    let parts: Vec<Image> = (0..n)
-        .into_par_iter()
-        .map(|i| {
-            let mut c = src.clone();
-            f(&mut c, i as f64 / (n - 1) as f64 - 0.5);
-            c
-        })
-        .collect();
-    let inv = 1.0 / n as f32;
-    img.px.par_iter_mut().enumerate().for_each(|(i, v)| *v = parts.iter().map(|p| p.px[i]).sum::<f32>() * inv);
-}
-
-/// Move: the layer slides from Offset From to Offset To across the clip.
-pub fn move_fx(img: &mut Image, e: &EffectInstance, cx: &FxCtx) {
-    let p = clip_progress(cx);
-    let kind = chv(e, "easing");
-    let (a, b) = (offv(e, "from", cx), offv(e, "to", cx));
-    let blur = fv(e, "motion_blur", cx) as f64 / 100.0;
-    let span = cx.env.map_or(0.0, |env| 1.0 / (env.frame_rate() * env.clip_seconds()).max(1.0));
-    let c = Vec2::new(img.w as f64 / 2.0, img.h as f64 / 2.0);
-    let n = if blur > 0.0 && span > 0.0 { 5 } else { 1 };
-    motion_blurred(img, n, |im, k| {
-        let q = ease(kind, p + k * blur * span);
-        place(im, c, a + (b - a) * q, 1.0, 0.0);
-    });
-}
-
-/// Spin: rotates by Rotation Amount across the clip.
-pub fn spin(img: &mut Image, e: &EffectInstance, cx: &FxCtx) {
-    let p = ease(chv(e, "easing"), clip_progress(cx));
-    let ang = fv(e, "amount", cx) as f64 * p;
-    let s = fv(e, "scale", cx) as f64 / 100.0;
-    let c = pv(e, "center", cx, img);
-    place(img, c, Vec2::ZERO, s.max(1e-4), ang);
-}
-
-/// Wiggle: smooth random position / rotation / scale jitter.
-pub fn wiggle(img: &mut Image, e: &EffectInstance, cx: &FxCtx) {
-    let t = cx.seconds * fv(e, "frequency", cx) as f64;
-    let seed = fv(e, "seed", cx).max(0.0) as u64;
-    let amt = (fv(e, "amount", cx) * cx.px_scale) as f64;
-    let dims = chv(e, "dimensions");
-    let ox = if dims == 2 { 0.0 } else { noise1(t, 0, seed) as f64 * amt * 1.6 };
-    let oy = if dims == 1 { 0.0 } else { noise1(t, 1, seed) as f64 * amt * 1.6 };
-    let rot = noise1(t, 2, seed) as f64 * fv(e, "rotation", cx) as f64 * 1.6;
-    let sc = 1.0 + noise1(t, 3, seed) as f64 * fv(e, "scale", cx) as f64 / 100.0 * 1.6;
-    let c = Vec2::new(img.w as f64 / 2.0, img.h as f64 / 2.0);
-    place(img, c, Vec2::new(ox, oy), sc.max(1e-3), rot);
-}
-
-/// Camera Shake: layered smooth noise on position, rotation and zoom, with optional motion blur.
-pub fn camera_shake(img: &mut Image, e: &EffectInstance, cx: &FxCtx) {
-    let freq = fv(e, "frequency", cx) as f64;
-    let seed = fv(e, "seed", cx).max(0.0) as u64;
-    let amt = (fv(e, "amount", cx) * cx.px_scale) as f64;
-    let rot = fv(e, "rotation", cx) as f64;
-    let zoom = fv(e, "zoom", cx) as f64 / 100.0;
-    let octaves = fv(e, "complexity", cx).clamp(1.0, 6.0) as usize;
-    let blur = fv(e, "motion_blur", cx) as f64 / 100.0;
-    let fps = cx.env.map_or(30.0, |env| env.frame_rate());
-    let shake = |t: f64, ch: u64| -> f64 {
-        let (mut s, mut a, mut f, mut norm) = (0.0, 1.0, 1.0, 0.0);
-        for o in 0..octaves {
-            s += noise1(t * freq * f, ch * 10 + o as u64, seed) as f64 * a;
-            norm += a;
-            a *= 0.5;
-            f *= 2.0;
-        }
-        s / norm * 1.6
-    };
-    let c = Vec2::new(img.w as f64 / 2.0, img.h as f64 / 2.0);
-    let t0 = cx.seconds;
-    let n = if blur > 0.0 { 5 } else { 1 };
-    motion_blurred(img, n, |im, k| {
-        let t = t0 + k * blur / fps;
-        let off = Vec2::new(shake(t, 0) * amt, shake(t, 1) * amt);
-        // zoom in a little with the shake so edges stay covered
-        let s = 1.0 + zoom * (0.5 + 0.5 * shake(t, 3));
-        place(im, c, off, s, shake(t, 2) * rot);
-    });
-}
-
-/// Spacer: insets the layer inside margins (scaled to fit), with rounded corners and an optional
-/// background fill.
-pub fn spacer(img: &mut Image, e: &EffectInstance, cx: &FxCtx) {
-    let k = cx.px_scale as f64;
-    let l = fv(e, "left", cx) as f64 * k;
-    let (t, r, b) = if bv(e, "uniform") { (l, l, l) } else { (fv(e, "top", cx) as f64 * k, fv(e, "right", cx) as f64 * k, fv(e, "bottom", cx) as f64 * k) };
-    let (w, h) = (img.w as f64, img.h as f64);
-    let (bw, bh) = ((w - l - r).max(1.0), (h - t - b).max(1.0));
-    let s = (bw / w).min(bh / h);
-    let (dw, dh) = (w * s, h * s);
-    let (x0, y0) = (l + (bw - dw) / 2.0, t + (bh - dh) / 2.0);
-    let m = Affine::translate(x0, y0).then_apply(&Affine::scale(s, s));
-    let mut out = img.transformed(img.w, img.h, &m);
-    let rad = (fv(e, "radius", cx) as f64 * k).min(dw.min(dh) / 2.0);
-    if rad > 0.0 {
-        round_rect_alpha(&mut out, x0, y0, x0 + dw, y0 + dh, rad as f32, 0.0);
-    }
-    if bv(e, "fill") {
-        let c = lin(cv(e, "color", cx));
-        out.px.par_chunks_mut(4).for_each(|p| {
-            let k = 1.0 - p[3];
-            p[0] += c[0] * k;
-            p[1] += c[1] * k;
-            p[2] += c[2] * k;
-            p[3] = 1.0;
-        });
-    }
-    *img = out;
-}
-
 /// Signed distance from (px, py) to a rounded rectangle (negative inside).
 #[inline]
 pub(crate) fn round_rect_sdf(px: f32, py: f32, x0: f32, y0: f32, x1: f32, y1: f32, r: f32) -> f32 {
@@ -442,52 +342,6 @@ pub(crate) fn round_rect_sdf(px: f32, py: f32, x0: f32, y0: f32, x1: f32, y1: f3
     let (qx, qy) = ((px - cx).abs() - hx, (py - cy).abs() - hy);
     let outside = qx.max(0.0).hypot(qy.max(0.0));
     outside + qx.max(qy).min(0.0) - r
-}
-
-/// Multiply alpha by the coverage of a rounded rectangle (feathered inward by `feather`).
-fn round_rect_alpha(img: &mut Image, x0: f64, y0: f64, x1: f64, y1: f64, r: f32, feather: f32) {
-    let w = img.w;
-    img.px.par_chunks_mut(w * 4).enumerate().for_each(|(y, row)| {
-        for x in 0..w {
-            let d = round_rect_sdf(x as f32 + 0.5, y as f32 + 0.5, x0 as f32, y0 as f32, x1 as f32, y1 as f32, r);
-            let a = if feather > 0.0 { (-d / feather).clamp(0.0, 1.0) } else { (0.5 - d).clamp(0.0, 1.0) };
-            if a < 1.0 {
-                for v in &mut row[x * 4..x * 4 + 4] {
-                    *v *= a;
-                }
-            }
-        }
-    });
-}
-
-/// Rounded Crop: crop edges with rounded corners, feather and an optional border.
-pub fn rounded_crop(img: &mut Image, e: &EffectInstance, cx: &FxCtx) {
-    let (w, h) = (img.w as f32, img.h as f32);
-    let (l, t, r, b) = (fv(e, "left", cx) / 100.0 * w, fv(e, "top", cx) / 100.0 * h, w - fv(e, "right", cx) / 100.0 * w, h - fv(e, "bottom", cx) / 100.0 * h);
-    let rad = (fv(e, "radius", cx) * cx.px_scale).min(((r - l).min(b - t) / 2.0).max(0.0));
-    let fe = fv(e, "feather", cx) * cx.px_scale;
-    let border = fv(e, "border", cx) * cx.px_scale;
-    let bc = lin(cv(e, "border_color", cx));
-    let wi = img.w;
-    img.px.par_chunks_mut(wi * 4).enumerate().for_each(|(y, row)| {
-        for x in 0..wi {
-            let d = round_rect_sdf(x as f32 + 0.5, y as f32 + 0.5, l, t, r, b, rad);
-            let p = &mut row[x * 4..x * 4 + 4];
-            if border > 0.0 {
-                // coverage of the band −border < d < 0 just inside the edge
-                let k = (0.5 - d).clamp(0.0, 1.0) - (0.5 - d - border).clamp(0.0, 1.0);
-                if k > 0.0 {
-                    over(p, [bc[0] * k, bc[1] * k, bc[2] * k, k]);
-                }
-            }
-            let a = if fe > 0.0 { (-d / fe).clamp(0.0, 1.0) } else { (0.5 - d).clamp(0.0, 1.0) };
-            if a < 1.0 {
-                for v in p.iter_mut() {
-                    *v *= a;
-                }
-            }
-        }
-    });
 }
 
 /// Clone: the layer repeated in a grid of tiles (optionally mirrored alternately).
@@ -559,39 +413,4 @@ pub fn auto_align(img: &mut Image, e: &EffectInstance, cx: &FxCtx) {
         _ => 0.0,
     };
     affine_warp(img, &Affine::translate(dx.round(), dy.round()));
-}
-
-/// Mosaic (and Mosaic (Legacy)): solid blocks; Softness blends towards a smooth interpolation of
-/// the block colours.
-pub fn mosaic(img: &mut Image, e: &EffectInstance, cx: &FxCtx) {
-    let bx = fv(e, "horizontal", cx).max(1.0) as usize;
-    let by = fv(e, "vertical", cx).max(1.0) as usize;
-    let soft = (fv(e, "softness", cx) / 100.0).clamp(0.0, 1.0);
-    let (w, h) = (img.w, img.h);
-    let bw = (w as f32 / bx as f32).max(1.0);
-    let bh = (h as f32 / by as f32).max(1.0);
-    let (nx, ny) = ((w as f32 / bw).ceil() as usize, (h as f32 / bh).ceil() as usize);
-    let mut small = Image::new(nx.max(1), ny.max(1));
-    for j in 0..small.h {
-        for i in 0..small.w {
-            let p = img.sample_bilinear_clamped((i as f32 + 0.5) * bw, (j as f32 + 0.5) * bh);
-            let k = (j * small.w + i) * 4;
-            small.px[k..k + 4].copy_from_slice(&p);
-        }
-    }
-    img.px.par_chunks_mut(w * 4).enumerate().for_each(|(y, row)| {
-        for x in 0..w {
-            let (u, v) = ((x as f32 + 0.5) / bw, (y as f32 + 0.5) / bh);
-            // tile index as in the original Mosaic (pixel x belongs to tile floor(x / bw))
-            let (ti, tj) = ((x as f32 / bw) as usize, (y as f32 / bh) as usize);
-            let sharp = small.get(ti.min(small.w - 1), tj.min(small.h - 1));
-            let p = if soft > 0.0 {
-                let sm = small.sample_bilinear_clamped(u, v);
-                [0, 1, 2, 3].map(|k| sharp[k] + (sm[k] - sharp[k]) * soft)
-            } else {
-                sharp
-            };
-            row[x * 4..x * 4 + 4].copy_from_slice(&p);
-        }
-    });
 }

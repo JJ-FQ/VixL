@@ -10,7 +10,7 @@ use std::f64::consts::{PI, TAU};
 use filmcraft_project::EffectInstance;
 use rayon::prelude::*;
 
-use super::{FxCtx, Image, add_light, blend_simple, bv, chv, cv, fbm, fv, hash01, highlights, lerp3, lin, luma, smoothstep};
+use super::{FxCtx, Image, blend_simple, bv, chv, cv, fbm, fv, hash01, lerp3, lin, smoothstep};
 
 type V3 = [f64; 3];
 
@@ -163,10 +163,12 @@ fn vr_blur_image(img: &mut Image, sigma: f32) {
 pub fn apply(img: &mut Image, e: &EffectInstance, cx: &FxCtx) {
     let layout = chv(e, "frame_layout");
     match e.effect.as_str() {
-        "vr_blur" => {
-            let s = fv(e, "blurriness", cx) * cx.px_scale * 0.5;
-            per_view(img, layout, |v| vr_blur_image(v, s));
-        }
+        // (one eye after the other: `crate::look` takes the whole frame as one sphere)
+        "vr_blur" | "vr_glow" => per_view(img, layout, |v| {
+            if let Some(op) = crate::look::vr(e, cx, v.w, v.h) {
+                op.apply(v);
+            }
+        }),
         "vr_sharpen" => {
             let amt = fv(e, "amount", cx) / 100.0;
             if amt <= 0.0 {
@@ -206,25 +208,6 @@ pub fn apply(img: &mut Image, e: &EffectInstance, cx: &FxCtx) {
                     } else {
                         p.copy_from_slice(&o);
                     }
-                });
-            });
-        }
-        "vr_glow" => {
-            let th = fv(e, "threshold", cx) / 100.0;
-            let r = fv(e, "radius", cx) * cx.px_scale * 0.5;
-            let br = fv(e, "brightness", cx);
-            let sat = fv(e, "saturation", cx);
-            let tint = bv(e, "use_tint").then(|| lin(cv(e, "tint", cx)));
-            per_view(img, layout, |v| {
-                let mut hi = highlights(v, th, 0.1);
-                vr_blur_image(&mut hi, r);
-                v.px.par_chunks_mut(4).zip(hi.px.par_chunks(4)).for_each(|(p, q)| {
-                    let l = luma([q[0], q[1], q[2]]);
-                    let mut g = [0, 1, 2].map(|k| (l + (q[k] - l) * sat).max(0.0));
-                    if let Some(t) = tint {
-                        g = t.map(|c| c * l);
-                    }
-                    add_light(p, g.map(|c| c * br));
                 });
             });
         }

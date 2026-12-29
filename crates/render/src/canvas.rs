@@ -9,6 +9,10 @@
 //! - Any other Transform (effects follow it, or its own shutter blurs the movement) makes the
 //!   canvas the part of the picture's plane that it covers and the output shows ([`steps`]).
 //!
+//! And a title is composed on the part of its frame that its text covers, as long as every effect works
+//! there as on the whole frame ([`Area::part`]): a glow around a line of text does not read and write
+//! a frame full of nothing.
+//!
 //! The same steps run on the CPU ([`run`]) and as GPU ops ([`ops`]), so both give one picture.
 
 use filmcraft_geom::{Affine, Rect};
@@ -54,6 +58,22 @@ impl Area {
         // (a hundredth of a pixel shows nothing)
         let s = self.rect();
         r.x >= s.x - 0.01 && r.y >= s.y - 0.01 && r.right() <= s.right() + 0.01 && r.bottom() <= s.bottom() + 0.01
+    }
+
+    /// The part of the area (the picture, or that with room around it) that `r` lies on: its edges on
+    /// multiples of [`SIZE_STEP`], so that blurs, which work on blocks of pixels, give the same there,
+    /// and a moving title keeps its size for a while.
+    pub fn part(self, r: &Rect) -> Self {
+        let step = SIZE_STEP as f64;
+        let side = |lo: f64, hi: f64, at: i64, len: usize| {
+            let (first, last) = (at as f64, at as f64 + len as f64);
+            let from = ((lo / step).floor() * step).clamp(first, last) as i64;
+            let to = ((hi / step).ceil() * step).clamp(first, last) as i64;
+            // (never empty)
+            if to > from { (from, (to - from) as usize) } else { (at, len.min(SIZE_STEP as usize)) }
+        };
+        let ((x, w), (y, h)) = (side(r.x, r.right(), self.x, self.w), side(r.y, r.bottom(), self.y, self.h));
+        Self { x, y, w, h }
     }
 
     /// The area with `by` pixels more on every side.
@@ -103,6 +123,8 @@ enum Kind {
     Keeps(f64),
     /// Crop: cuts at lines measured on the picture's frame.
     Crop,
+    /// Colours each pixel by where on the picture's frame it lies ([`laid_out`]).
+    Laid,
     /// Laid out by the size of the image it is given (a gradient, a vignette, a lens warp): it is
     /// given the picture's own frame.
     Picture,
@@ -133,6 +155,9 @@ fn kind(e: &EffectInstance, cx: &FxCtx, size: (usize, usize)) -> Kind {
     if crops_sides(e, cx) {
         return Kind::Crop;
     }
+    if laid_out(e) {
+        return Kind::Laid;
+    }
     match reach(e, cx) {
         Some(r) => Kind::Keeps(if r.is_finite() { r.clamp(0.0, MAX_REACH) } else { 0.0 }),
         None => Kind::Picture,
@@ -145,12 +170,18 @@ fn crops_sides(e: &EffectInstance, cx: &FxCtx) -> bool {
     e.effect == "crop" && !b(e, "zoom") && (f(e, "feather", cx) <= 0.0 || ["left", "top", "right", "bottom"].iter().any(|s| f(e, s, cx) != 0.0))
 }
 
+/// Whether `e` colours each pixel that is there by where on the picture's frame it lies: on a part of
+/// the picture it gives that part of the result ([`op_at`]).
+pub(crate) fn laid_out(e: &EffectInstance) -> bool {
+    matches!(e.effect.as_str(), "four_color_gradient" | "ramp")
+}
+
 /// How far (working pixels) an effect that works on any canvas carries a pixel's colour, None for
 /// one placed by the size of the picture.
 pub(crate) fn reach(e: &EffectInstance, cx: &FxCtx) -> Option<f64> {
     let px = |id: &str| (f(e, id, cx) * cx.px_scale).abs() as f64;
-    // three box passes reach three times the sigma; amounts are twice their sigma
-    let soft = |id: &str| px(id) * 1.5 + 2.0;
+    // past four times its sigma a blur leaves nothing to see; amounts are twice their sigma
+    let soft = |id: &str| px(id) * 2.0 + 2.0;
     Some(match e.effect.as_str() {
         "brightness_contrast"
         | "tint"
@@ -181,13 +212,13 @@ pub(crate) fn reach(e: &EffectInstance, cx: &FxCtx) -> Option<f64> {
         "alpha_adjust" if !b(e, "invert") && !b(e, "ignore") && !b(e, "mask_only") => 0.0,
         "lumetri" if !on(e, "vignette_on") || f(e, "vignette_amount", cx).abs() <= 1e-4 => 4.0,
         "gaussian_blur" | "gaussian_blur_legacy" => soft("blurriness"),
-        "camera_blur" => px("percent") + 2.0,
+        "camera_blur" => px("percent") * 1.2 + 2.0,
         "directional_blur" | "directional_blur_legacy" => px("length") * 2.0 + 2.0,
         "bokeh_blur" => px("amount") * 1.5 + 2.0,
         "channel_blur" => soft("red").max(soft("green")).max(soft("blue")).max(soft("alpha")),
         "reduce_interlace_flicker" => px("softness") * 3.0 + 2.0,
         "sharpen" | "find_edges" => 4.0,
-        "unsharp_mask" => px("radius") * 3.0 + 2.0,
+        "unsharp_mask" => px("radius") * 4.0 + 2.0,
         "emboss" => px("relief") + 2.0,
         "bevel_alpha" => px("thickness") + 2.0,
         "median" => px("radius") + 2.0,
@@ -196,7 +227,7 @@ pub(crate) fn reach(e: &EffectInstance, cx: &FxCtx) -> Option<f64> {
         "drop_shadow" => px("distance") + soft("softness"),
         "alpha_glow" => soft("glow"),
         "edge_glow" => soft("width") + soft("radius"),
-        "wonder_glow" => px("radius") * 4.5 + 2.0,
+        "wonder_glow" => px("radius") * 6.0 + 2.0,
         "echo_glow" => soft("radius") * (f(e, "spread", cx).max(1.0) as f64).powf(f(e, "echoes", cx).clamp(1.0, 12.0) as f64 - 1.0),
         "glint" => px("length") * 1.1 + 2.0,
         "rgb_split" if choice(e, "mode") == 0 => px("amount") + 2.0,
@@ -275,6 +306,8 @@ pub(crate) struct Work<'c, 'p> {
     pub size: (usize, usize),
     /// The canvas the effects start on.
     pub start: Area,
+    /// Where on it something is painted.
+    pub content: Rect,
     /// The part of the picture's plane the output shows ([`shown`]).
     pub shows: Rect,
 }
@@ -313,7 +346,7 @@ fn needs(kinds: &[Kind], work: &Work) -> Vec<Rect> {
                     placed(&back, &after).unwrap_or(picture)
                 }
                 Kind::Keeps(r) => inflated(&after, *r),
-                Kind::Crop => after,
+                Kind::Crop | Kind::Laid => after,
                 Kind::Picture => picture,
             };
             after
@@ -329,7 +362,7 @@ fn spread(kinds: &[Kind]) -> f64 {
         .iter()
         .map_while(|k| match k {
             Kind::Keeps(r) => Some(*r),
-            Kind::Crop => Some(0.0),
+            Kind::Crop | Kind::Laid => Some(0.0),
             Kind::Place(_) | Kind::Picture => None,
         })
         .sum()
@@ -339,7 +372,8 @@ fn spread(kinds: &[Kind]) -> f64 {
 ///
 /// The canvas stays the picture's own frame while nothing past it can be seen. A Transform makes it
 /// what it covers, as far as the output shows it, and a drop shadow gives it room to fall outside
-/// the picture; an effect laid out by the picture's size gets the picture's frame back.
+/// the picture; an effect laid out by the picture's size gets the picture's frame back. A canvas that
+/// is a part of the picture grows by as much as the effects reach.
 pub(crate) fn steps<'a>(chain: impl Iterator<Item = &'a EffectInstance>, work: &Work) -> (Vec<Step<'a>>, Area) {
     let chain: Vec<&EffectInstance> = chain.filter(|e| e.enabled).collect();
     let mut kinds: Vec<Kind> = chain.iter().map(|e| kind(e, work.cx, work.size)).collect();
@@ -349,9 +383,9 @@ pub(crate) fn steps<'a>(chain: impl Iterator<Item = &'a EffectInstance>, work: &
     let mut area = work.start;
     // the canvas is a Transform's (or a title reaching past its frame): a crop leaves the sides it
     // does not cut open, and there is room for a shadow already
-    let mut open = area != picture;
+    let mut open = !picture.holds(&area.rect());
     // where on the plane the picture is
-    let mut content = area.rect();
+    let mut content = work.content.intersect(&area.rect()).unwrap_or_default();
     let mut out = Vec::with_capacity(chain.len());
     for (((e, k), need), spread) in chain.iter().zip(kinds.drain(..)).zip(&needs).zip(&spreads) {
         match k {
@@ -363,7 +397,7 @@ pub(crate) fn steps<'a>(chain: impl Iterator<Item = &'a EffectInstance>, work: &
                 let seen = inflated(&content, *spread).intersect(need);
                 area = match seen {
                     Some(r) if !picture.holds(&r) => Area::around(&r),
-                    Some(_) => picture,
+                    Some(r) => picture.part(&r),
                     // out of sight: one transparent pixel goes on
                     None => Area { x: 0, y: 0, w: 1, h: 1 },
                 };
@@ -373,19 +407,34 @@ pub(crate) fn steps<'a>(chain: impl Iterator<Item = &'a EffectInstance>, work: &
             }
             Kind::Keeps(r) => {
                 content = inflated(&content, r);
+                if !open && area != picture && picture.holds(&area.rect()) {
+                    let part = picture.part(&inflated(&content, *spread));
+                    if !area.holds(&part.rect()) {
+                        area = part;
+                        out.push(Step::Canvas(area));
+                    }
+                }
                 let room = crate::effects::shadow_room(e, work.cx, work.size);
                 if !open && room > 0 {
                     let roomy = picture.grown(room);
-                    if !area.holds(&roomy.rect()) && content.intersect(need).is_some_and(|seen| !area.holds(&seen)) {
-                        area = roomy;
+                    let seen = content.intersect(need).filter(|seen| !area.holds(seen) && !area.holds(&roomy.rect()));
+                    if let Some(seen) = seen {
+                        area = if area == picture { roomy } else { roomy.part(&seen.union(&area.rect())) };
                         out.push(Step::Canvas(area));
                     }
                 }
                 content = content.intersect(&area.rect()).unwrap_or_default();
                 out.push(Step::Effect(e));
             }
-            Kind::Crop | Kind::Picture => {
-                if area != picture && !(open && matches!(k, Kind::Crop)) {
+            Kind::Crop | Kind::Laid | Kind::Picture => {
+                let stays = match k {
+                    // (a soft crop also softens the sides it does not cut: the picture's edges)
+                    Kind::Crop if picture.holds(&area.rect()) => f(e, "feather", work.cx) <= 0.0,
+                    Kind::Crop => open,
+                    Kind::Laid => picture.holds(&area.rect()),
+                    _ => false,
+                };
+                if area != picture && !stays {
                     area = picture;
                     content = content.intersect(&area.rect()).unwrap_or_default();
                     out.push(Step::Canvas(area));
@@ -411,16 +460,10 @@ pub(crate) fn run(steps: &[Step], mut img: Image, work: &Work) -> Option<Image> 
                 area = *to;
             }
             Step::Place(samples, to) => {
-                match FxOp::place(&between(samples, area, *to), (img.w, img.h), (to.w, to.h)) {
-                    Some(op) => op.apply(&mut img),
-                    None => crate::vfx::place_samples(&mut img, &between(samples, area, *to), (to.w, to.h)),
-                }
+                FxOp::place(&between(samples, area, *to), (img.w, img.h), (to.w, to.h)).apply(&mut img);
                 area = *to;
             }
-            Step::Effect(e) => crate::mask::masked(&mut img, e, work.cx, (area.x, area.y), |img| match crop_op(e, work, area) {
-                Some(op) => op.apply(img),
-                None => crate::effects::apply(img, e, work.cx),
-            }),
+            Step::Effect(e) => crate::mask::masked(&mut img, e, work.cx, (area.x, area.y), |img| apply(img, e, work.cx, work.size, area)),
         }
     }
     Some(img)
@@ -432,9 +475,13 @@ pub(crate) fn ops(steps: &[Step], work: &Work) -> Option<Vec<FxOp>> {
     let mut out = Vec::with_capacity(steps.len());
     for s in steps {
         let (op, to) = match s {
-            Step::Canvas(to) => (FxOp::place(&between(&[(Affine::IDENTITY, 1.0)], area, *to), (area.w, area.h), (to.w, to.h)), *to),
-            Step::Place(samples, to) => (FxOp::place(&between(samples, area, *to), (area.w, area.h), (to.w, to.h)), *to),
-            Step::Effect(e) => (crop_op(e, work, area).or_else(|| FxOp::eval(e, work.cx, area.w, area.h)), area),
+            Step::Canvas(to) => (Some(FxOp::place(&between(&[(Affine::IDENTITY, 1.0)], area, *to), (area.w, area.h), (to.w, to.h))), *to),
+            Step::Place(samples, to) => (Some(FxOp::place(&between(samples, area, *to), (area.w, area.h), (to.w, to.h))), *to),
+            Step::Effect(e) => {
+                let op = op_at(e, work.cx, work.size, area).or_else(|| FxOp::eval(e, work.cx, area.w, area.h));
+                let cover = crate::mask::effect_cover(e, work.cx, (area.x, area.y), (area.w, area.h));
+                (op.map(|op| op.within(cover)), area)
+            }
         };
         out.push(op.filter(FxOp::gpu_ok)?);
         area = to;
@@ -448,17 +495,33 @@ fn between(samples: &[(Affine, f32)], from: Area, to: Area) -> Vec<(Affine, f32)
     samples.iter().map(|(m, op)| (to.plane_to_pixels().then_apply(m).then_apply(&from.to_plane()), *op)).collect()
 }
 
-/// Crop on a canvas that is not the picture's own frame: it cuts where it would on the picture, and
-/// a side it does not crop is not cut at the picture's edge either. None on the picture itself, and
-/// for any other effect.
-fn crop_op(e: &EffectInstance, work: &Work, area: Area) -> Option<FxOp> {
-    if area == Area::picture(work.size) || !crops_sides(e, work.cx) {
+/// `e` applied to `img`, the canvas `area` of a `size` picture.
+pub(crate) fn apply(img: &mut Image, e: &EffectInstance, cx: &FxCtx, size: (usize, usize), area: Area) {
+    match op_at(e, cx, size, area) {
+        Some(op) => op.apply(img),
+        None => crate::effects::apply(img, e, cx),
+    }
+}
+
+/// An effect placed on the picture's frame, on a canvas that is not the frame: a gradient has its
+/// colours where the picture has them; a crop cuts where it would on the picture, and a side it does
+/// not crop is not cut at the picture's edge either. None on the frame itself, and for any other effect.
+fn op_at(e: &EffectInstance, cx: &FxCtx, size: (usize, usize), area: Area) -> Option<FxOp> {
+    if area == Area::picture(size) {
         return None;
     }
-    let Some(FxOp::Crop { x0, x1, y0, y1, feather }) = FxOp::eval(e, work.cx, work.size.0, work.size.1) else { return None };
-    let far = (MAX_SIDE * 4) as f32;
     let (dx, dy) = (area.x as f32, area.y as f32);
-    let cuts = |id: &str| f(e, id, work.cx) != 0.0;
+    if laid_out(e) {
+        let Some(FxOp::Look(mut look)) = FxOp::eval(e, cx, size.0, size.1) else { return None };
+        look.post.shift(-dx, -dy);
+        return Some(FxOp::Look(look));
+    }
+    if !crops_sides(e, cx) {
+        return None;
+    }
+    let Some(FxOp::Crop { x0, x1, y0, y1, feather }) = FxOp::eval(e, cx, size.0, size.1) else { return None };
+    let far = (MAX_SIDE * 4) as f32;
+    let cuts = |id: &str| f(e, id, cx) != 0.0;
     Some(FxOp::Crop {
         x0: if cuts("left") { x0 - dx } else { -far },
         x1: if cuts("right") { x1 - dx } else { far },

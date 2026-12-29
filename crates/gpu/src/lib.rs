@@ -15,7 +15,8 @@
 //! colour, W3C formulas, back to linear) and writes the result. Only those layers pay the copy.
 //!
 //! A layer carrying standard effects ([`filmcraft_render::plan::LayerFx`]) goes through the
-//! effect stage ([`fx`]) first: its source is drawn into an `Rgba32Float` working image, the
+//! effect stage ([`fx`]) first: its source is drawn into an `Rgba32Float` working image
+//! (`Rgba16Float` in a preview, [`GpuCompositor::for_preview`]), the
 //! effects run as compute passes in WGSL with the CPU reference's math
 //! (`filmcraft_render::gpufx::FxOp::apply`), and the result is drawn like any RGBA layer. Layers
 //! without effects take the single draw above.
@@ -38,7 +39,10 @@ use filmcraft_frame::{Chroma, PixelData, VideoFrame};
 use filmcraft_render::Blend;
 use filmcraft_render::plan::{DeviceCaps, FramePlan, PlanLayer, PlanStep};
 
+use convert::f32_to_f16_bytes;
+
 pub mod adapter;
+mod convert;
 pub mod export_renderer;
 pub mod fx;
 pub mod lut;
@@ -206,12 +210,12 @@ pub fn f16_to_f32_fast(h: u16) -> f32 {
 /// 8-bit frames need no conversion and have none.
 #[derive(Clone, Debug, Default)]
 pub struct Prepared {
-    planes: Vec<Vec<u8>>,
+    planes: Vec<Arc<Vec<u8>>>,
 }
 
 impl Prepared {
     pub fn bytes(&self) -> usize {
-        self.planes.iter().map(Vec::len).sum()
+        self.planes.iter().map(|p| p.len()).sum()
     }
 }
 
@@ -232,16 +236,6 @@ impl PreparedPlan {
 
 /// Values per parallel chunk when converting.
 const CHUNK: usize = 1 << 15;
-
-fn f32_to_f16_bytes(v: &[f32]) -> Vec<u8> {
-    let mut out = vec![0u8; v.len() * 2];
-    out.par_chunks_mut(CHUNK * 2).zip(v.par_chunks(CHUNK)).for_each(|(o, s)| {
-        for (o, x) in o.as_chunks_mut::<2>().0.iter_mut().zip(s) {
-            o.copy_from_slice(&f32_to_f16(*x).to_le_bytes());
-        }
-    });
-    out
-}
 
 /// Half floats of `code / 2^bits` for every 16-bit code (built once per bit depth).
 fn code_table(bits: u32) -> &'static [[u8; 2]] {
@@ -268,9 +262,9 @@ fn codes_to_f16_bytes(v: &[u16], bits: u32) -> Vec<u8> {
 /// Convert a frame's texels for upload (None when it uploads as it is).
 pub fn prepare_frame(f: &VideoFrame) -> Option<Prepared> {
     match &f.data {
-        PixelData::RgbaF32(d) => Some(Prepared { planes: vec![f32_to_f16_bytes(d)] }),
+        PixelData::RgbaF32(d) => Some(Prepared { planes: vec![convert::picture(d)] }),
         PixelData::Yuv16 { planes, bits, alpha, .. } => {
-            Some(Prepared { planes: planes.iter().chain(alpha.as_ref()).map(|p| codes_to_f16_bytes(p, *bits)).collect() })
+            Some(Prepared { planes: planes.iter().chain(alpha.as_ref()).map(|p| Arc::new(codes_to_f16_bytes(p, *bits))).collect() })
         }
         PixelData::Rgba8(_) | PixelData::Yuv8 { .. } => None,
     }
@@ -289,7 +283,7 @@ pub fn prepare_with(plan: &FramePlan, raw16: bool) -> PreparedPlan {
     let prepare_layers = |layers: &[PlanLayer]| prepare_layers(layers, raw16);
     match plan {
         FramePlan::Layers { layers, .. } => prepare_layers(layers),
-        FramePlan::Image(img) => PreparedPlan { image: Some(Prepared { planes: vec![f32_to_f16_bytes(&img.px)] }), ..Default::default() },
+        FramePlan::Image(img) => PreparedPlan { image: Some(Prepared { planes: vec![Arc::new(f32_to_f16_bytes(&img.px))] }), ..Default::default() },
         FramePlan::Composite { steps, .. } => PreparedPlan {
             children: steps
                 .iter()
@@ -345,8 +339,34 @@ fn fs_export(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
 }
 ";
 
+/// VixL: `stage` with the pipelines of glows, gradients and warps, or without them on a device that does
+/// not take them: those effects render on the CPU there.
+fn with_look(device: &wgpu::Device, mut stage: fx::FxStage) -> fx::FxStage {
+    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    stage.add_look(device);
+    match poll_now(scope.pop()) {
+        Some(None) => {}
+        e => {
+            log::warn!("GPU glows and warps unavailable on this device, rendering them on the CPU: {e:?}");
+            stage.drop_look();
+        }
+    }
+    stage
+}
+
 impl GpuCompositor {
+    /// A compositor whose effects are as exact as the CPU's.
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
+        Self::with_working_textures(device, queue, fx::FX_FORMAT)
+    }
+
+    /// VixL: a compositor for a monitor: its effects work on half floats, which takes half the memory
+    /// traffic, and shows the same.
+    pub fn for_preview(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
+        Self::with_working_textures(device, queue, fx::PREVIEW_FORMAT)
+    }
+
+    fn with_working_textures(device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("filmcraft-composite"),
             source: wgpu::ShaderSource::Wgsl(include_str!("composite.wgsl").into()),
@@ -509,9 +529,9 @@ impl GpuCompositor {
         let fx = fx::FxStage::supported(device)
             .then(|| {
                 let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-                let stage = fx::FxStage::new(device, &shader, &layer_bgl);
+                let stage = fx::FxStage::new(device, &shader, &layer_bgl, format);
                 match poll_now(scope.pop()) {
-                    Some(None) => Some(stage),
+                    Some(None) => Some(with_look(device, stage)),
                     Some(Some(e)) => {
                         log::warn!("GPU effects unavailable on this device, rendering them on the CPU: {e}");
                         None
@@ -638,7 +658,7 @@ impl GpuCompositor {
             PixelData::RgbaF32(d) => {
                 let owned;
                 let half = match prep {
-                    Some(p) => &p.planes[0],
+                    Some(p) => p.planes[0].as_slice(),
                     None => {
                         owned = f32_to_f16_bytes(d);
                         &owned
@@ -691,7 +711,7 @@ impl GpuCompositor {
                     let p = match prep {
                         Some(p) => p,
                         None => {
-                            owned = Prepared { planes: planes.iter().chain(alpha.as_ref()).map(|p| codes_to_f16_bytes(p, *bits)).collect() };
+                            owned = Prepared { planes: planes.iter().chain(alpha.as_ref()).map(|p| Arc::new(codes_to_f16_bytes(p, *bits))).collect() };
                             &owned
                         }
                     };
@@ -904,7 +924,7 @@ impl GpuCompositor {
             .iter()
             .map(|l| {
                 let lfx = l.fx.as_ref()?;
-                if self.fx.is_some() && lfx.longest_side() <= max_side {
+                if self.fx.as_ref().is_some_and(|f| f.runs(lfx, max_side)) {
                     return None;
                 }
                 let img = filmcraft_render::plan::effect_image(&l.frame, lfx);
@@ -1141,8 +1161,8 @@ impl GpuCompositor {
                     self.transition.draw((&self.device, &self.queue), &canvas, [&views[0], &views[1]], dims, effect, *progress);
                     transitions += 1;
                 }
-                PlanStep::Adjust { ops } => {
-                    if self.adjust(&canvas, dims, ops).is_none() {
+                PlanStep::Adjust { ops, blend } => {
+                    if self.adjust(&canvas, dims, ops, *blend).is_none() {
                         if let Some(f) = self.fx.as_mut() {
                             f.end_frame();
                         }
@@ -1170,9 +1190,9 @@ impl GpuCompositor {
 
     /// The adjustment layer `ops` on the accumulator (`canvas`, of size `w`×`h`): it is drawn
     /// into the effect stage's working image as a linear premultiplied RGBA source, the effects
-    /// run there, and the result replaces the accumulator. None when the stage can't run them
-    /// (nothing is drawn then).
-    fn adjust(&mut self, canvas: &wgpu::TextureView, (w, h): (u32, u32), ops: &[filmcraft_render::gpufx::FxOp]) -> Option<()> {
+    /// run there, and the result replaces the accumulator, or is composited over it (`blend`). None
+    /// when the stage can't run them (nothing is drawn then).
+    fn adjust(&mut self, canvas: &wgpu::TextureView, (w, h): (u32, u32), ops: &[filmcraft_render::gpufx::FxOp], blend: Option<(Blend, f32)>) -> Option<()> {
         let rgba = SrcInfo {
             kind: 1,
             code_scale: 1.0,
@@ -1201,24 +1221,36 @@ impl GpuCompositor {
         });
         let lfx = filmcraft_render::plan::LayerFx { size: (w, h), decimation: 1, turns: 0, ops: ops.to_vec() };
         let job = self.fx.as_mut()?.job(&self.device, &self.queue, &lfx, sbg, &self.dummy)?;
-        let buf = self.uniform_buffer(&Self::uniforms(&rgba, &identity, 1.0, Blend::Normal, (w, h)));
-        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("adjust-result"),
-            layout: &self.layer_bgl,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&job.result) },
-                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&self.dummy) },
-                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&self.dummy) },
-                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&self.dummy) },
-            ],
-        });
+        let (mode, opacity) = blend.unwrap_or((Blend::Normal, 1.0));
+        let buf = self.uniform_buffer(&Self::uniforms(&rgba, &identity, opacity, mode, (w, h)));
+        let backdrop = mode.reads_destination().then(|| Self::target(&self.device, &mut self.backdrop, w, h, ACCUM_FORMAT, wgpu::TextureUsages::COPY_DST));
+        let mut entries = vec![
+            wgpu::BindGroupEntry { binding: 0, resource: buf.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&job.result) },
+            wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&self.dummy) },
+            wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&self.dummy) },
+            wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&self.dummy) },
+        ];
+        let mut layout = &self.layer_bgl;
+        if let Some(b) = &backdrop {
+            entries.push(wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(b) });
+            layout = &self.blend_bgl;
+        }
+        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("adjust-result"), layout, entries: &entries });
         let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("filmcraft-adjust") });
         self.fx.as_ref()?.record(&mut enc, &job);
+        if backdrop.is_some()
+            && let (Some((below, ..)), Some((copy, ..))) = (&self.accum, &self.backdrop)
         {
-            // cleared, then drawn "over" nothing: the adjusted picture replaces the canvas
-            let mut pass = accum_pass(&mut enc, canvas, wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT));
-            pass.set_pipeline(&self.layer_pipeline);
+            let size = wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 };
+            enc.copy_texture_to_texture(below.as_image_copy(), copy.as_image_copy(), size);
+        }
+        {
+            // without a blend mode: cleared, then drawn "over" nothing, so that the adjusted picture
+            // replaces the canvas
+            let load = if blend.is_some() { wgpu::LoadOp::Load } else { wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT) };
+            let mut pass = accum_pass(&mut enc, canvas, load);
+            pass.set_pipeline(if backdrop.is_some() { &self.blend_pipeline } else { &self.layer_pipeline });
             pass.set_bind_group(0, &bg, &[]);
             pass.draw(0..6, 0..1);
         }
@@ -1268,7 +1300,9 @@ impl GpuCompositor {
             stage.end_frame();
             return None;
         };
-        let row = (w * 16).div_ceil(256) * 256;
+        let half = stage.format == fx::PREVIEW_FORMAT;
+        let bpp = if half { 8 } else { 16 };
+        let row = (w * bpp).div_ceil(256) * 256;
         let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("fx-readback"),
             size: (row * h) as u64,
@@ -1292,11 +1326,15 @@ impl GpuCompositor {
         wait_submission_mapped(&self.device, Some(submission), &rx)?;
         let data = slice.get_mapped_range().ok()?;
         let mut out = Vec::with_capacity((w * h * 4) as usize);
-        let mut line = Vec::with_capacity((w * 16) as usize);
+        let mut line = Vec::with_capacity((w * bpp) as usize);
         for y in 0..h {
-            let r = data.get((y * row) as usize..(y * row + w * 16) as usize)?;
+            let r = data.get((y * row) as usize..(y * row + w * bpp) as usize)?;
             copy_mapped(r, &mut line);
-            out.extend(line.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)));
+            if half {
+                out.extend(line.as_chunks::<2>().0.iter().map(|b| f16_to_f32_fast(u16::from_le_bytes(*b))));
+            } else {
+                out.extend(line.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)));
+            }
         }
         drop(data);
         buf.unmap();

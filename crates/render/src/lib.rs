@@ -21,6 +21,7 @@ pub mod gpufx;
 pub mod graphic_clip;
 pub mod graphics;
 pub mod image;
+pub mod look;
 pub mod lumetri_cube;
 pub mod lumetri_presets;
 pub mod luts;
@@ -32,6 +33,7 @@ pub mod plan;
 pub mod preview;
 pub mod remix;
 pub mod scene;
+pub mod soft_blur;
 mod still_layers;
 mod stretch;
 pub mod track;
@@ -373,41 +375,32 @@ fn adjustment_layer(project: &Project, seq: &Sequence, item: &TrackItem, t: Tick
             None => mask::apply_effect(&mut adj, e, &cx),
         }
     }
+    // Its opacity, opacity masks (in sequence pixels) and frame weigh adjusted against original.
     let (op, bl) = opacity_blend(item, mt);
-    // Adjustment layer opacity (and opacity masks, in sequence pixels) weigh adjusted against original.
-    let mut weight = Image::filled(w, h, [op; 4]);
-    mask::apply_opacity_masks(&mut weight, item, mt, opts.scale, (0, 0));
-    // Motion moves / scales the adjustment layer's frame: it only applies inside it.
-    if let Some(region) = adjustment_region(seq, item, project, mt, opts.scale, w, h) {
-        let cov: Vec<f32> = region.px.as_chunks::<4>().0.iter().map(|p| p[3]).collect();
-        mask::scale_by(&mut weight, &cov);
-    }
-    let cov: Vec<f32> = weight.px.as_chunks::<4>().0.iter().map(|p| p[3]).collect();
+    let cover = adjustment_cover(project, seq, item, mt, opts.scale, (w, h));
     if bl == Blend::Normal {
         // The adjusted picture replaces the original instead of being drawn over it: what
         // Transform or Basic 3D leave empty shows nothing of the untransformed picture (#1524).
-        mask::mix(&mut adj, below, &cov);
+        mask::mix(&mut adj, below, cover.as_deref(), op);
     } else {
-        mask::scale_by(&mut adj, &cov);
+        mask::scale_by(&mut adj, cover.as_deref(), op);
     }
     (adj, bl)
 }
 
-/// Coverage of an adjustment layer's (Motion-transformed) frame in output pixels, or `None` when
-/// it covers the whole output.
-fn adjustment_region(seq: &Sequence, item: &TrackItem, project: &Project, mt: Tick, scale: f32, w: usize, h: usize) -> Option<Image> {
+/// VixL: where the adjustment layer `item` applies on a `w`×`h` output: inside its opacity masks and
+/// its (Motion-transformed) frame. None: everywhere.
+pub(crate) fn adjustment_cover(project: &Project, seq: &Sequence, item: &TrackItem, mt: Tick, scale: f32, (w, h): (usize, usize)) -> Option<Arc<mask::Cover>> {
+    let masks = mask::opacity_cover(item, mt, scale, (0, 0), (w, h));
     let (fw, fh, m) = adjustment_frame(seq, item, project, mt, scale);
     if covers_output(fw, fh, &m, w, h) {
-        return None;
+        return masks;
     }
-    Some(Image::filled(fw, fh, [1.0; 4]).transformed(w, h, &m))
-}
-
-/// Whether an adjustment layer's (Motion-transformed) frame covers the whole `w`×`h` output
-/// ([`adjustment_region`] is `None`), without building its coverage.
-pub(crate) fn adjustment_covers_output(seq: &Sequence, item: &TrackItem, project: &Project, mt: Tick, scale: f32, w: usize, h: usize) -> bool {
-    let (fw, fh, m) = adjustment_frame(seq, item, project, mt, scale);
-    covers_output(fw, fh, &m, w, h)
+    let frame = mask::Cover::frame((fw, fh), &m, (w, h));
+    Some(match masks {
+        Some(masks) => mask::Cover::both(&masks, &frame),
+        None => frame,
+    })
 }
 
 /// An adjustment layer's frame size at `scale` and its Motion map into output pixels.
@@ -628,19 +621,19 @@ pub(crate) fn item_layer_ex(
         let env = vfx::ItemEnv { project, seq, item, t, opts, sources, want, layer_size: size, layer_to_output, tc };
         let cx = effects::FxCtx { px_scale, mask_scale, timecode: tc, env: Some(&env), ..source_cx(project, seq, item, t) };
         let mut above = over;
+        let mut content = area.rect();
         if stacked {
             // VixL: a title whose top effects move (a pop-in Transform) over a still stack: the
             // stack under them is composed once (`still_layers::moving_tail`), they run each frame
-            let tail = still_layers::moving_tail(item);
-            let still = allow_region && tail.is_some();
-            above = above_base(item, above, tail, &fold);
+            above = above_base(item, above, still_layers::moving_tail(item), &fold);
+            let still = allow_region && still_layers::still_under(item, &above);
             let base = GraphicBase { item, above: &above, seq, opts, src_size, want, still };
             let (picture, at) = base.compose(&cx)?;
             layer = picture;
-            area = at;
+            (area, content) = (at.area, at.content);
         }
         let chain = above.iter().filter(|i| !fold.effects.contains(i)).filter_map(|i| item.effects.get(*i));
-        let work = canvas::Work { cx: &cx, size, start: area, shows: canvas::shown(&m, (w, h), size) };
+        let work = canvas::Work { cx: &cx, size, start: area, content, shows: canvas::shown(&m, (w, h), size) };
         let (steps, end) = canvas::steps(chain, &work);
         layer = canvas::run(&steps, layer, &work)?;
         area = end;
@@ -701,12 +694,12 @@ pub(crate) fn graphic_size(src_size: (u32, u32), want: f32) -> (usize, usize) {
 
 /// VixL: the effects of a graphic that run on its composed picture rather than while it is
 /// composed: `tail`, the moving ones ([`still_layers::moving_tail`]), and those `fold` takes. When
-/// only its `over` ([`canvas::over_picture`]) holds a Transform, all of them, so that it can put
-/// the picture past the graphic's frame.
+/// its layers move under them, or only its `over` ([`canvas::over_picture`]) holds a Transform, all
+/// of them: the GPU can run them then, and a Transform can put the picture past the graphic's frame.
 pub(crate) fn above_base(item: &TrackItem, over: Vec<usize>, tail: Option<Vec<usize>>, fold: &canvas::Fold) -> Vec<usize> {
     match tail {
         Some(tail) => over.into_iter().filter(|i| tail.contains(i) || fold.effects.contains(i)).collect(),
-        None if over.iter().any(|i| item.effects.get(*i).is_some_and(|e| e.enabled && e.effect == "transform")) => over,
+        None if !still_layers::is_still(item) || over.iter().any(|i| item.effects.get(*i).is_some_and(|e| e.enabled && e.effect == "transform")) => over,
         None => Vec::new(),
     }
 }
@@ -725,62 +718,88 @@ pub(crate) struct GraphicBase<'a> {
     pub still: bool,
 }
 
+/// Where a [`GraphicBase`] is composed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Composed {
+    /// Its canvas, on the graphic's.
+    pub area: canvas::Area,
+    /// What its layers paint of it, as far as the effects under them carry it.
+    pub content: filmcraft_geom::Rect,
+}
+
 impl GraphicBase<'_> {
     /// The picture as an image, and where it lies on the graphic's canvas. None when cancelled.
-    pub fn compose(&self, cx: &effects::FxCtx) -> Option<(Image, canvas::Area)> {
+    pub fn compose(&self, cx: &effects::FxCtx) -> Option<(Image, Composed)> {
         if !self.still {
             return self.draw(cx);
         }
-        let (f, area) = self.kept(cx)?;
-        Some((Image { w: f.width as usize, h: f.height as usize, px: f.to_linear_f32() }, area))
+        let (f, at) = self.kept(cx)?;
+        Some((Image { w: f.width as usize, h: f.height as usize, px: f.to_linear_f32() }, at))
     }
 
-    /// [`compose`](Self::compose) of a still picture as a frame kept between frames
+    /// [`compose`](Self::compose) as a frame; that of a still picture is kept between frames
     /// ([`still_layers::base_key`]), the same one each time.
-    pub fn kept(&self, cx: &effects::FxCtx) -> Option<(Arc<VideoFrame>, canvas::Area)> {
+    pub fn kept(&self, cx: &effects::FxCtx) -> Option<(Arc<VideoFrame>, Composed)> {
         let size = graphic_size(self.src_size, self.want);
+        if !self.still {
+            let (img, at) = self.draw(cx)?;
+            return Some((Arc::new(VideoFrame::rgba_f32(img.w as u32, img.h as u32, img.px)), at));
+        }
         let key = still_layers::base_key(self.item, self.above, self.seq, self.opts, self.src_size, size, (cx.px_scale, cx.mask_scale));
         if let Some(hit) = key.and_then(still_layers::get_base) {
             return Some(hit);
         }
-        let (img, area) = self.draw(cx)?;
+        let (img, at) = self.draw(cx)?;
         let frame = Arc::new(VideoFrame::rgba_f32(img.w as u32, img.h as u32, img.px));
         if let Some(key) = key {
-            still_layers::put_base(key, &frame, area);
+            still_layers::put_base(key, &frame, at);
         }
-        Some((frame, area))
+        Some((frame, at))
     }
 
-    fn draw(&self, cx: &effects::FxCtx) -> Option<(Image, canvas::Area)> {
-        let area = self.canvas(cx);
+    fn draw(&self, cx: &effects::FxCtx) -> Option<(Image, Composed)> {
+        let at = self.canvas(cx);
+        let (area, size) = (at.area, graphic_size(self.src_size, self.want));
         let above: Vec<*const filmcraft_project::EffectInstance> =
             self.above.iter().filter_map(|i| self.item.effects.get(*i)).map(std::ptr::from_ref).collect();
         let mut under = |img: &mut Image, e: &filmcraft_project::EffectInstance| {
             if !filmcraft_media::cancel::cancelled() && !above.contains(&std::ptr::from_ref(e)) {
-                mask::masked(img, e, cx, (area.x, area.y), |img| effects::apply(img, e, cx));
+                mask::masked(img, e, cx, (area.x, area.y), |img| canvas::apply(img, e, cx, size, area));
             }
         };
         let zoom = Affine::scale(self.want as f64, self.want as f64);
         let m = Affine::translate(-(area.x as f64), -(area.y as f64)).then_apply(&zoom);
         let img = graphic_clip::render_graphic_stack(self.item, cx.t, self.src_size, &m, (area.w, area.h), &mut under);
-        (!filmcraft_media::cancel::cancelled()).then_some((img, area))
+        (!filmcraft_media::cancel::cancelled()).then_some((img, at))
     }
 
-    /// Where the graphic is composed: its own frame, or all that its layers paint when they reach
-    /// past it and effects run on the picture (a Transform can bring that part into view), as long
-    /// as every effect composed with them works on any canvas.
-    fn canvas(&self, cx: &effects::FxCtx) -> canvas::Area {
+    /// Where the graphic is composed: the part of its frame that its layers paint, or all that they
+    /// paint when they reach past it and effects run on the picture (a Transform can bring that part
+    /// into view), as long as every effect composed with them works on such a canvas. Its frame
+    /// otherwise.
+    fn canvas(&self, cx: &effects::FxCtx) -> Composed {
         let frame = canvas::Area::picture(graphic_size(self.src_size, self.want));
-        if self.above.is_empty() {
-            return frame;
+        let whole = Composed { area: frame, content: frame.rect() };
+        let Some([x0, y0, x1, y1]) = graphic_clip::painted_bounds(self.item, cx.t, self.src_size, self.want) else { return whole };
+        let under = || {
+            self.item.effects.iter().enumerate().filter_map(|(i, e)| {
+                let standard =
+                    e.enabled && !self.above.contains(&i) && e.def().is_some_and(|d| !d.intrinsic) && !filmcraft_project::graphic_stack::is_graphic_part(e);
+                standard.then_some(e)
+            })
+        };
+        let content = |a: canvas::Area| Composed { area: a, content: a.rect() };
+        if frame.holds(&canvas::Area { x: x0, y: y0, w: (x1 - x0).max(0) as usize, h: (y1 - y0).max(0) as usize }.rect()) {
+            let room = under().map(|e| if canvas::laid_out(e) { Some(0.0) } else { canvas::reach(e, cx) }).sum::<Option<f64>>();
+            let all = room.and_then(|room| canvas::Area::spanning([x0, y0, x1, y1], room));
+            return all.map_or(whole, |a| Composed { area: frame.part(&a.rect()), ..content(a) });
         }
-        let under = self.item.effects.iter().enumerate().filter(|(i, e)| {
-            e.enabled && !self.above.contains(i) && e.def().is_some_and(|d| !d.intrinsic) && !filmcraft_project::graphic_stack::is_graphic_part(e)
-        });
-        let Some(room) = under.map(|(_, e)| canvas::reach(e, cx)).sum::<Option<f64>>() else { return frame };
-        let Some([x0, y0, x1, y1]) = graphic_clip::painted_bounds(self.item, cx.t, self.src_size, self.want) else { return frame };
+        if self.above.is_empty() {
+            return whole;
+        }
+        let Some(room) = under().map(|e| canvas::reach(e, cx)).sum::<Option<f64>>() else { return whole };
         let all = canvas::Area::spanning([x0, y0, x1, y1], room);
-        all.filter(|a| !frame.holds(&a.rect()) && a.w.saturating_mul(a.h).saturating_mul(16) <= still_layers::MAX_IMAGE_BYTES).unwrap_or(frame)
+        all.filter(|a| a.w.saturating_mul(a.h).saturating_mul(16) <= still_layers::MAX_IMAGE_BYTES).map_or(whole, content)
     }
 }
 

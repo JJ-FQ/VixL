@@ -18,10 +18,10 @@ use std::fmt::Write as _;
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
-use filmcraft_frame::VideoFrame;
-use filmcraft_project::{Sequence, TrackItem};
+use filmcraft_frame::{PixelData, VideoFrame};
+use filmcraft_project::{EffectInstance, Sequence, TrackItem};
 
-use crate::canvas::Area;
+use crate::Composed;
 use crate::{Blend, Image, Layer, RenderOptions};
 
 /// Standard effects whose output is a function of their parameters and the picture only.
@@ -80,7 +80,56 @@ const PURE_EFFECTS: &[&str] = &[
     "vr_denoise",
     "vr_glow",
     "vr_chromatic_aberrations",
+    "vr_color_gradients",
+    "extract",
+    "directional_blur",
+    "directional_blur_legacy",
+    "gaussian_blur_legacy",
+    "channel_blur",
+    "focus_blur",
+    "reduce_interlace_flicker",
+    "alpha_glow",
+    "wonder_glow",
+    "echo_glow",
+    "edge_glow",
+    "glint",
+    "volumetric_rays",
+    "lens_flare",
+    "rgb_split",
+    "corner_pin",
+    "magnify",
+    "magnify_legacy",
+    "spherize",
+    "turbulent_displace",
+    "rotate_3d",
+    "spacer",
+    "rounded_crop",
+    "clone",
+    "mosaic_legacy",
+    "twirl_legacy",
+    "brush_strokes",
+    "color_emboss",
+    "roughen_edges",
+    "long_shadow",
+    "stroke",
+    "gradient",
+    "block_dissolve",
+    "linear_wipe_legacy",
+    "cell_pattern",
+    "checkerboard",
+    "ellipse",
+    "paint_bucket",
+    "ultra_key",
+    "cineon_converter",
+    "lighting_effects",
 ];
+
+/// Whether `e` gives the same picture on every frame when none of its parameters move.
+/// Lumetri Color does unless it reads a LUT file.
+fn is_pure(e: &EffectInstance) -> bool {
+    let no_lut = |id: &str| crate::effects::text(e, id).is_empty();
+    PURE_EFFECTS.contains(&e.effect.as_str()) || (e.effect == "lumetri" && no_lut("input_lut") && no_lut("look_lut"))
+}
 
 /// Most bytes of images kept (f32 RGBA).
 const MAX_BYTES: usize = 256 << 20;
@@ -89,17 +138,26 @@ pub(crate) const MAX_IMAGE_BYTES: usize = MAX_BYTES / 2;
 
 /// What is kept: a placed layer, or the composed picture under a clip's moving effects.
 enum Pic {
-    Layer { image: Image, x: usize, y: usize, opacity: f32, blend: Blend },
-    Base(Arc<VideoFrame>, Area),
+    Layer(StillLayer),
+    Base(Arc<VideoFrame>, Composed),
+}
+
+/// A clip's finished layer: its picture (linear premultiplied RGBA, the same frame each time it is
+/// asked for, so that a GPU uploads it once), where its top left corner lies on the output, its
+/// opacity and its blend mode.
+#[derive(Clone)]
+pub(crate) struct StillLayer {
+    pub frame: Arc<VideoFrame>,
+    pub x: usize,
+    pub y: usize,
+    pub opacity: f32,
+    pub blend: Blend,
 }
 
 impl Pic {
     fn bytes(&self) -> usize {
-        let floats = match self {
-            Pic::Layer { image, .. } => image.px.len(),
-            Pic::Base(f, _) => f.width as usize * f.height as usize * 4,
-        };
-        floats * std::mem::size_of::<f32>()
+        let (Pic::Layer(StillLayer { frame, .. }) | Pic::Base(frame, _)) = self;
+        frame.byte_size()
     }
 }
 
@@ -124,10 +182,11 @@ fn cache() -> &'static Mutex<Cache> {
 pub(crate) fn is_still(item: &TrackItem) -> bool {
     let rolls = item.graphic.as_deref().is_some_and(|m| m.roll.mode != filmcraft_project::RollMode::Off);
     !rolls
-        && item.effects.iter().filter(|e| e.enabled).all(|e| {
-            !e.is_animated()
-                && (e.def().is_some_and(|d| d.intrinsic) || filmcraft_project::graphic_stack::is_graphic_part(e) || PURE_EFFECTS.contains(&e.effect.as_str()))
-        })
+        && item
+            .effects
+            .iter()
+            .filter(|e| e.enabled)
+            .all(|e| !e.is_animated() && (e.def().is_some_and(|d| d.intrinsic) || filmcraft_project::graphic_stack::is_graphic_part(e) || is_pure(e)))
 }
 
 /// VixL: a graphic clip whose standard effects on top of its whole stack change over time (a
@@ -137,21 +196,25 @@ pub(crate) fn is_still(item: &TrackItem) -> bool {
 /// only they run on each frame. None when the clip is still throughout, or when something under
 /// them changes too.
 pub(crate) fn moving_tail(item: &TrackItem) -> Option<Vec<usize>> {
-    if item.graphic.as_deref().is_some_and(|m| m.roll.mode != filmcraft_project::RollMode::Off) {
-        return None;
-    }
     let fx = &item.effects;
     // the effects on top of every layer and group
     let top = crate::canvas::over_picture(item, true);
-    let changes = |e: &filmcraft_project::EffectInstance| e.enabled && (e.is_animated() || !PURE_EFFECTS.contains(&e.effect.as_str()));
+    let changes = |e: &EffectInstance| e.enabled && (e.is_animated() || !is_pure(e));
     let first = top.iter().position(|i| fx.get(*i).is_some_and(changes))?;
     let tail: Vec<usize> = top.get(first..)?.to_vec();
-    // everything else looks the same on every frame (Motion and Opacity only place the picture)
-    let still = fx.iter().enumerate().filter(|(i, e)| e.enabled && !tail.contains(i)).all(|(_, e)| {
-        e.def().is_some_and(|d| d.intrinsic)
-            || (!e.is_animated() && (filmcraft_project::graphic_stack::is_graphic_part(e) || PURE_EFFECTS.contains(&e.effect.as_str())))
-    });
-    still.then_some(tail)
+    still_under(item, &tail).then_some(tail)
+}
+
+/// VixL: whether the picture of the graphic clip `item` under its effects `above` (indices) looks the
+/// same on every frame (Motion and Opacity only place it).
+pub(crate) fn still_under(item: &TrackItem, above: &[usize]) -> bool {
+    item.graphic.as_deref().is_none_or(|m| m.roll.mode == filmcraft_project::RollMode::Off)
+        && item
+            .effects
+            .iter()
+            .enumerate()
+            .filter(|(i, e)| e.enabled && !above.contains(i))
+            .all(|(_, e)| e.def().is_some_and(|d| d.intrinsic) || (!e.is_animated() && (filmcraft_project::graphic_stack::is_graphic_part(e) || is_pure(e))))
 }
 
 /// VixL: the key of the composed picture under `item`'s moving top effects `tail`
@@ -203,13 +266,21 @@ pub(crate) fn key(item: &TrackItem, seq: &Sequence, opts: RenderOptions, src_siz
 
 /// The layer kept under `key`.
 pub(crate) fn get(key: u64) -> Option<Layer> {
+    let StillLayer { frame, x, y, opacity, blend } = get_frame(key)?;
+    let PixelData::RgbaF32(px) = &frame.data else { return None };
+    let image = Image { w: frame.width as usize, h: frame.height as usize, px: px.to_vec() };
+    Some(Layer::Region { image, x, y, opacity, blend })
+}
+
+/// VixL: the layer kept under `key` as the frame it is kept as.
+pub(crate) fn get_frame(key: u64) -> Option<StillLayer> {
     let mut c = cache().lock().unwrap_or_else(PoisonError::into_inner);
     c.clock += 1;
     let now = c.clock;
     let e = c.entries.get_mut(&key)?;
     e.used = now;
     match &e.pic {
-        Pic::Layer { image, x, y, opacity, blend } => Some(Layer::Region { image: image.clone(), x: *x, y: *y, opacity: *opacity, blend: *blend }),
+        Pic::Layer(l) => Some(l.clone()),
         Pic::Base(..) => None,
     }
 }
@@ -217,27 +288,28 @@ pub(crate) fn get(key: u64) -> Option<Layer> {
 /// Keep the layer `image` at (`x`, `y`) under `key`, letting the least recently used go past
 /// [`MAX_BYTES`].
 pub(crate) fn put(key: u64, image: &Image, (x, y): (usize, usize), opacity: f32, blend: Blend) {
-    keep(key, Pic::Layer { image: image.clone(), x, y, opacity, blend });
+    let frame = Arc::new(VideoFrame::rgba_f32(image.w as u32, image.h as u32, image.px.clone()));
+    keep(key, Pic::Layer(StillLayer { frame, x, y, opacity, blend }));
 }
 
 /// The picture kept under `key` (see [`put_base`]): the same frame each time, so the GPU uploads
-/// it once. With where its canvas lies on the clip's.
-pub(crate) fn get_base(key: u64) -> Option<(Arc<VideoFrame>, Area)> {
+/// it once. With where its canvas lies on the clip's, and what is painted on it.
+pub(crate) fn get_base(key: u64) -> Option<(Arc<VideoFrame>, Composed)> {
     let mut c = cache().lock().unwrap_or_else(PoisonError::into_inner);
     c.clock += 1;
     let now = c.clock;
     let e = c.entries.get_mut(&key)?;
     e.used = now;
     match &e.pic {
-        Pic::Base(f, area) => Some((f.clone(), *area)),
-        Pic::Layer { .. } => None,
+        Pic::Base(f, at) => Some((f.clone(), *at)),
+        Pic::Layer(_) => None,
     }
 }
 
-/// Keep the composed picture `frame` under `key` (a picture under moving effects), its canvas at
-/// `area`.
-pub(crate) fn put_base(key: u64, frame: &Arc<VideoFrame>, area: Area) {
-    keep(key, Pic::Base(frame.clone(), area));
+/// Keep the composed picture `frame` under `key` (a picture under moving effects), lying `at` its
+/// place.
+pub(crate) fn put_base(key: u64, frame: &Arc<VideoFrame>, at: Composed) {
+    keep(key, Pic::Base(frame.clone(), at));
 }
 
 fn keep(key: u64, pic: Pic) {
