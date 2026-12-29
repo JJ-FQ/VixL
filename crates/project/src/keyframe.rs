@@ -1,6 +1,6 @@
 //! Keyframed parameters.
 //!
-//! A parameter is a static value or a list of keyframes (clip-relative ticks). Interpolation per
+//! A parameter is a static value or a list of keyframes (ticks of the clip's media). Interpolation per
 //! keyframe governs the segment leaving it: Linear, Hold, Bezier (with influence/speed handles),
 //! Auto Bezier, Continuous Bezier, Ease In/Out (Bezier presets) — Premiere's temporal set.
 
@@ -142,7 +142,7 @@ impl Interpolation {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Keyframe {
-    /// Time relative to the start of the track item (clip time).
+    /// Time in the clip's media (its first frame shows `source_in`), so a trim leaves it in place.
     pub time: Tick,
     pub value: ParamValue,
     /// Interpolation of the segment leaving this keyframe.
@@ -278,7 +278,7 @@ impl Param {
         }
     }
 
-    /// Evaluate at clip time `t`.
+    /// Evaluate at media time `t` ([`TrackItem::effect_time_at`](crate::TrackItem::effect_time_at)).
     pub fn value_at(&self, t: Tick) -> ParamValue {
         let k = &self.keyframes;
         if k.is_empty() {

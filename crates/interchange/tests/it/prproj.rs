@@ -52,6 +52,19 @@ impl Px {
         src
     }
 
+    fn still(&mut self, uid: &str, path: &str, w: u32, h: u32) -> u32 {
+        let v = self.id();
+        self.put(format!(
+            "<VideoStream ObjectID=\"{v}\"><FrameRect>0,0,{w},{h}</FrameRect><IsStill>true</IsStill><FrameRate>4233600000</FrameRate></VideoStream>"
+        ));
+        self.put(format!(
+            "<Media ObjectUID=\"{uid}\"><Title>{uid}</Title><ActualMediaFilePath>{path}</ActualMediaFilePath><VideoStream ObjectRef=\"{v}\"/></Media>"
+        ));
+        let src = self.id();
+        self.put(format!("<VideoMediaSource ObjectID=\"{src}\"><MediaSource><Media ObjectURef=\"{uid}\"/></MediaSource></VideoMediaSource>"));
+        src
+    }
+
     /// Premiere's own media for a graphic (no file behind it).
     fn graphic_media(&mut self) -> u32 {
         self.put("<Media ObjectUID=\"graphic\"><Title>Graphic</Title><FilePath>4242</FilePath></Media>".into());
@@ -80,10 +93,20 @@ impl Px {
     }
 
     fn component(&mut self, match_name: &str, display: &str, params: &[u32]) -> u32 {
+        self.component_with(match_name, display, params, "")
+    }
+
+    /// One that works only inside a mask (`mask`: its component).
+    fn masked_component(&mut self, match_name: &str, display: &str, params: &[u32], mask: u32) -> u32 {
+        let sub = format!("<SubComponents><SubComponent Index=\"0\" ObjectRef=\"{mask}\"/></SubComponents>");
+        self.component_with(match_name, display, params, &sub)
+    }
+
+    fn component_with(&mut self, match_name: &str, display: &str, params: &[u32], sub: &str) -> u32 {
         let o = self.id();
         let ps: String = params.iter().enumerate().map(|(i, p)| format!("<Param Index=\"{i}\" ObjectRef=\"{p}\"/>")).collect();
         self.put(format!(
-            "<VideoFilterComponent ObjectID=\"{o}\"><Component><Params>{ps}</Params><DisplayName>{display}</DisplayName></Component><MatchName>{match_name}</MatchName></VideoFilterComponent>"
+            "<VideoFilterComponent ObjectID=\"{o}\"><Component><Params>{ps}</Params><DisplayName>{display}</DisplayName></Component>{sub}<MatchName>{match_name}</MatchName></VideoFilterComponent>"
         ));
         o
     }
@@ -312,13 +335,14 @@ fn a_premiere_project_brings_its_sequence_clips_and_links() {
 }
 
 #[test]
-fn keyframes_count_from_the_clip_start_and_keep_their_ease() {
+fn keyframes_play_where_the_clip_shows_them_and_keep_their_ease() {
     let (imp, _) = import(&edit().gz());
     let video = &sequence(&imp, "Main").video_tracks[0].items[0];
     let fade = video.effect("opacity").and_then(|e| e.param("opacity")).unwrap();
-    // the project times them in the media, from the clip's in point
-    assert_eq!(fade.keyframes.first().map(|k| k.time), Some(Tick::ZERO));
-    assert_eq!(fade.keyframes.last().map(|k| k.time), Some(Tick(SEC / 2)));
+    // the clip is cut from 100 s into its file, and the fade is over its first half second
+    let shown = |after: i64| fade.value_at(video.effect_time_at(video.start + Tick(after))).as_f64().unwrap();
+    assert_eq!((shown(0), shown(SEC / 2), shown(2 * SEC)), (0.0, 100.0, 100.0));
+    assert!(shown(SEC / 8) < shown(SEC / 4), "it rises: {} {}", shown(SEC / 8), shown(SEC / 4));
     let last = fade.keyframes.last().unwrap();
     assert_eq!(last.interp, Interpolation::Bezier);
     // arriving falling while the value rises: the curve overshoots before it settles
@@ -354,6 +378,62 @@ fn effects_we_do_not_have_are_named_in_the_report() {
     assert!(report.to_string().contains("Sparkle Storm"), "{report}");
     let video = &sequence(&imp, "Main").video_tracks[0].items[0];
     assert!(video.effects.iter().all(|e| !e.effect.contains("sparkle")));
+}
+
+/// An image's clip starts an hour into its media, as a title's does. Ours start at 0, with the
+/// keyframes where they were in the clip.
+#[test]
+fn an_images_fade_plays_from_the_start_of_its_clip() {
+    let mut px = Px::default();
+    let src = px.still("badge", "C:\\Media\\badge.png", 500, 400);
+    let key = |after: i64, v: f64| format!("{},{v},0,0,0,0.5,0,0.5", GRAPHIC_IN + after);
+    let fade = px.param(1, "Opacity", "100.", &[key(0, 0.0), key(SEC, 100.0), key(2 * SEC, 100.0), key(3 * SEC, 0.0)]);
+    let fade = px.component("AE.ADBE Opacity", "Opacity", &[fade]);
+    let chain = px.chain(&[fade]);
+    let v = px.clip("Video", src, "badge.png", (5 * SEC, 3 * SEC, GRAPHIC_IN), Some(chain), None);
+    px.track("Video", "v1", &[v], &[]);
+    px.sequence("main", "Main", &["v1"], &[], &[]);
+    let (imp, _) = import(&px.gz());
+    let clip = &sequence(&imp, "Main").video_tracks[0].items[0];
+    let shown = |after: i64| clip.effect("opacity").unwrap().f64_at("opacity", clip.effect_time_at(clip.start + Tick(after)));
+    assert_eq!((shown(0), shown(SEC), shown(2 * SEC)), (0.0, 100.0, 100.0));
+    assert!(shown(SEC / 2) > 0.0 && shown(SEC / 2) < 100.0);
+    assert_eq!(clip.source_in, Tick::ZERO, "an image has no hour of its own to skip");
+}
+
+/// An adjustment layer that tilts an outro into place, and a Crop that a mask limits to a part of
+/// the picture.
+#[test]
+fn perspective_and_blur_effects_keep_their_keyframes_and_a_masked_one_is_off() {
+    let mut px = Px::default();
+    let src = px.media("outro", "C:\\Media\\outro.mp4", 1920, 1080, 60);
+    let key = |t: i64, v: f64| format!("{t},{v},5,0,0,0.5,0,0.5");
+    let swivel = px.param(1, "Swivel", "0.", &[key(SEC, 0.0), key(2 * SEC, -24.0)]);
+    let tilt = px.param(2, "Tilt", "-17.", &[]);
+    let turn = px.component("AE.ADBE Basic 3D", "Basic 3D", &[swivel, tilt]);
+    let blur = [px.param(1, "Direction", "90.", &[]), px.param(2, "Blur Length", "12.", &[])];
+    let blur = px.component("AE.ADBE Motion Blur", "Directional Blur", &blur);
+    let border = px.param(2, "Border", "21.", &[]);
+    let edges = px.component("AE.ADBE Roughen Edges", "Roughen Edges", &[border]);
+    let mask = px.component("AE.ADBE AEMask", "Mask", &[]);
+    let left = px.param(1, "Left", "100.", &[]);
+    let crop = px.masked_component("AE.ADBE AECrop", "Crop", &[left], mask);
+    let chain = px.chain(&[blur, turn, edges, crop]);
+    let v = px.clip("Video", src, "outro.mp4", (0, 4 * SEC, 0), Some(chain), None);
+    px.track("Video", "v1", &[v], &[]);
+    px.sequence("main", "Main", &["v1"], &[], &[]);
+    let (imp, report) = import(&px.gz());
+    let clip = &sequence(&imp, "Main").video_tracks[0].items[0];
+    let value = |effect: &str, param: &str| clip.effect(effect).and_then(|e| e.param(param)).and_then(|p| p.value.as_f64());
+    assert_eq!(value("basic_3d", "tilt"), Some(-17.0));
+    assert_eq!((value("directional_blur", "direction"), value("directional_blur", "length")), (Some(90.0), Some(12.0)));
+    assert_eq!(value("roughen_edges", "border"), Some(21.0));
+    let turns: Vec<_> = clip.effect("basic_3d").and_then(|e| e.param("swivel")).unwrap().keyframes.iter().map(|k| (k.time, k.value.as_f64())).collect();
+    assert_eq!(turns, [(Tick(SEC), Some(0.0)), (Tick(2 * SEC), Some(-24.0))]);
+    // over the whole picture the Crop would hide the clip
+    assert!(clip.effect("crop").is_some_and(|e| !e.enabled));
+    assert!(clip.effect("basic_3d").is_some_and(|e| e.enabled));
+    assert!(report.to_string().contains("mask on \"Crop\""), "{report}");
 }
 
 #[test]

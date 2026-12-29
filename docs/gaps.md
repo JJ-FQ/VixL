@@ -56,14 +56,15 @@ platforms** G4, G9, G17; **performance** G16; **ecosystem** G11; **measurement**
 
 - **Done (VixL):** File ▸ Import reads a `.prproj` (`crates/interchange/src/prproj.rs`): sequences
   (frame size, rate, sample rate) and nested sequences, video and audio tracks, clips of media
-  files with in points, labels and links, Premiere's own graphics as text layers (words, font,
+  files with in points, speed, labels and links, Premiere's own graphics as text layers (words, font,
   alignment, place, scale, shadow), adjustment layers, transitions on one or both sides of a cut,
-  and Motion, Opacity, Crop, Transform, Gaussian Blur, Drop Shadow, Brightness & Contrast, VR Glow
-  and Volume with their keyframes and eases. Learned from projects their owners gave us to open.
-- **Missing:** bins, markers, clip speed changes (no project seen has one: the stored speed is
-  read but unchecked), the other effects (named in the import report), blend modes, text fill and
-  stroke colours and a measured text size (sizes are an estimate, ×4 the stored value), audio
-  fade curves beyond Constant Power, and export.
+  and Motion, Opacity, Crop, Transform, Gaussian and Directional Blur, Drop Shadow, Basic 3D,
+  Roughen Edges, Brightness & Contrast, VR Glow and Volume with their keyframes and eases. Learned
+  from projects their owners gave us to open.
+- **Missing:** bins, markers, reversed and time-remapped clips (none seen yet), effect masks (such
+  an effect comes in switched off, and the import report says so), the other effects (named in the
+  import report), blend modes, text fill and stroke colours and a measured text size (sizes are an
+  estimate, ×4 the stored value), audio fade curves beyond Constant Power, and export.
 - **Impact:** the beta bar requires opening the target's main format; every switching editor's
   existing work is behind this.
 - **Approach:** clean-room from projects we author ourselves in Premiere (the owner has

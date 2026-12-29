@@ -9,8 +9,9 @@
 //! Read: sequences (frame size, frame rate, sample rate), their video and audio tracks (locked,
 //! muted), clips of media files, nested sequences, graphics and adjustment layers (in and out
 //! points, speed, labels, links), transitions on either or both sides of a cut, the common effects
-//! (Motion, Opacity, Crop, Transform, Gaussian Blur, Drop Shadow, Brightness & Contrast, VR Glow,
-//! Volume) with their keyframes, and text layers (words, font, alignment, place, scale, shadow).
+//! (Motion, Opacity, Crop, Transform, Gaussian and Directional Blur, Drop Shadow, Basic 3D, Roughen
+//! Edges, Brightness & Contrast, VR Glow, Volume) with their keyframes, and text layers (words,
+//! font, alignment, place, scale, shadow). An effect limited by a mask comes in switched off.
 //! Everything else is named in the report. Text sizes are estimated (see [`TEXT_SIZE_SCALE`]).
 
 use std::collections::{HashMap, HashSet};
@@ -258,17 +259,17 @@ fn as_c(s: &str) -> Option<[f32; 4]> {
     Some([ch(32), ch(16), ch(0), ch(48)])
 }
 
-/// Where a clip's keyframes sit: media time of its first frame and its speed.
+/// A clip's keyframes are in its media's time, in the project as in ours. Media without a time of
+/// its own (a graphic, an adjustment layer, a still) counts from an hour in there and from 0 here:
+/// `origin` is the time there that is 0 here.
 #[derive(Clone, Copy)]
 struct Clock {
-    in_point: Tick,
-    speed: f64,
+    origin: Tick,
 }
 
 impl Clock {
-    fn clip_time(self, media: i64) -> Tick {
-        let d = media.saturating_sub(self.in_point.0) as f64;
-        Tick((d / self.speed.abs().max(1e-6)).round() as i64)
+    fn media_time(self, stored: i64) -> Tick {
+        Tick(stored.saturating_sub(self.origin.0))
     }
 }
 
@@ -307,7 +308,7 @@ fn convert(p: Node<'_, '_>, clock: Clock, map: &dyn Fn(&str) -> Option<ParamValu
                 Interpolation::Bezier
             }
         };
-        let mut kf = Keyframe::new(clock.clip_time(k.t), v);
+        let mut kf = Keyframe::new(clock.media_time(k.t), v);
         kf.interp = interp;
         kf.in_influence = k.in_infl.max(0.01);
         kf.out_influence = k.out_infl.max(0.01);
@@ -321,7 +322,7 @@ fn convert(p: Node<'_, '_>, clock: Clock, map: &dyn Fn(&str) -> Option<ParamValu
         let (a, b) = (&out[i], &out[i + 1]);
         let (Some(va), Some(vb)) = (a.0.value.as_f64(), b.0.value.as_f64()) else { continue };
         let dv = vb - va;
-        let secs = (b.0.time - a.0.time).0 as f64 / TICKS_PER_SECOND as f64 * clock.speed.abs().max(1e-6);
+        let secs = (b.0.time - a.0.time).0 as f64 / TICKS_PER_SECOND as f64;
         if dv.abs() < 1e-9 || secs <= 0.0 || !matches!(a.0.interp, Interpolation::Bezier | Interpolation::ContinuousBezier) {
             continue;
         }
@@ -540,7 +541,7 @@ impl<'a, 'i> Reader<'_, 'a, 'i, '_> {
                     if let Some(c) = self.clip(
                         item,
                         kind,
-                        Space { frame: (f64::from(size.0), f64::from(size.1)), source: (0.0, 0.0), clock: Clock { in_point: Tick::ZERO, speed: 1.0 } },
+                        Space { frame: (f64::from(size.0), f64::from(size.1)), source: (0.0, 0.0), clock: Clock { origin: Tick::ZERO } },
                         rate,
                     ) {
                         clips.push(c);
@@ -657,7 +658,6 @@ impl<'a, 'i> Reader<'_, 'a, 'i, '_> {
         let adjustment = is_true(clip, &["AdjustmentLayer"]) || master.is_some_and(|m| is_true(m, &["IsAdjustmentLayer"]));
         let chain = self.g.at(item, &["ClipTrackItem", "ComponentOwner", "Components"]);
         let has_text = chain.is_some_and(|c| self.components(c).iter().any(|c| text(*c, &["MatchName"]) == Some("AE.ADBE Text")));
-        space.clock = Clock { in_point, speed };
         let (source_item, source_in, synthetic) = if let Some(n) = self.nested_uid(src) {
             let info = self.seqs.get(&n)?;
             space.source = (f64::from(info.size.0), f64::from(info.size.1));
@@ -695,12 +695,13 @@ impl<'a, 'i> Reader<'_, 'a, 'i, '_> {
             } else {
                 let (id, pic) = self.media_item(media)?;
                 space.source = pic.map_or(space.frame, |(w, h)| (f64::from(w), f64::from(h)));
-                (id, in_point, false)
+                let still = self.b.p.item(id).and_then(|i| i.as_media()).is_some_and(|m| m.info.kind == filmcraft_media::MediaKind::Still);
+                (id, if still { Tick::ZERO } else { in_point }, still)
             }
         };
+        space.clock = Clock { origin: if synthetic { in_point } else { Tick::ZERO } };
         if synthetic {
             speed = 1.0;
-            space.clock.speed = 1.0;
         }
         let mut ti = self.b.clip(source_item, kind, &name, start, duration, source_in);
         ti.speed = speed;
@@ -809,7 +810,7 @@ impl<'a, 'i> Reader<'_, 'a, 'i, '_> {
                     if e.effect == "crop" && e.param("zoom").and_then(|p| p.value.as_bool()) == Some(true) {
                         crop_zoom_fills = true;
                     }
-                    e.enabled = !bypass;
+                    e.enabled = !bypass && !self.masked(c, &shown);
                     effects.push(e);
                 }
             }
@@ -829,6 +830,18 @@ impl<'a, 'i> Reader<'_, 'a, 'i, '_> {
         // layers first (the back of the graphic), then the effects on the whole graphic
         ti.effects.extend(layers);
         ti.effects.extend(effects);
+    }
+
+    /// Whether the effect `c` works only inside a mask. We do not read its path, and over the whole
+    /// picture the effect would do something else (a full Crop hides all of the clip), so it comes
+    /// switched off.
+    fn masked(&mut self, c: Node<'a, 'i>, shown: &str) -> bool {
+        let masked = child(c, "SubComponents")
+            .is_some_and(|s| children(s, "SubComponent").filter_map(|m| self.g.obj(m)).any(|m| text(m, &["MatchName"]) == Some("AE.ADBE AEMask")));
+        if masked {
+            self.report.warn(format!("the mask on \"{shown}\" is not converted, so the effect is switched off"));
+        }
+        masked
     }
 
     fn motion(&mut self, c: Node<'a, 'i>, space: Space, ti: &mut TrackItem, bypass: bool) {
@@ -944,6 +957,30 @@ impl<'a, 'i> Reader<'_, 'a, 'i, '_> {
                 )
             }
             "AE.ADBE Brightness & Contrast 2" => ("brightness_contrast", vec![("brightness", get(1, &float)), ("contrast", get(2, &float))]),
+            "AE.ADBE Motion Blur" => ("directional_blur", vec![("direction", get(1, &float)), ("length", get(2, &float))]),
+            "AE.ADBE Basic 3D" => {
+                let highlight = get(4, &boolean).is_some_and(|p| p.value.as_bool() == Some(true));
+                let params = vec![("swivel", get(1, &float)), ("tilt", get(2, &float)), ("distance", get(3, &float))];
+                if highlight {
+                    r.warn("Basic 3D's specular highlight is not converted");
+                }
+                ("basic_3d", params)
+            }
+            "AE.ADBE Roughen Edges" => (
+                "roughen_edges",
+                vec![
+                    ("edge_type", get(1, &choice)),
+                    ("border", get(2, &float)),
+                    ("sharpness", get(3, &float)),
+                    ("influence", get(4, &float)),
+                    ("scale", get(5, &float)),
+                    ("stretch", get(6, &float)),
+                    ("offset", get(7, &point)),
+                    ("complexity", get(8, &float)),
+                    ("evolution", get(9, &float)),
+                    ("edge_color", get(10, &color)),
+                ],
+            ),
             "AE.Mettle SkyBox Glow" => {
                 let threshold = |s: &str| as_f(s).map(|v| ParamValue::Float(if v <= 1.0 { v * 100.0 } else { v }));
                 (
