@@ -38,11 +38,18 @@ struct VOut {
     @location(0) sp: vec2<f32>,
 };
 
+// Source pixels that one output pixel spans across the layer's upright edges (x) and level ones (y).
+fn span() -> vec2<f32> {
+    let det = abs(u.m0.x * u.m0.w - u.m0.y * u.m0.z);
+    return vec2(length(u.m0.zw), length(u.m0.xy)) / max(det, 1e-12);
+}
+
 @vertex
 fn vs(@builtin(vertex_index) vi: u32) -> VOut {
     var corners = array<vec2<f32>, 6>(vec2(0.0, 0.0), vec2(1.0, 0.0), vec2(0.0, 1.0), vec2(0.0, 1.0), vec2(1.0, 0.0), vec2(1.0, 1.0));
     let c = corners[vi];
-    let s = c * u.src.xy;
+    // (one output pixel more on every side: `border` draws the pixels an edge runs through)
+    let s = c * u.src.xy + (c * 2.0 - 1.0) * min(span(), u.src.xy);
     let o = vec2(u.m0.x * s.x + u.m0.z * s.y + u.m1.x, u.m0.y * s.x + u.m0.w * s.y + u.m1.y);
     var out: VOut;
     out.pos = vec4(o.x / u.m1.z * 2.0 - 1.0, 1.0 - o.y / u.m1.w * 2.0, 0.0, 1.0);
@@ -244,14 +251,28 @@ fn hash2(x: u32, y: u32) -> f32 {
     return f32(h.y >> 8u) / 16777216.0;
 }
 
+// How much of this output pixel the layer covers: its edges are smooth, and glide when it moves by less
+// than a pixel. On the outermost pixels of the output all or nothing, so that a picture a fraction of a
+// pixel short of the frame still fills it.
+fn border(in: VOut) -> f32 {
+    let lo = in.sp / span();
+    let hi = (u.src.xy - in.sp) / span();
+    if any(in.pos.xy < vec2(1.0)) || any(in.pos.xy > u.m1.zw - 1.0) {
+        return select(0.0, 1.0, all(lo >= vec2(0.0)) && all(hi > vec2(0.0)));
+    }
+    // (rounding must not take anything off a pixel that lies inside)
+    let c = clamp(lo + 0.501, vec2(0.0), vec2(1.0)) + clamp(hi + 0.501, vec2(0.0), vec2(1.0)) - 1.0;
+    return max(c.x, 0.0) * max(c.y, 0.0);
+}
+
 // Normal and Dissolve (fixed-function premultiplied "over").
 @fragment
 fn fs(in: VOut) -> @location(0) vec4<f32> {
-    let c = layer_color(in.sp);
+    let c = layer_color(in.sp) * border(in);
     if u32(u.p3.x) == 1u {
         // Dissolve: keep the pixel with probability alpha, then draw it opaque.
         let sa = c.a;
-        if hash2(u32(in.pos.x), u32(in.pos.y)) >= sa {
+        if sa <= 0.0 || hash2(u32(in.pos.x), u32(in.pos.y)) >= sa {
             discard;
         }
         return vec4(c.rgb / sa, 1.0);
@@ -385,7 +406,7 @@ fn fs_fx_source(in: VOut) -> @location(0) vec4<f32> {
 // Blend modes that need the destination: written without fixed-function blending.
 @fragment
 fn fs_blend(in: VOut) -> @location(0) vec4<f32> {
-    let sp = layer_color(in.sp);
+    let sp = layer_color(in.sp) * border(in);
     let sa = sp.a;
     if sa <= 0.0 {
         discard;
