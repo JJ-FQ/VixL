@@ -209,6 +209,10 @@ a frame costs before the GPU draws it, pictures decoded, median of 24 frames, 4-
 (The upload that is left is the decoded footage.) The GPU's own time is not measured here: the container
 only has a software Vulkan device, which shares its four cores with everything else.
 
+The new shaders cost FXC, DirectX 12's shader compiler, 2.6 s here when the window opens. They are compiled
+next to those of the rest of the stage, so opening takes 4.2 s of shader compiling instead of 6.8 s
+(4.0 s before).
+
 Still on the CPU: Stroke, Long Shadow, Glint, Roughen Edges, Turbulent Displace, Volumetric Rays, Lens
 Flare, Light Leaks, Ultra Key, Clone, Median, the other VR effects, effects that read other frames or tracks, and
 a nested sequence with effects. On a title that holds still they are drawn once.

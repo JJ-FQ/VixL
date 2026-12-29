@@ -339,19 +339,58 @@ fn fs_export(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
 }
 ";
 
-/// VixL: `stage` with the pipelines of glows, gradients and warps, or without them on a device that does
-/// not take them: those effects render on the CPU there.
-fn with_look(device: &wgpu::Device, mut stage: fx::FxStage) -> fx::FxStage {
+/// VixL: what `make` creates on `device`, or the validation error it meets there. (By default those panic.)
+fn checked<T>(device: &wgpu::Device, make: impl FnOnce() -> T) -> Result<T, String> {
     let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-    stage.add_look(device);
+    let made = make();
     match poll_now(scope.pop()) {
-        Some(None) => {}
-        e => {
-            log::warn!("GPU glows and warps unavailable on this device, rendering them on the CPU: {e:?}");
-            stage.drop_look();
+        Some(None) => Ok(made),
+        Some(Some(e)) => Err(e.to_string()),
+        None => Err("no answer from the device".into()),
+    }
+}
+
+/// VixL: `a` and `b`, side by side: compiling shaders for DirectX takes seconds. None for a `b` that
+/// panicked. An error scope only catches the errors of its own thread, so each needs its own.
+#[cfg(not(target_arch = "wasm32"))]
+fn side_by_side<A, B: Send>(a: impl FnOnce() -> A, b: impl FnOnce() -> B + Send) -> (A, Option<B>) {
+    std::thread::scope(|threads| {
+        // (the shader translator recurses: more than the 2 MB a thread gets by default)
+        let b = std::thread::Builder::new().name("shaders".into()).stack_size(8 << 20).spawn_scoped(threads, b);
+        (a(), b.ok().and_then(|b| b.join().ok()))
+    })
+}
+
+/// (one after the other in a browser, which has no threads)
+#[cfg(target_arch = "wasm32")]
+fn side_by_side<A, B>(a: impl FnOnce() -> A, b: impl FnOnce() -> B) -> (A, Option<B>) {
+    (a(), Some(b()))
+}
+
+/// The effect stage, or None on a device that does not take it: effects render on the CPU there. The
+/// same goes for only the pipelines of glows, gradients and warps.
+fn effect_stage(device: &wgpu::Device, composite: &wgpu::ShaderModule, layer_bgl: &wgpu::BindGroupLayout, format: wgpu::TextureFormat) -> Option<fx::FxStage> {
+    if !fx::FxStage::supported(device) {
+        return None;
+    }
+    let made = checked(device, || fx::Layouts::new(device, format)).and_then(|layouts| {
+        let (stage, look) = side_by_side(
+            || checked(device, || fx::FxStage::new(device, composite, layer_bgl, &layouts)),
+            || checked(device, || fx::LookPipelines::new(device, &layouts)),
+        );
+        stage.map(|stage| (stage, look.unwrap_or_else(|| Err("compiling the shaders panicked".into()))))
+    });
+    match made {
+        Ok((stage, Ok(look))) => Some(stage.with_look(look)),
+        Ok((stage, Err(e))) => {
+            log::warn!("GPU glows and warps unavailable on this device, rendering them on the CPU: {e}");
+            Some(stage)
+        }
+        Err(e) => {
+            log::warn!("GPU effects unavailable on this device, rendering them on the CPU: {e}");
+            None
         }
     }
-    stage
 }
 
 impl GpuCompositor {
@@ -524,22 +563,8 @@ impl GpuCompositor {
         });
         let dummy = dummy_tex.create_view(&Default::default());
         // The effect stage's pipelines can still be invalid on a device that passes the limits
-        // check (Rgba32Float is not renderable everywhere, e.g. software Vulkan/GL). Validation
-        // errors would panic, so they are captured: without the stage, effects render on the CPU.
-        let fx = fx::FxStage::supported(device)
-            .then(|| {
-                let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-                let stage = fx::FxStage::new(device, &shader, &layer_bgl, format);
-                match poll_now(scope.pop()) {
-                    Some(None) => Some(with_look(device, stage)),
-                    Some(Some(e)) => {
-                        log::warn!("GPU effects unavailable on this device, rendering them on the CPU: {e}");
-                        None
-                    }
-                    None => None,
-                }
-            })
-            .flatten();
+        // check (Rgba32Float is not renderable everywhere, e.g. software Vulkan/GL).
+        let fx = effect_stage(device, &shader, &layer_bgl, format);
         Self {
             device: device.clone(),
             queue: queue.clone(),

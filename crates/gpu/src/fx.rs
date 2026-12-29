@@ -111,7 +111,6 @@ pub(crate) struct FxStage {
     /// The masks on the device, as long as the renderer keeps them.
     covers: Vec<(Weak<Cover>, wgpu::TextureView)>,
     bgl: wgpu::BindGroupLayout,
-    layout: wgpu::PipelineLayout,
     /// Draws a layer's source into a working texture (`composite.wgsl` `fs`, no blending).
     source: wgpu::RenderPipeline,
     pool: HashMap<(u32, u32), Vec<Target>>,
@@ -122,10 +121,82 @@ pub(crate) struct FxStage {
     created: u64,
 }
 
-struct LookPipelines {
+/// What the pipelines of [`FxStage`] and [`LookPipelines`] take.
+#[derive(Clone)]
+pub(crate) struct Layouts {
+    bgl: wgpu::BindGroupLayout,
+    pipeline: wgpu::PipelineLayout,
+    /// Of the working textures.
+    format: wgpu::TextureFormat,
+}
+
+impl Layouts {
+    pub(crate) fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
+        let tex = |binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        };
+        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("fx"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                    count: None,
+                },
+                tex(1),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::StorageTexture {
+                        access: wgpu::StorageTextureAccess::WriteOnly,
+                        format,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                    },
+                    count: None,
+                },
+                tex(3),
+                tex(4),
+                tex(5),
+            ],
+        });
+        let pipeline =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("fx"), bind_group_layouts: &[Some(&bgl)], immediate_size: 0 });
+        Self { bgl, pipeline, format }
+    }
+}
+
+/// VixL: the pipelines of `look.wgsl`. Apart from the rest of the stage, which a device that does not take
+/// them keeps.
+pub(crate) struct LookPipelines {
     blur: wgpu::ComputePipeline,
     glow: wgpu::ComputePipeline,
     draw: wgpu::ComputePipeline,
+}
+
+impl LookPipelines {
+    pub(crate) fn new(device: &wgpu::Device, layouts: &Layouts) -> Self {
+        let source = wgsl(include_str!("look.wgsl"), layouts.format);
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("filmcraft-look"), source });
+        let compute = |entry: &str| {
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("look"),
+                layout: Some(&layouts.pipeline),
+                module: &shader,
+                entry_point: Some(entry),
+                compilation_options: Default::default(),
+                cache: None,
+            })
+        };
+        Self { blur: compute("lk_blur"), glow: compute("lk_glow"), draw: compute("lk_draw") }
+    }
 }
 
 /// The entry point a pass runs.
@@ -687,48 +758,13 @@ impl FxStage {
             && l.max_compute_workgroups_per_dimension >= 1
     }
 
-    pub(crate) fn new(device: &wgpu::Device, composite: &wgpu::ShaderModule, layer_bgl: &wgpu::BindGroupLayout, format: wgpu::TextureFormat) -> Self {
+    pub(crate) fn new(device: &wgpu::Device, composite: &wgpu::ShaderModule, layer_bgl: &wgpu::BindGroupLayout, layouts: &Layouts) -> Self {
+        let Layouts { bgl, pipeline, format } = layouts.clone();
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("filmcraft-fx"), source: wgsl(include_str!("fx.wgsl"), format) });
-        let tex = |binding| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::COMPUTE,
-            ty: wgpu::BindingType::Texture {
-                sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                view_dimension: wgpu::TextureViewDimension::D2,
-                multisampled: false,
-            },
-            count: None,
-        };
-        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("fx"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
-                    count: None,
-                },
-                tex(1),
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::StorageTexture {
-                        access: wgpu::StorageTextureAccess::WriteOnly,
-                        format,
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                    },
-                    count: None,
-                },
-                tex(3),
-                tex(4),
-                tex(5),
-            ],
-        });
-        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("fx"), bind_group_layouts: &[Some(&bgl)], immediate_size: 0 });
         let compute = |entry: &str| {
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some("fx"),
-                layout: Some(&pl),
+                layout: Some(&pipeline),
                 module: &shader,
                 entry_point: Some(entry),
                 compilation_options: Default::default(),
@@ -763,7 +799,6 @@ impl FxStage {
             look: None,
             covers: Vec::new(),
             bgl,
-            layout: pl,
             source,
             pool: HashMap::new(),
             used: HashSet::new(),
@@ -772,26 +807,9 @@ impl FxStage {
         }
     }
 
-    /// VixL: add `look.wgsl`'s pipelines. Apart from [`new`](Self::new) so that a device that does not take
-    /// them keeps the rest of the stage.
-    pub(crate) fn add_look(&mut self, device: &wgpu::Device) {
-        let shader =
-            device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("filmcraft-look"), source: wgsl(include_str!("look.wgsl"), self.format) });
-        let compute = |entry: &str| {
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("look"),
-                layout: Some(&self.layout),
-                module: &shader,
-                entry_point: Some(entry),
-                compilation_options: Default::default(),
-                cache: None,
-            })
-        };
-        self.look = Some(LookPipelines { blur: compute("lk_blur"), glow: compute("lk_glow"), draw: compute("lk_draw") });
-    }
-
-    pub(crate) fn drop_look(&mut self) {
-        self.look = None;
+    /// VixL: the stage with `look.wgsl`'s pipelines.
+    pub(crate) fn with_look(self, look: LookPipelines) -> Self {
+        Self { look: Some(look), ..self }
     }
 
     /// Whether the stage has a pipeline for each of `fx`'s passes, on images that fit in a texture.

@@ -403,6 +403,23 @@ fn gpu_effects_match_cpu_exactly_with_fxc() {
     effects_match_cpu_exactly(&dev, &q);
 }
 
+/// Shaders a device rejects are an error where they are made, on either thread, and leave the rest be.
+/// (An error no scope catches panics here, and turns the GPU off in the app.)
+#[test]
+fn a_device_that_rejects_some_shaders_keeps_the_others() {
+    let Some((dev, _)) = device() else {
+        eprintln!("no GPU adapter; skipping");
+        return;
+    };
+    let layouts = crate::checked(&dev, || crate::fx::Layouts::new(&dev, crate::fx::FX_FORMAT)).expect("layouts");
+    let good = || crate::checked(&dev, || crate::fx::LookPipelines::new(&dev, &layouts)).is_ok();
+    // (a depth format can't be written by a compute shader)
+    let bad = || crate::checked(&dev, || crate::fx::Layouts::new(&dev, wgpu::TextureFormat::Depth32Float)).is_err();
+    assert_eq!(crate::side_by_side(good, bad), (true, Some(true)));
+    assert_eq!(crate::side_by_side(bad, good), (true, Some(true)));
+    assert_eq!(crate::side_by_side(good, || -> bool { std::panic::panic_any("no shaders") }), (true, None));
+}
+
 fn effects_match_cpu_exactly(dev: &wgpu::Device, q: &wgpu::Queue) {
     // (what a window waits for when it opens)
     let t0 = std::time::Instant::now();
