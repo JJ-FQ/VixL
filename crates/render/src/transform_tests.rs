@@ -103,15 +103,56 @@ impl Scene {
         Self { p, seq, map }
     }
 
+    /// A picture with detail, over the whole of the sequence's frame.
+    fn sea(effects: Vec<EffectInstance>) -> Self {
+        let mut p = Project::new("t");
+        let g = GeneratorSource::demo(filmcraft_media::DemoScene::OceanSunset);
+        let info = g.info().clone();
+        let scale = 100.0 * W as f64 / info.video.as_ref().unwrap().width as f64;
+        let media = MediaRef::Generator(g.generator.clone());
+        let (interpret, markers) = (Default::default(), vec![]);
+        let clip = MediaClip { media, info, interpret, mark_in: None, mark_out: None, markers, offline: false, proxy: None, identity: None };
+        let item = p.add_item("sea", Label::Iris, ItemKind::Media(Box::new(clip)), None);
+        let mut map = SourceMap::default();
+        map.0.insert(item, Arc::new(g) as SharedSource);
+        Self::of(p, item, map, scale, effects)
+    }
+
+    /// A title whose text drifts to the right, with `effects` after it.
+    fn drifting(effects: Vec<EffectInstance>) -> Self {
+        let mut text = new_text_layer("DRIFT", Vec2::new(60.0, 110.0), 50.0);
+        let k = text.params.get_mut("position").unwrap();
+        k.put_keyframe(Tick::ZERO, at(60.0, 110.0));
+        k.put_keyframe(FPS.tick_of(48), at(130.0, 110.0));
+        Self::title(100.0, [vec![text], effects].concat())
+    }
+
+    /// The sea under an adjustment layer with `e`.
+    fn adjusted(e: EffectInstance) -> Self {
+        let mut s = Self::sea(vec![]);
+        let item = s.p.add_item("adj", Label::Iris, ItemKind::AdjustmentLayer { width: W, height: H, rate: FPS, duration: FPS.tick_of(48) }, None);
+        let mut clip = s.p.make_track_item(item, TrackKind::Video, Tick::ZERO, TimeRange::new(Tick::ZERO, FPS.tick_of(48)), FPS).unwrap();
+        clip.effects.push(e);
+        let mut track = s.p.sequence(s.seq).unwrap().video_tracks[0].clone();
+        track.items = vec![clip];
+        s.p.sequence_mut(s.seq).unwrap().video_tracks.push(track);
+        s
+    }
+
+    /// Frame `f` from the plan for the GPU, and as the CPU renders it.
+    fn both(&self, f: i64, scale: f32) -> (Image, Image) {
+        let (t, opts) = (FPS.tick_of(f), RenderOptions { scale, ..Default::default() });
+        let reference = render_sequence(&self.p, self.seq, t, opts, &self.map);
+        (execute_cpu(&plan_frame(&self.p, self.seq, t, opts, DeviceCaps::ALL, &self.map)), reference)
+    }
+
     fn clip(&mut self) -> &mut TrackItem {
         &mut self.p.sequence_mut(self.seq).unwrap().video_tracks[0].items[0]
     }
 
     /// Frame `f` as the CPU renders it, once the plan for the GPU was checked to show the same.
     fn frame(&self, f: i64, scale: f32) -> Image {
-        let (t, opts) = (FPS.tick_of(f), RenderOptions { scale, ..Default::default() });
-        let reference = render_sequence(&self.p, self.seq, t, opts, &self.map);
-        let got = execute_cpu(&plan_frame(&self.p, self.seq, t, opts, DeviceCaps::ALL, &self.map));
+        let (got, reference) = self.both(f, scale);
         let off = got.px.iter().zip(&reference.px).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
         assert!(off < 2e-3, "frame {f} at {scale}: the plan differs from the CPU renderer by {off}");
         reference
@@ -364,4 +405,146 @@ fn a_titles_effects_run_only_where_its_text_is() {
             assert!(part.px.iter().any(|v| *v > 0.1), "{what} at {place:?}: nothing shows");
         }
     }
+}
+
+/// Sum of a picture's coverage: its area in full-size pixels.
+fn area(img: &Image, scale: f32) -> f32 {
+    img.px.as_chunks::<4>().0.iter().map(|p| p[3]).sum::<f32>() / (scale * scale)
+}
+
+/// `e` alone, then with effects after it that need it drawn on a canvas of its own.
+fn followed(e: &EffectInstance) -> impl Iterator<Item = Vec<EffectInstance>> {
+    [None, Some("tint"), Some("gaussian_blur")].into_iter().map(|after| [Some(e.clone()), after.map(|id| effect(id, &[]))].into_iter().flatten().collect())
+}
+
+/// Wiggle and the other effects that move or turn a picture do not cut it at its own frame.
+#[test]
+fn a_picture_that_wiggles_is_not_cut_at_its_own_frame() {
+    // (at a quarter of its size, 80×45 on screen, far from the sequence's edges)
+    let (amount, blur) = (("amount", fl(60.0)), ("motion_blur", fl(100.0)));
+    let slide = [("from", at(-200.0, 60.0)), ("to", at(200.0, -60.0)), blur.clone()];
+    let mut cut = Vec::new();
+    for e in [
+        effect("wiggle", std::slice::from_ref(&amount)),
+        effect("wiggle", &[amount.clone(), ("rotation", fl(25.0)), ("frequency", fl(5.0))]),
+        effect("camera_shake", &[amount.clone(), ("rotation", fl(20.0)), ("zoom", fl(0.0))]),
+        effect("camera_shake", &[amount, ("zoom", fl(0.0)), blur]),
+        effect("move", &slide[..2]),
+        effect("move", &slide),
+        effect("spin", &[]),
+        effect("rotate_3d", &[("rot_z", fl(40.0)), ("perspective", fl(0.0))]),
+    ] {
+        for scale in [1.0, 0.5] {
+            let whole = area(&Scene::red(25.0, vec![]).frame(0, scale), scale);
+            for effects in followed(&e) {
+                let names: Vec<&str> = effects.iter().map(|e| e.effect.as_str()).collect();
+                let s = Scene::red(25.0, effects.clone());
+                for f in [2, 9, 17, 30, 43] {
+                    let shows = area(&s.frame(f, scale), scale) / whole;
+                    if (shows - 1.0).abs() > 0.012 {
+                        cut.push(format!("{names:?} at {scale}, frame {f}: {:.1} % of the picture shows", shows * 100.0));
+                    }
+                }
+            }
+        }
+    }
+    assert!(cut.is_empty(), "{cut:#?}");
+    // with nothing after it, it costs no effect pass
+    assert!(Scene::red(25.0, vec![effect("wiggle", &[])]).layer(9).fx.is_none());
+}
+
+/// Nor do those that enlarge it, or pin its corners past its frame.
+#[test]
+fn a_picture_that_grows_past_its_own_frame_is_whole() {
+    let grow = effect("grow", &[("from", fl(50.0)), ("to", fl(200.0))]);
+    let shrink = effect("shrink", &[("from", fl(200.0)), ("to", fl(50.0))]);
+    let pin = |x: f64, y: f64| at(x, y);
+    let corners = [("upper_left", pin(-60.0, -40.0)), ("upper_right", pin(380.0, 0.0)), ("lower_right", pin(320.0, 180.0)), ("lower_left", pin(0.0, 180.0))];
+    // (twice the area between the four corners, over that of the picture's own)
+    let quad =
+        ((-60.0 * 0.0 - 380.0 * -40.0) + (380.0 * 180.0 - 320.0 * 0.0) + (320.0 * 180.0 - 0.0 * 180.0) + (0.0 * -40.0 - -60.0 * 180.0)) / (2.0 * 320.0 * 180.0);
+    let whole = area(&Scene::red(25.0, vec![]).frame(0, 1.0), 1.0);
+    for (e, size) in
+        [(grow, (|p: f32| (0.5 + 1.5 * p).powi(2)) as fn(f32) -> f32), (shrink, |p| (2.0 - 1.5 * p).powi(2)), (effect("corner_pin", &corners), |_| 0.0)]
+    {
+        for effects in followed(&e) {
+            let s = Scene::red(25.0, effects);
+            for f in [0, 12, 24, 47] {
+                let want = if e.effect == "corner_pin" { quad } else { size(f as f32 / 48.0) };
+                let shows = area(&s.frame(f, 1.0), 1.0) / whole;
+                assert!((shows / want - 1.0).abs() < 0.03, "{} at frame {f}: {shows}, not {want}", e.effect);
+            }
+        }
+    }
+}
+
+/// A picture that wiggled out of its frame is pinned as a whole: what shows is as large as the geometry
+/// says.
+#[test]
+fn what_wiggled_out_of_the_frame_is_pinned_too() {
+    use crate::vfx::distort::{h_apply, moves, square_to_quad};
+    let wiggle = effect("wiggle", &[("amount", fl(60.0)), ("rotation", fl(25.0)), ("frequency", fl(5.0))]);
+    let corners = [Vec2::new(-60.0, -40.0), Vec2::new(380.0, 0.0), Vec2::new(320.0, 180.0), Vec2::new(0.0, 180.0)];
+    let ids = ["upper_left", "upper_right", "lower_right", "lower_left"];
+    let pinned: Vec<(&str, ParamValue)> = ids.into_iter().zip(corners.map(|c| at(c.x, c.y))).collect();
+    let s = Scene::red(25.0, vec![wiggle.clone(), effect("corner_pin", &pinned)]);
+    let whole = area(&Scene::red(25.0, vec![]).frame(0, 1.0), 1.0);
+    let pin = square_to_quad(corners);
+    for f in [2, 9, 17, 30, 43] {
+        let item = &s.p.sequence(s.seq).unwrap().video_tracks[0].items[0];
+        let cx = source_cx(&s.p, s.p.sequence(s.seq).unwrap(), item, FPS.tick_of(f));
+        let (m, _) = moves(&wiggle, &cx, 320, 180).unwrap()[0];
+        let quad = [(0.0, 0.0), (320.0, 0.0), (320.0, 180.0), (0.0, 180.0)].map(|(x, y)| {
+            let p = m.apply(Vec2::new(x, y));
+            h_apply(&pin, p.x / 320.0, p.y / 180.0).unwrap()
+        });
+        let twice: f64 = (0..4).map(|i| (quad[i], quad[(i + 1) % 4])).map(|(a, b)| a.0 * b.1 - b.0 * a.1).sum();
+        let (want, shows) = (twice as f32 / (2.0 * 320.0 * 180.0), area(&s.frame(f, 1.0), 1.0) / whole);
+        assert!((shows / want - 1.0).abs() < 0.03, "frame {f}: {shows}, not {want}");
+    }
+}
+
+/// Every effect the GPU runs shows on it what it does on the CPU, all through the clip: on media, on a
+/// title whose text moves, and on an adjustment layer. (Those that run from the clip's start to its
+/// end stood still on the GPU when it was not told how long the clip is.)
+#[test]
+fn every_effect_on_the_gpu_plays_as_on_the_cpu() {
+    let gpu: Vec<&str> = filmcraft_project::effect_defs().iter().map(|d| d.id).filter(|id| crate::gpufx::on_gpu(id)).collect();
+    assert!(gpu.len() > 70, "{}", gpu.len());
+    let mut moves = std::collections::BTreeSet::new();
+    let mut off = Vec::new();
+    for id in gpu {
+        let mut e = find_effect(id).unwrap().instance();
+        filmcraft_project::resolve_auto_points(&mut e, (W, H), (W, H));
+        for (what, s) in [("media", Scene::sea(vec![e.clone()])), ("title", Scene::drifting(vec![e.clone()])), ("adjustment", Scene::adjusted(e.clone()))] {
+            let mut seen: Option<Image> = None;
+            for f in [1, 20, 46] {
+                let (got, reference) = s.both(f, 0.5);
+                let worst = got.px.iter().zip(&reference.px).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+                if worst > 2e-3 {
+                    off.push(format!("{id} on {what}, frame {f}: {worst}"));
+                }
+                if what == "adjustment" && seen.as_ref().is_some_and(|s| s.px != reference.px) {
+                    moves.insert(id);
+                }
+                seen = Some(reference);
+            }
+        }
+    }
+    assert!(off.is_empty(), "{off:#?}");
+    for id in ["wiggle", "camera_shake", "move", "spin", "grow", "shrink", "noise"] {
+        assert!(moves.contains(id), "{id} moves on an adjustment layer: {moves:?}");
+    }
+}
+
+/// An effect among a moving title's layers that reads more than the picture keeps the title on the CPU.
+#[test]
+fn a_timecode_among_a_moving_titles_layers_shows_the_time() {
+    let mut time = effect("metadata_burnin", &[]);
+    filmcraft_project::graphic_stack::set_group(&mut time, 0);
+    let mut s = Scene::drifting(vec![time, new_text_layer("ON TOP", Vec2::new(40.0, 60.0), 20.0), effect("tint", &[])]);
+    let (a, b) = (s.frame(3, 1.0), s.frame(4, 1.0));
+    assert!(a.px != b.px);
+    s.clip().effects.retain(|e| e.effect != "metadata_burnin");
+    assert!(s.frame(3, 1.0).px != a.px, "the timecode was there");
 }

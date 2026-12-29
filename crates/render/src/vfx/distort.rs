@@ -117,27 +117,22 @@ fn plane(u: [f64; 3], v: [f64; 3], n: [f64; 3], focal: f64, far: f64, center: (f
     [a[0], a[1], a[2], b[0], b[1], b[2], den[0], den[1], den[2]]
 }
 
-/// VixL: the effects that only move, turn or scale the whole picture (Move, Spin, Wiggle, Grow, Shrink,
-/// Camera Shake, Spacer), on a `w`×`h` one. None for other effects.
-pub(crate) fn placement(e: &EffectInstance, cx: &FxCtx, w: usize, h: usize) -> Option<FxOp> {
+/// VixL: where the effects that only move, turn or scale the whole picture (Transform, Move, Spin,
+/// Wiggle, Grow, Shrink, Camera Shake) put a `w`×`h` one, and at what opacity: at each of the moments
+/// that their motion blur mixes, or once. None for other effects.
+pub(crate) fn moves(e: &EffectInstance, cx: &FxCtx, w: usize, h: usize) -> Option<Vec<(Affine, f32)>> {
     let img = Image { w, h, px: Vec::new() };
     let mid = Vec2::new(w as f64 / 2.0, h as f64 / 2.0);
-    let placed = |maps: Vec<Affine>| {
-        if maps.iter().all(Affine::is_identity) {
-            return Some(FxOp::Chain(Vec::new()));
-        }
-        let samples: Vec<(Affine, f32)> = maps.into_iter().map(|m| (m, 1.0)).collect();
-        Some(FxOp::place(&samples, (w, h), (w, h)))
-    };
-    match e.effect.as_str() {
+    let maps = match e.effect.as_str() {
+        "transform" => return Some(transform_samples(e, cx, w, h)),
         "grow" | "shrink" => {
             let p = ease(chv(e, "easing"), clip_progress(cx));
             let (a, b) = (fv(e, "from", cx) as f64, fv(e, "to", cx) as f64);
-            placed(vec![place(pv(e, "center", cx, &img), Vec2::ZERO, ((a + (b - a) * p) / 100.0).max(1e-4), 0.0)])
+            vec![place(pv(e, "center", cx, &img), Vec2::ZERO, ((a + (b - a) * p) / 100.0).max(1e-4), 0.0)]
         }
         "spin" => {
             let p = ease(chv(e, "easing"), clip_progress(cx));
-            placed(vec![place(pv(e, "center", cx, &img), Vec2::ZERO, (fv(e, "scale", cx) as f64 / 100.0).max(1e-4), fv(e, "amount", cx) as f64 * p)])
+            vec![place(pv(e, "center", cx, &img), Vec2::ZERO, (fv(e, "scale", cx) as f64 / 100.0).max(1e-4), fv(e, "amount", cx) as f64 * p)]
         }
         "wiggle" => {
             let t = cx.seconds * fv(e, "frequency", cx) as f64;
@@ -148,16 +143,16 @@ pub(crate) fn placement(e: &EffectInstance, cx: &FxCtx, w: usize, h: usize) -> O
             let oy = if dims == 1 { 0.0 } else { noise1(t, 1, seed) as f64 * amt * 1.6 };
             let rot = noise1(t, 2, seed) as f64 * fv(e, "rotation", cx) as f64 * 1.6;
             let sc = 1.0 + noise1(t, 3, seed) as f64 * fv(e, "scale", cx) as f64 / 100.0 * 1.6;
-            placed(vec![place(mid, Vec2::new(ox, oy), sc.max(1e-3), rot)])
+            vec![place(mid, Vec2::new(ox, oy), sc.max(1e-3), rot)]
         }
         // the layer slides from Offset From to Offset To across the clip
         "move" => {
             let (p, kind) = (clip_progress(cx), chv(e, "easing"));
             let (a, b) = (offv(e, "from", cx), offv(e, "to", cx));
             let blur = fv(e, "motion_blur", cx) as f64 / 100.0;
-            let span = cx.env.map_or(0.0, |env| 1.0 / (env.frame_rate() * env.clip_seconds()).max(1.0));
+            let span = if cx.clip_seconds > 1e-9 { 1.0 / (cx.frame_rate * cx.clip_seconds).max(1.0) } else { 0.0 };
             let at = |k: f64| place(mid, a + (b - a) * ease(kind, p + k * blur * span), 1.0, 0.0);
-            placed(motion(blur > 0.0 && span > 0.0, at))
+            motion(blur > 0.0 && span > 0.0, at)
         }
         // layered smooth noise on position, rotation and zoom
         "camera_shake" => {
@@ -168,7 +163,7 @@ pub(crate) fn placement(e: &EffectInstance, cx: &FxCtx, w: usize, h: usize) -> O
             let zoom = fv(e, "zoom", cx) as f64 / 100.0;
             let octaves = fv(e, "complexity", cx).clamp(1.0, 6.0) as usize;
             let blur = fv(e, "motion_blur", cx) as f64 / 100.0;
-            let fps = cx.env.map_or(30.0, |env| env.frame_rate());
+            let fps = cx.frame_rate.max(1.0);
             let shake = |t: f64, ch: u64| -> f64 {
                 let (mut s, mut a, mut f, mut norm) = (0.0, 1.0, 1.0, 0.0);
                 for o in 0..octaves {
@@ -185,8 +180,21 @@ pub(crate) fn placement(e: &EffectInstance, cx: &FxCtx, w: usize, h: usize) -> O
                 let s = 1.0 + zoom * (0.5 + 0.5 * shake(t, 3));
                 place(mid, Vec2::new(shake(t, 0) * amt, shake(t, 1) * amt), s, shake(t, 2) * rot)
             };
-            placed(motion(blur > 0.0, at))
+            motion(blur > 0.0, at)
         }
+        _ => return None,
+    };
+    Some(maps.into_iter().map(|m| (m, 1.0)).collect())
+}
+
+/// VixL: the effects that only place the whole picture ([`moves`], and Spacer) on a `w`×`h` canvas, as
+/// one operation. None for other effects.
+pub(crate) fn placement(e: &EffectInstance, cx: &FxCtx, w: usize, h: usize) -> Option<FxOp> {
+    if let Some(samples) = moves(e, cx, w, h) {
+        let still = samples.iter().all(|(m, op)| m.is_identity() && *op >= 1.0);
+        return Some(if still { FxOp::Chain(Vec::new()) } else { FxOp::place(&samples, (w, h), (w, h)) });
+    }
+    match e.effect.as_str() {
         // the layer inside margins (scaled to fit), with rounded corners and an optional background fill
         "spacer" => {
             let k = cx.px_scale as f64;
@@ -295,18 +303,7 @@ pub(crate) fn transform_samples(e: &EffectInstance, cx: &FxCtx, w: usize, h: usi
     let span = (angle as f64 / 360.0) / fps;
     let probe = Image { w, h, px: Vec::new() };
     let at = |k: f64| {
-        let cx2 = FxCtx {
-            t: cx.t + Tick::from_seconds_f64(k * span),
-            px_scale: cx.px_scale,
-            mask_scale: cx.mask_scale,
-            seconds: cx.seconds + k * span,
-            timecode: cx.timecode,
-            clip_name: cx.clip_name,
-            project: cx.project,
-            env: cx.env,
-            frame_rate: cx.frame_rate,
-            working: cx.working,
-        };
+        let cx2 = FxCtx { t: cx.t + Tick::from_seconds_f64(k * span), seconds: cx.seconds + k * span, ..*cx };
         let anchor = crate::effects::point(e, "anchor", &cx2, &probe);
         let pos = crate::effects::point(e, "position", &cx2, &probe);
         let sh = crate::effects::f(e, "scale_height", &cx2) as f64 / 100.0;

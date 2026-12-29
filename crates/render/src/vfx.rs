@@ -118,6 +118,7 @@ impl FxEnv for ItemEnv<'_> {
             project: Some(self.project),
             env: None,
             frame_rate: self.seq.settings.frame_rate.as_f64(),
+            clip_seconds: self.item.duration.seconds(),
             working: self.seq.settings.color.working,
         };
         for e in &self.item.effects {
@@ -464,13 +465,7 @@ pub(crate) fn ease(kind: u32, t: f64) -> f64 {
 /// Progress through the clip (0 at its first frame, 1 at its last) when an environment is
 /// available, else 0.
 pub(crate) fn clip_progress(cx: &FxCtx) -> f64 {
-    match cx.env {
-        Some(env) => {
-            let d = env.clip_seconds();
-            if d <= 1e-9 { 0.0 } else { (cx.seconds / d).clamp(0.0, 1.0) }
-        }
-        None => 0.0,
-    }
+    if cx.clip_seconds <= 1e-9 { 0.0 } else { (cx.seconds / cx.clip_seconds).clamp(0.0, 1.0) }
 }
 
 // ------------------------------------------------------------------ dispatch

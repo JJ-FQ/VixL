@@ -361,6 +361,7 @@ fn adjustment_layer(project: &Project, seq: &Sequence, item: &TrackItem, t: Tick
         project: Some(project),
         env: None,
         frame_rate: seq.settings.frame_rate.as_f64(),
+        clip_seconds: item.duration.seconds(),
         working: seq.settings.color.working,
     };
     let ss = &seq.settings;
@@ -559,7 +560,7 @@ pub(crate) fn item_layer_ex(
     let motion = motion_matrix(seq, item, src_size, source_par(project, item.item), mt);
     let pi = project.item(item.item)?;
     let graphic = matches!(pi.kind, ItemKind::Graphic { .. });
-    // VixL: Transforms at the end of the effects place the clip together with Motion (`canvas`)
+    // VixL: Transforms, Wiggles... at the end of the effects place the clip together with Motion (`canvas`)
     let over = if opts.effects { canvas::over_picture(item, graphic) } else { Vec::new() };
     let fold = canvas::fold(item, &over, &source_cx(project, seq, item, t), src_size);
     let placing = motion.then_apply(&fold.place);
@@ -670,6 +671,7 @@ pub(crate) fn source_cx<'a>(project: &'a Project, seq: &Sequence, item: &'a Trac
         project: Some(project),
         env: None,
         frame_rate: seq.settings.frame_rate.as_f64(),
+        clip_seconds: item.duration.seconds(),
         working: seq.settings.color.working,
     }
 }
@@ -694,12 +696,13 @@ pub(crate) fn graphic_size(src_size: (u32, u32), want: f32) -> (usize, usize) {
 
 /// VixL: the effects of a graphic that run on its composed picture rather than while it is
 /// composed: `tail`, the moving ones ([`still_layers::moving_tail`]), and those `fold` takes. When
-/// its layers move under them, or only its `over` ([`canvas::over_picture`]) holds a Transform, all
-/// of them: the GPU can run them then, and a Transform can put the picture past the graphic's frame.
+/// its layers move under them, or only its `over` ([`canvas::over_picture`]) holds a Transform (or
+/// Corner Pin...), all of them: the GPU can run them then, and a Transform can put the picture past the
+/// graphic's frame.
 pub(crate) fn above_base(item: &TrackItem, over: Vec<usize>, tail: Option<Vec<usize>>, fold: &canvas::Fold) -> Vec<usize> {
     match tail {
         Some(tail) => over.into_iter().filter(|i| tail.contains(i) || fold.effects.contains(i)).collect(),
-        None if !still_layers::is_still(item) || over.iter().any(|i| item.effects.get(*i).is_some_and(|e| e.enabled && e.effect == "transform")) => over,
+        None if !still_layers::is_still(item) || over.iter().any(|i| item.effects.get(*i).is_some_and(|e| e.enabled && canvas::carries(e))) => over,
         None => Vec::new(),
     }
 }

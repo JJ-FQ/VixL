@@ -19,6 +19,7 @@ fn cx() -> FxCtx<'static> {
         project: None,
         env: None,
         frame_rate: 24.0,
+        clip_seconds: 0.0,
         working: filmcraft_color::WorkingSpace::Rec709,
     }
 }
@@ -808,7 +809,7 @@ fn transform_presets_animate_over_the_clip() {
     }
     let env = Env;
     let img = picture(40, 40);
-    let end = FxCtx { seconds: 2.0, env: Some(&env), ..cx() };
+    let end = FxCtx { seconds: 2.0, clip_seconds: 2.0, env: Some(&env), ..cx() };
     // Grow ends at 120 %
     let o = run("grow", &inst("grow"), &img, &end);
     let a = o.get(30, 20);
@@ -817,7 +818,7 @@ fn transform_presets_animate_over_the_clip() {
     // Spin ends at 360° (identity again); half way it is upside down
     let o = run("spin", &inst("spin"), &img, &end);
     assert!(max_diff(&o, &img) < 0.02);
-    let mid = FxCtx { seconds: 1.0, env: Some(&env), ..cx() };
+    let mid = FxCtx { seconds: 1.0, clip_seconds: 2.0, env: Some(&env), ..cx() };
     let o = run("spin", &inst("spin"), &img, &mid);
     let (a, b) = (o.get(10, 10), img.get(29, 29));
     assert!((0..3).all(|k| close(a[k], b[k], 0.03)), "{a:?} {b:?}");

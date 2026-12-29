@@ -12,7 +12,7 @@
 //! standard effects.
 
 use filmcraft_color::{linear_to_srgb, luma709, srgb_to_linear};
-use filmcraft_geom::Vec2;
+use filmcraft_geom::{Rect, Vec2};
 use filmcraft_project::EffectInstance;
 use rayon::prelude::*;
 
@@ -251,6 +251,42 @@ pub struct Project {
     pub front: bool,
 }
 
+impl Project {
+    /// What `r` of the picture covers of the result. None when a part of it lies behind the eye, or as
+    /// good as in its plane.
+    pub(crate) fn covers(&self, r: &Rect) -> Option<Rect> {
+        let (cx, cy) = (self.center[0] as f64, self.center[1] as f64);
+        let back = crate::vfx::distort::h_inverse(&self.h.map(f64::from))?;
+        let seen = self.bounds(&back, r)?;
+        Some(Rect::new(seen.x + cx, seen.y + cy, seen.w, seen.h))
+    }
+
+    /// The part of the picture that `r` of the result shows. None as for [`covers`](Self::covers).
+    pub(crate) fn reads(&self, r: &Rect) -> Option<Rect> {
+        let (cx, cy) = (self.center[0] as f64, self.center[1] as f64);
+        self.bounds(&self.h.map(f64::from), &Rect::new(r.x - cx, r.y - cy, r.w, r.h))
+    }
+
+    /// The box around what `m` makes of `r`'s corners.
+    fn bounds(&self, m: &[f64; 9], r: &Rect) -> Option<Rect> {
+        let [a, b, c, d] = [(r.x, r.y), (r.right(), r.y), (r.right(), r.bottom()), (r.x, r.bottom())].map(|(x, y)| {
+            let w = m[6] * x + m[7] * y + m[8];
+            ((m[0] * x + m[1] * y + m[2]) / w, (m[3] * x + m[4] * y + m[5]) / w, w)
+        });
+        let all = [a, b, c, d];
+        let side = if self.front || a.2 > 0.0 { 1.0 } else { -1.0 };
+        // (this far out it is as good as the horizon)
+        if !all.iter().all(|(x, y, w)| w * side > 1e-9 && x.abs() < 1e6 && y.abs() < 1e6) {
+            return None;
+        }
+        let (mut lo, mut hi) = ((a.0, a.1), (a.0, a.1));
+        for (x, y, _) in all {
+            (lo, hi) = ((lo.0.min(x), lo.1.min(y)), (hi.0.max(x), hi.1.max(y)));
+        }
+        Some(Rect::new(lo.0, lo.1, hi.0 - lo.0, hi.1 - lo.1))
+    }
+}
+
 /// A [`Shade`]'s numbers as the shader reads them.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Packed {
@@ -318,6 +354,13 @@ impl Shade {
         match self {
             Shade::FourColor { points, .. } => points.iter_mut().for_each(by),
             Shade::Ramp { start, .. } => by(start),
+            Shade::Project(p) => {
+                by(&mut p.center);
+                for k in 0..3 {
+                    p.h[k] += dx * p.h[k + 6];
+                    p.h[k + 3] += dy * p.h[k + 6];
+                }
+            }
             _ => {}
         }
     }

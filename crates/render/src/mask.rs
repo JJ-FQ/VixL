@@ -456,6 +456,7 @@ mod tests {
             project: None,
             env: None,
             frame_rate: 24.0,
+            clip_seconds: 0.0,
             working: filmcraft_color::WorkingSpace::Rec709,
         };
         let mut img = Image::filled(8, 8, [1.0, 1.0, 1.0, 1.0]);

@@ -320,7 +320,13 @@ file ──► codecs (MP4/MOV, MKV, audio)        demux + decode, GOP-aware see
   (`Rgba16Float` for a monitor, half the memory traffic: `GpuCompositor::for_preview`)
   working image at the size the CPU decodes it, each effect runs as compute passes with the CPU
   reference's math (effects, then Motion, then Opacity / blend, as on the CPU), and the result is
-  placed like any layer. A title whose picture changes goes the same way: its layers are composed on
+  placed like any layer. VixL: an effect that moves, turns or scales the picture (Transform, Wiggle,
+  Camera Shake, Move, Spin, Grow, Shrink) is not cut at the clip's own frame: at the end of the
+  effects it becomes part of the layer's placement, and with others after it, or with its own motion
+  blur, the working image is the part of the picture's plane that it covers and the output shows.
+  Corner Pin, Basic 3D and 3D Rotate get a working image that holds the picture and what they make of
+  it (`render::canvas`, on both renderers). A masked one, and one on an adjustment layer, works in the
+  frame it is on. A title whose picture changes goes the same way: its layers are composed on
   the CPU (once, while only effects over all of them move), on the part of its frame that they cover,
   and the effects run on the GPU. Masks of effects and of Opacity are rasterised on the CPU, kept
   (`render::mask::Cover`) and mixed in by the GPU. An adjustment layer

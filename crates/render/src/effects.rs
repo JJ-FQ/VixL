@@ -34,6 +34,9 @@ pub struct FxCtx<'a> {
     pub env: Option<&'a dyn crate::vfx::FxEnv>,
     /// Sequence frame rate (shutter-angle motion blur); also known where `env` is `None`.
     pub frame_rate: f64,
+    /// VixL: seconds the clip lasts on the timeline, for the effects that run from its start to its end
+    /// (Move, Spin, Grow...); also known where `env` is `None`. 0: not known.
+    pub clip_seconds: f64,
     /// The sequence's working colour space: Color Grading grades HDR (PQ / HLG) working spaces in their
     /// own signal, normalised to HDR White ([`filmcraft_color::GradeSpace`]).
     pub working: filmcraft_color::WorkingSpace,
@@ -537,6 +540,7 @@ mod tests {
             project: None,
             env: None,
             frame_rate: 24.0,
+            clip_seconds: 0.0,
             working: filmcraft_color::WorkingSpace::Rec709,
         }
     }
@@ -1349,6 +1353,7 @@ mod lumetri_cpu_parity_tests {
             project: None,
             env: None,
             frame_rate: 24.0,
+            clip_seconds: 0.0,
             working: filmcraft_color::WorkingSpace::Rec709,
         };
 
@@ -1390,6 +1395,7 @@ mod lumetri_cpu_parity_tests {
             project: None,
             env: None,
             frame_rate: 24.0,
+            clip_seconds: 0.0,
             working: filmcraft_color::WorkingSpace::Rec709,
         };
         let render = |roundness: f64| {

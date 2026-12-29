@@ -124,6 +124,11 @@ const PURE_EFFECTS: &[&str] = &[
     "lighting_effects",
 ];
 
+/// Whether `e` needs nothing but the picture and the clip's own time: no other frames, tracks or names.
+pub(crate) fn stands_alone(e: &EffectInstance) -> bool {
+    e.def().is_some_and(|d| d.intrinsic) || filmcraft_project::graphic_stack::is_graphic_part(e) || crate::gpufx::on_gpu(&e.effect) || is_pure(e)
+}
+
 /// Whether `e` gives the same picture on every frame when none of its parameters move.
 /// Lumetri Color does unless it reads a LUT file.
 fn is_pure(e: &EffectInstance) -> bool {

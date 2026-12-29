@@ -652,6 +652,7 @@ fn gpu_adjustment_step_matches_cpu_between_layers() {
         project: None,
         env: None,
         frame_rate: 24.0,
+        clip_seconds: 0.0,
         working: filmcraft_color::WorkingSpace::Rec709,
     };
     let chain = [
@@ -731,6 +732,78 @@ fn adjustment_step_matches_cpu((dev, q): (&wgpu::Device, &wgpu::Queue), plan: &F
         assert_eq!(rgba8, filmcraft_render::Image { w, h, px }.over_black_rgba8(), "stage {stage}: export rgba8 matches float export over black");
         let want = if stage { (4, 0) } else { (0, 3) };
         assert_eq!((c.gpu_adjustments, c.cpu_adjustments), want, "stage {stage}");
+    }
+}
+
+/// VixL: a picture that wiggles, turns or is pinned past its own frame is whole on the GPU too, where the
+/// plan gives its effects a canvas that is not the picture's frame.
+#[test]
+fn gpu_draws_a_picture_past_its_own_frame() {
+    use filmcraft_geom::Vec2;
+    use filmcraft_media::{Generator, MediaSource, SharedSource, generators::GeneratorSource};
+    use filmcraft_project::{ItemKind, Label, MediaClip, MediaRef, ParamValue, Project, SequenceSettings, TrackKind};
+    let Some((dev, q)) = device() else {
+        eprintln!("no GPU adapter; skipping");
+        return;
+    };
+    let mut c = GpuCompositor::for_preview(&dev, &q);
+    let fps = filmcraft_time::FrameRate::FPS_24;
+    let mut p = Project::new("t");
+    let g = GeneratorSource::new(Generator::ColorMatte { color: [1.0, 0.0, 0.0, 1.0] }, 320, 180, fps, fps.tick_of(48));
+    let (media, info) = (MediaRef::Generator(g.generator.clone()), g.info().clone());
+    let clip =
+        MediaClip { media, info, interpret: Default::default(), mark_in: None, mark_out: None, markers: vec![], offline: false, proxy: None, identity: None };
+    let red = p.add_item("red", Label::Iris, ItemKind::Media(Box::new(clip)), None);
+    let mut sources = filmcraft_render::SourceMap::default();
+    sources.0.insert(red, Arc::new(g) as SharedSource);
+    let seq = p.new_sequence("s", SequenceSettings { width: 320, height: 180, frame_rate: fps, ..Default::default() }, 1, 1, None);
+    let fx = |id: &str, params: &[(&str, ParamValue)]| {
+        let mut e = filmcraft_project::find_effect(id).unwrap().instance();
+        for (k, v) in params {
+            e.params.get_mut(*k).unwrap().value = v.clone();
+        }
+        e
+    };
+    let wiggle = fx("wiggle", &[("amount", ParamValue::Float(60.0)), ("rotation", ParamValue::Float(25.0))]);
+    let turned = fx("rotate_3d", &[("rot_y", ParamValue::Float(50.0)), ("perspective", ParamValue::Float(100.0))]);
+    let at = |x: f64, y: f64| ParamValue::Vec2(Vec2::new(x, y));
+    let pinned = fx(
+        "corner_pin",
+        &[("upper_left", at(-60.0, -40.0)), ("upper_right", at(380.0, 0.0)), ("lower_right", at(320.0, 180.0)), ("lower_left", at(0.0, 180.0))],
+    );
+    let blur = fx("gaussian_blur", &[]);
+    // (at a quarter of its size: 80×45 pixels when it is whole)
+    for (effects, least) in [
+        (vec![wiggle.clone()], 3560.0),
+        (vec![wiggle.clone(), blur.clone()], 3560.0),
+        (vec![turned, blur.clone()], 6000.0),
+        (vec![pinned.clone()], 4500.0),
+        (vec![pinned, wiggle, blur], 4650.0),
+    ] {
+        let names: Vec<String> = effects.iter().map(|e| e.effect.clone()).collect();
+        let mut item = p
+            .make_track_item(
+                red,
+                TrackKind::Video,
+                filmcraft_time::Tick::ZERO,
+                filmcraft_time::TimeRange::new(filmcraft_time::Tick::ZERO, fps.tick_of(48)),
+                fps,
+            )
+            .unwrap();
+        item.effect_mut("motion").unwrap().param_mut("scale").unwrap().value = ParamValue::Float(25.0);
+        item.effects.extend(effects);
+        p.sequence_mut(seq).unwrap().video_tracks[0].items = vec![item];
+        for f in [9, 30] {
+            let (t, opts) = (fps.tick_of(f), filmcraft_render::RenderOptions::default());
+            let plan = filmcraft_render::plan::plan_frame(&p, seq, t, opts, filmcraft_render::plan::DeviceCaps::ALL, &sources);
+            assert!(matches!(plan, FramePlan::Layers { .. }), "{names:?} stay on the GPU");
+            let reference = filmcraft_render::render_sequence(&p, seq, t, opts, &sources);
+            let (_, _, px) = c.render_export_prepared(&plan, Some(&prepare(&plan))).expect("render");
+            let shows: f32 = px.as_chunks::<4>().0.iter().map(|p| p[3]).sum();
+            assert!(shows > least, "{names:?} at frame {f}: {shows} pixels show, not {least}");
+            let worst = px.iter().zip(&reference.px).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(worst < 0.01, "{names:?} at frame {f}: {worst} off the CPU");
+        }
     }
 }
 

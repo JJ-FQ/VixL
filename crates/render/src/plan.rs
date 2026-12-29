@@ -374,6 +374,7 @@ fn adjustment_ops(project: &Project, seq: &Sequence, it: &TrackItem, t: Tick, sc
         project: Some(project),
         env: None,
         frame_rate: seq.settings.frame_rate.as_f64(),
+        clip_seconds: it.duration.seconds(),
         working: seq.settings.color.working,
     };
     let chain = it.effects.iter().filter(|e| e.enabled && e.def().is_some_and(|d| !d.intrinsic));
@@ -776,6 +777,11 @@ fn graphic_on_gpu(project: &Project, seq: &Sequence, item: &TrackItem, t: Tick, 
         above.iter().filter(|i| !fold.effects.contains(i)).filter_map(|i| item.effects.get(*i)).filter(|e| e.enabled).collect();
     // (with nothing above its layers there is nothing for the GPU to do)
     if !moving.iter().all(|e| crate::gpufx::on_gpu(&e.effect)) || !still && moving.is_empty() {
+        return None;
+    }
+    // (its layers are composed here without the sequence around them, which a timecode or a matte among
+    // them reads)
+    if !still && item.effects.iter().enumerate().any(|(i, e)| e.enabled && !above.contains(&i) && !crate::still_layers::stands_alone(e)) {
         return None;
     }
     let motion = motion_matrix(seq, item, src_size, crate::source_par(project, item.item), source_cx.t);

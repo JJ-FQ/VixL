@@ -1,13 +1,15 @@
 //! VixL: the canvas a clip's effects run on, and where it lies on the clip's picture.
 //!
-//! Effects run on an image of the clip's own picture. Transform (Position, Scale, Rotation, Skew)
-//! can put the picture past its own edges, and what lies there still shows wherever the sequence's
-//! frame does. So it is not cut at the picture's edge:
+//! Effects run on an image of the clip's own picture. Transform, and the other effects that move, turn
+//! or scale the picture (Wiggle, Camera Shake, Move, Spin, Grow, Shrink), can put it past its own
+//! edges, and what lies there still shows wherever the sequence's frame does. So it is not cut at the
+//! picture's edge:
 //!
-//! - Transforms at the end of the effects are not run at all: they fold into the clip's placement
-//!   next to Motion ([`Fold`]), sharp and with no extra pass.
-//! - Any other Transform (effects follow it, or its own shutter blurs the movement) makes the
-//!   canvas the part of the picture's plane that it covers and the output shows ([`steps`]).
+//! - Those at the end of the effects are not run at all: they fold into the clip's placement next to
+//!   Motion ([`Fold`]), sharp and with no extra pass.
+//! - Any other one (effects follow it, or its own shutter blurs the movement) makes the canvas the
+//!   part of the picture's plane that it covers and the output shows ([`steps`]).
+//! - Corner Pin, Basic 3D and 3D Rotate get a canvas that holds the picture and what they make of it.
 //!
 //! And a title is composed on the part of its frame that its text covers, as long as every effect works
 //! there as on the whole frame ([`Area::part`]): a glow around a line of text does not read and write
@@ -21,6 +23,7 @@ use filmcraft_project::{EffectInstance, MaskMode, TrackItem, graphic_stack};
 use crate::effects::{FxCtx, b, choice, f, on};
 use crate::gpufx::FxOp;
 use crate::image::Image;
+use crate::look::Project;
 
 /// Longest side of a canvas (working pixels): what every GPU takes as a texture.
 const MAX_SIDE: i64 = 8192;
@@ -116,8 +119,10 @@ impl Area {
 
 /// How an effect treats a canvas that is not the clip's own picture.
 enum Kind {
-    /// Transform: places the picture (its map and opacity at each time sample).
+    /// Transform, Wiggle...: places the picture (its map and opacity at each time sample).
     Place(Vec<(Affine, f32)>),
+    /// Corner Pin, Basic 3D, 3D Rotate: the picture seen in perspective.
+    Project(Project),
     /// Works on any canvas: each pixel from its own colour, or from neighbours up to this many
     /// working pixels away.
     Keeps(f64),
@@ -138,19 +143,23 @@ fn finite(m: &Affine) -> bool {
     [m.a, m.b, m.c, m.d, m.e, m.f].iter().all(|v| v.is_finite() && v.abs() < 1e7)
 }
 
-/// The placements of an unmasked Transform on a `size` picture. None for any other effect (a masked
-/// Transform only works inside its mask, on the picture).
+/// The placements of an unmasked effect that only moves, turns or scales a `size` picture. None for any
+/// other effect (a masked one only works inside its mask, on the picture).
 fn placements(e: &EffectInstance, cx: &FxCtx, size: (usize, usize)) -> Option<Vec<(Affine, f32)>> {
-    if e.effect != "transform" || masked(e) {
+    if masked(e) {
         return None;
     }
-    let samples = crate::vfx::transform_samples(e, cx, size.0, size.1);
+    let samples = crate::vfx::distort::moves(e, cx, size.0, size.1)?;
     samples.iter().all(|(m, op)| finite(m) && op.is_finite()).then_some(samples)
 }
 
 fn kind(e: &EffectInstance, cx: &FxCtx, size: (usize, usize)) -> Kind {
     if let Some(p) = placements(e, cx, size) {
         return Kind::Place(p);
+    }
+    if projects(e) && !masked(e) {
+        // (one that changes nothing changes nothing on any canvas)
+        return crate::vfx::distort::projection(e, cx, size.0, size.1).map_or(Kind::Keeps(0.0), Kind::Project);
     }
     if crops_sides(e, cx) {
         return Kind::Crop;
@@ -174,6 +183,16 @@ fn crops_sides(e: &EffectInstance, cx: &FxCtx) -> bool {
 /// the picture it gives that part of the result ([`op_at`]).
 pub(crate) fn laid_out(e: &EffectInstance) -> bool {
     matches!(e.effect.as_str(), "four_color_gradient" | "ramp")
+}
+
+/// Whether `e` shows the picture in perspective ([`Kind::Project`]).
+fn projects(e: &EffectInstance) -> bool {
+    matches!(e.effect.as_str(), "corner_pin" | "basic_3d" | "rotate_3d")
+}
+
+/// Whether `e` can put a still picture past its own frame.
+pub(crate) fn carries(e: &EffectInstance) -> bool {
+    e.effect == "transform" || projects(e)
 }
 
 /// How far (working pixels) an effect that works on any canvas carries a pixel's colour, None for
@@ -235,8 +254,8 @@ pub(crate) fn reach(e: &EffectInstance, cx: &FxCtx) -> Option<f64> {
     })
 }
 
-/// Transforms at the end of a clip's effects, folded into where the clip is placed: nothing runs
-/// after them, so placing their picture once more is the same as placing it there at once.
+/// The effects at the end of a clip's that only place it, folded into where the clip is placed: nothing
+/// runs after them, so placing their picture once more is the same as placing it there at once.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Fold {
     /// Between the clip's picture and Motion, in full-resolution source pixels.
@@ -271,7 +290,7 @@ pub(crate) fn over_picture(item: &TrackItem, graphic: bool) -> Vec<usize> {
 
 /// The [`Fold`] of `item`, whose effects over its whole picture are `over` ([`over_picture`]).
 /// `cx` measures in full-resolution source pixels (`px_scale` 1) of a `src`-sized picture. A
-/// Transform that blurs its movement is not one placement, and opacity masks lie on the picture as
+/// placement that blurs its movement is not one placement, and opacity masks lie on the picture as
 /// the effects leave it, so neither folds.
 pub(crate) fn fold(item: &TrackItem, over: &[usize], cx: &FxCtx, src: (u32, u32)) -> Fold {
     let mut out = Fold::NONE;
@@ -345,6 +364,7 @@ fn needs(kinds: &[Kind], work: &Work) -> Vec<Rect> {
                     let back: Vec<(Affine, f32)> = samples.iter().filter_map(|(m, op)| Some((m.inverse().filter(finite)?, *op))).collect();
                     placed(&back, &after).unwrap_or(picture)
                 }
+                Kind::Project(p) => p.reads(&after).unwrap_or(picture),
                 Kind::Keeps(r) => inflated(&after, *r),
                 Kind::Crop | Kind::Laid => after,
                 Kind::Picture => picture,
@@ -363,7 +383,7 @@ fn spread(kinds: &[Kind]) -> f64 {
         .map_while(|k| match k {
             Kind::Keeps(r) => Some(*r),
             Kind::Crop | Kind::Laid => Some(0.0),
-            Kind::Place(_) | Kind::Picture => None,
+            Kind::Place(_) | Kind::Project(_) | Kind::Picture => None,
         })
         .sum()
 }
@@ -371,8 +391,8 @@ fn spread(kinds: &[Kind]) -> f64 {
 /// The steps of the enabled effects of `chain` on `work`, and the area of the canvas after them.
 ///
 /// The canvas stays the picture's own frame while nothing past it can be seen. A Transform makes it
-/// what it covers, as far as the output shows it, and a drop shadow gives it room to fall outside
-/// the picture; an effect laid out by the picture's size gets the picture's frame back. A canvas that
+/// what it covers, as far as the output shows it, Corner Pin that and the picture it reads, and a drop
+/// shadow gives it room to fall outside the picture; an effect laid out by the picture's size gets the picture's frame back. A canvas that
 /// is a part of the picture grows by as much as the effects reach.
 pub(crate) fn steps<'a>(chain: impl Iterator<Item = &'a EffectInstance>, work: &Work) -> (Vec<Step<'a>>, Area) {
     let chain: Vec<&EffectInstance> = chain.filter(|e| e.enabled).collect();
@@ -404,6 +424,19 @@ pub(crate) fn steps<'a>(chain: impl Iterator<Item = &'a EffectInstance>, work: &
                 content = content.intersect(&area.rect()).unwrap_or_default();
                 open = true;
                 out.push(Step::Place(samples, area));
+            }
+            Kind::Project(p) => {
+                // (all that is seen, where a part of the picture is behind the eye)
+                let covers = p.covers(&content).unwrap_or(*need);
+                let seen = inflated(&covers, *spread).intersect(need);
+                let both = seen.map_or(content, |seen| seen.union(&content));
+                if !area.holds(&both) {
+                    area = Area::around(&both);
+                    out.push(Step::Canvas(area));
+                }
+                content = covers.intersect(&area.rect()).unwrap_or_default();
+                open = true;
+                out.push(Step::Effect(e));
             }
             Kind::Keeps(r) => {
                 content = inflated(&content, r);
@@ -504,17 +537,19 @@ pub(crate) fn apply(img: &mut Image, e: &EffectInstance, cx: &FxCtx, size: (usiz
 }
 
 /// An effect placed on the picture's frame, on a canvas that is not the frame: a gradient has its
-/// colours where the picture has them; a crop cuts where it would on the picture, and a side it does
+/// colours, and Corner Pin its corners, where the picture has them; a crop cuts where it would on the picture, and a side it does
 /// not crop is not cut at the picture's edge either. None on the frame itself, and for any other effect.
 fn op_at(e: &EffectInstance, cx: &FxCtx, size: (usize, usize), area: Area) -> Option<FxOp> {
     if area == Area::picture(size) {
         return None;
     }
     let (dx, dy) = (area.x as f32, area.y as f32);
-    if laid_out(e) {
-        let Some(FxOp::Look(mut look)) = FxOp::eval(e, cx, size.0, size.1) else { return None };
-        look.post.shift(-dx, -dy);
-        return Some(FxOp::Look(look));
+    if laid_out(e) || projects(e) {
+        let mut op = FxOp::eval(e, cx, size.0, size.1);
+        if let Some(FxOp::Look(look)) = &mut op {
+            look.post.shift(-dx, -dy);
+        }
+        return op;
     }
     if !crops_sides(e, cx) {
         return None;
