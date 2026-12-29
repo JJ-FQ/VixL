@@ -2,8 +2,9 @@
 //! front first, each group's members indented under it ([`graphic_stack`]).
 //!
 //! - **Click** a row to select it (Ctrl / Shift adds to the selection); clicking a layer or an effect
-//!   also takes Effect Controls to it. **Double-click** a group to rename it; the arrow twirls it
-//!   open or shut; the eye hides it and what is in it.
+//!   also takes Effect Controls to it. **Double-click** a text layer to edit its text on the Program
+//!   monitor, a group to rename it; the arrow twirls it open or shut; the eye hides it and what is
+//!   in it.
 //! - **Drag** a row to move it: onto the top or bottom half of a row to go in front of or behind
 //!   it, onto the middle of a group to go in it. An effect works on what is behind it in its group
 //!   (at the top level, on everything behind it).
@@ -221,6 +222,14 @@ pub(super) fn stack_list(
         }
         if resp.double_clicked() && group {
             app.ui.gfx_stack.rename = Some((clip.0, i, name.clone()));
+        }
+        if resp.double_clicked()
+            && !many
+            && e.effect == graphic::TEXT_LAYER
+            && let Some(l) = li
+            && let Err(e) = super::edit_layer_text(app, ui.ctx(), clip, l)
+        {
+            app.ui.status = e;
         }
         if resp.drag_started() && !renaming {
             app.ui.gfx_stack.drag = Some((clip.0, i));

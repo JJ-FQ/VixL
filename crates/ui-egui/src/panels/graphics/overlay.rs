@@ -789,6 +789,47 @@ fn start_edit_at(app: &mut FilmcraftApp, ui: &egui::Ui, v: &LayerView, p: Pos2, 
     actions.push(("graphics.selectLayer".into(), json!({"clip": v.clip.0, "layers": [v.layer]})));
 }
 
+/// VixL: edit the text of layer `layer` of graphic `clip` on the Program monitor, all of it
+/// selected so typing replaces it: a double-click on its row in the layer list (Properties,
+/// Essential Graphics), and Begin Text Editing. Playback stops, and a playhead that is not on the
+/// clip goes to its middle, where a fade at either end doesn't hide it. An error says why a text
+/// that isn't shown (hidden, or in a clip or track that is) can't be edited there.
+pub(crate) fn edit_layer_text(app: &mut FilmcraftApp, ctx: &egui::Context, clip: ClipId, layer: usize) -> Result<Value, String> {
+    let q = app.session.active_sequence().ok_or("no sequence is open")?;
+    let (track, it) = q.find_item(clip).ok_or("no such clip")?;
+    let at = layer_indices(&it.effects).get(layer).copied().ok_or("no such layer")?;
+    let Some(ItemKind::Graphic { width, height, .. }) = app.session.project.item(it.item).map(|p| &p.kind) else { return Err("not a graphic".into()) };
+    let (range, rate) = (it.range(), q.settings.frame_rate);
+    let playhead = app.session.playhead();
+    let time = if range.contains(playhead) {
+        playhead
+    } else {
+        // (a clip shorter than a frame may have no frame's start in it)
+        Some(rate.tick_of(rate.frame_at(it.start + filmcraft_time::Tick(it.duration.0 / 2)))).filter(|t| range.contains(*t)).unwrap_or(it.start)
+    };
+    let shown = q.track(track).is_some_and(|t| t.enabled) && it.enabled;
+    let in_hidden_group = filmcraft_project::graphic_stack::hidden_by_group(&it.effects, &filmcraft_project::graphic_stack::parents(&it.effects), at);
+    let spec = eval_layer(&it.effects[at], it.source_time_at(time), (*width, *height)).filter(|s| s.enabled);
+    let text = spec.as_ref().map(text_of);
+    let (len, uid) = match (shown && !in_hidden_group, text) {
+        (true, Some(Some(tp))) => (tp.text.len(), spec.as_ref().map_or(0, |s| s.uid)),
+        (true, Some(None)) => return Err("not a text layer".into()),
+        _ => return Err(tl!("This text is hidden: make it visible to edit it").into()),
+    };
+    // the marked text still being composed goes into the layer it was typed into
+    commit_marked_text(app, ctx);
+    app.stop_for_scrub();
+    let run = |app: &mut FilmcraftApp, cmd: &str, p: Value| app.session.execute(cmd, p).map_err(|e| e.to_string());
+    if time != playhead {
+        run(app, "playhead.set", json!({"time": time.0}))?;
+    }
+    run(app, "graphics.selectLayer", json!({"clip": clip.0, "layers": [layer]}))?;
+    app.restart_ime_target();
+    app.ui.gfx_edit = Some(GfxEdit { clip: clip.0, layer, caret: len, anchor: 0, uid, fingerprint: 0 });
+    app.show_panel(crate::dock::PanelKind::Program);
+    Ok(json!({"clip": clip.0, "layer": layer}))
+}
+
 /// Edit ▸ Select All while text is edited on the monitor selects all of that text, not the
 /// timeline clips: on macOS the native menu takes Cmd+A before the text sees the key (#1102).
 /// False when no text is being edited.

@@ -239,7 +239,7 @@ pub fn route(app: &mut FilmcraftApp, ctx: &egui::Context, id: &str, params: &Val
         }
         "mixer.showHideTracks" => Ok(crate::panels::mixer::open_show_hide_tracks(app, ctx)),
         "mixer.meterInputOnly" => crate::panels::mixer::set_meter_input_only(app, params),
-        "graphics.beginTextEditing" => begin_text_editing(app),
+        "graphics.beginTextEditing" => begin_text_editing(app, ctx),
         "keyframes.easeIn" | "keyframes.easeOut" => ease_selected_keyframes(app, id == "keyframes.easeIn"),
         "help.filmcraftHelp" => {
             crate::links::open(app, ctx, HELP_URL);
@@ -391,7 +391,7 @@ fn all_heights(app: &mut FilmcraftApp, expand: bool) -> Value {
     json!({"videoTrackHeight": tv.video_track_h, "audioTrackHeight": tv.audio_track_h})
 }
 
-fn begin_text_editing(app: &mut FilmcraftApp) -> Result<Value, String> {
+fn begin_text_editing(app: &mut FilmcraftApp, ctx: &egui::Context) -> Result<Value, String> {
     let list = app.session.execute("graphics.list", json!({})).map_err(|e| e.to_string())?;
     let layers = list["layers"].as_array().cloned().unwrap_or_default();
     let is_text = |l: &Value| l["kind"] == json!("text");
@@ -404,13 +404,8 @@ fn begin_text_editing(app: &mut FilmcraftApp) -> Result<Value, String> {
         .or_else(|| layers.iter().rev().find(|l| is_text(l)))
         .ok_or("the graphic has no text layer")?;
     let (clip, layer) = (list["clip"].as_u64().unwrap_or(0), pick["layer"].as_u64().unwrap_or(0) as usize);
-    let len = pick["text"].as_str().map_or(0, str::len);
-    app.session.execute("graphics.selectLayer", json!({"clip": clip, "layers": [layer]})).map_err(|e| e.to_string())?;
     // like Premiere, the whole text is selected so typing replaces it
-    app.restart_ime_target();
-    app.ui.gfx_edit = Some(crate::state::GfxEdit { clip, layer, caret: len, anchor: 0, ..Default::default() });
-    app.show_panel(PanelKind::Program);
-    Ok(json!({"clip": clip, "layer": layer}))
+    crate::panels::graphics::edit_layer_text(app, ctx, filmcraft_project::ClipId(clip), layer)
 }
 
 // ------------------------------------------------------------------ Project panel

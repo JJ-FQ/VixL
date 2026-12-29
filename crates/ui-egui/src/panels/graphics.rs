@@ -7,7 +7,8 @@
 //!   paragraph-text layer whose box is the dragged rectangle; click on a text layer → caret at
 //!   the click. Typing edits the text (one undo step per typing session); arrows, Home/End,
 //!   Shift-selection, ⌘A, ⌘C/⌘X/⌘V, Return (new line) and Esc (stop editing) work as in a text
-//!   field. Double-clicking a text layer with the Selection tool also edits it.
+//!   field. Double-clicking a text layer with the Selection tool also edits it, and so does
+//!   double-clicking its row in the layer list (Properties, Essential Graphics).
 //! - **Selection tool:** click selects a layer (bounding box with handles and anchor point); drag
 //!   moves it; drag the anchor point to move that alone. What a handle does depends on the layer
 //!   (see `HandleDrag`): point text scales about its anchor point, a paragraph-text box is
@@ -55,6 +56,7 @@ pub(crate) use handles::handle_points;
 use ime::graphics_ime_target;
 pub(crate) use ime::{DrawnImeEditor, current_reset_destination, finish_graphics_ime};
 pub(crate) use layer_identity::current_layer_identity;
+pub(crate) use overlay::edit_layer_text;
 pub use overlay::monitor_overlay;
 pub(crate) use overlay::{TEXT_EDIT_ID, deselect_on_monitor, select_all_edited_text};
 pub use properties::{dialogs, properties};

@@ -908,6 +908,81 @@ fn double_clicking_a_text_clip_opens_its_text_in_the_text_panel() {
     assert!(matches!(&typed, Some(filmcraft_project::ParamValue::Text(t)) if t.starts_with("Day") && !t.contains("Night")), "{typed:?}");
 }
 
+/// VixL: double-clicking a text layer's row in the layer list, in Essential Graphics or in
+/// Properties, edits its text on the Program monitor, all of it selected to type over. The playhead
+/// goes to the clip when it isn't on it; a hidden text says so instead.
+#[test]
+fn double_clicking_a_text_layers_row_edits_its_text_on_the_monitor() {
+    use filmcraft_ui_egui::dock::PanelKind;
+    for (workspace, panel) in [("Captions and Graphics", "EssentialGraphics"), ("Editing", "Properties")] {
+        // frames 1/60 s apart, as on a display, so two clicks read as a double-click
+        let mut d = Driver::open(demo_session(), with_shots(builder().with_step_dt(1.0 / 60.0)));
+        d.ok("ui.set", json!({"workspace": workspace}));
+        d.exec("playhead.set", json!({"seconds": 1}));
+        let clip = d.exec("graphics.newText", json!({"text": "BACK"}))["clip"].as_u64().unwrap();
+        d.exec("graphics.newText", json!({"clip": clip, "text": "FRONT"}));
+        d.exec("graphics.newShape", json!({"clip": clip}));
+        d.exec("timeline.select", json!({"clips": [clip]}));
+        d.ok("ui.panel.show", json!({"panel": panel}));
+        d.frames(4);
+        let texts = |d: &Driver| -> Vec<String> {
+            let s = &d.harness.state().session;
+            let it = s.active_sequence().unwrap().find_item(filmcraft_project::ClipId(clip)).unwrap().1;
+            it.effects
+                .iter()
+                .filter(|e| e.effect == "graphic_text")
+                .map(|e| match e.param("text").unwrap().value_at(filmcraft_time::Tick::ZERO) {
+                    filmcraft_project::ParamValue::Text(t) => t.to_string(),
+                    v => panic!("{v:?}"),
+                })
+                .collect()
+        };
+        let twice = |d: &mut Driver, id: &str| {
+            // long after the last click, or they would count as a third and a fourth one
+            d.frames(45);
+            d.reveal(id);
+            d.ok("ui.click", json!({"id": id, "count": 2}));
+            d.frames(4);
+        };
+        let undo = d.harness.state().session.history.undo.len();
+        twice(&mut d, "graphics.layers.0");
+        assert_eq!(d.app().ui.gfx_edit.as_ref().map(|e| (e.clip, e.layer, e.anchor, e.caret)), Some((clip, 0, 0, 4)), "{panel}: the whole text is selected");
+        assert_eq!(d.app().ui.focused, PanelKind::Program);
+        d.ok("ui.type", json!({"text": "Behind"}));
+        d.frames(2);
+        assert_eq!(texts(&d), ["Behind", "FRONT"], "{panel}");
+        assert_eq!(d.harness.state().session.history.undo.len(), undo + 1);
+        // straight on to the other text
+        twice(&mut d, "graphics.layers.1");
+        d.ok("ui.type", json!({"text": "Ahead"}));
+        d.ok("ui.key", json!({"key": "Escape"}));
+        d.frames(2);
+        assert_eq!(texts(&d), ["Behind", "Ahead"], "{panel}");
+        assert!(d.app().ui.gfx_edit.is_none());
+        // a shape has no text
+        twice(&mut d, "graphics.layers.2");
+        assert!(d.app().ui.gfx_edit.is_none());
+
+        // from past the clip's end, the playhead comes back to the clip
+        let end = d.harness.state().session.active_sequence().unwrap().find_item(filmcraft_project::ClipId(clip)).unwrap().1.end();
+        d.exec("playhead.set", json!({"time": end.0 + 1_000_000}));
+        d.exec("timeline.select", json!({"clips": [clip]}));
+        d.frames(3);
+        twice(&mut d, "graphics.layers.0");
+        assert!(d.app().ui.gfx_edit.is_some(), "{panel}: {}", d.app().ui.status);
+        assert!(d.harness.state().session.playhead() < end);
+        d.ok("ui.key", json!({"key": "Escape"}));
+        d.frames(2);
+
+        // hidden, it is not shown to be edited
+        d.exec("graphics.set", json!({"clip": clip, "layer": 0, "props": {"enabled": false}}));
+        d.frames(2);
+        twice(&mut d, "graphics.layers.0");
+        assert!(d.app().ui.gfx_edit.is_none());
+        assert!(d.app().ui.status.contains("hidden"), "{panel}: {}", d.app().ui.status);
+    }
+}
+
 /// VixL: the Essential Graphics layer list. A graphic's effect is a row above the layers it works
 /// on; clicking it selects it and brings Effect Controls up; New Group groups the selected layers;
 /// dragging the effect onto the group's row puts it in the group.
