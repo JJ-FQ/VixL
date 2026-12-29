@@ -550,6 +550,189 @@ pub fn ui_play(o: &Opts) -> Vec<Value> {
     rows
 }
 
+/// VixL: the pictures [`ui_trim`]'s drag asks for as GPU frame plans, which the app makes on a
+/// machine with a GPU: the same moves of the same edge, asked for as the Program monitor asks for
+/// them (`ui_trim` itself composites on the CPU where there is no GPU).
+fn trim_plans(s: &Session, seq: filmcraft_project::ItemId, clip: filmcraft_project::ClipId, secs: f64) -> Value {
+    use filmcraft_engine::trim_preview::{EdgeDrag, preview};
+    use filmcraft_ui_egui::frames::{FrameKey, FrameServer, Target};
+    let server = FrameServer::new(s.media.clone(), s.services.clone(), s.previews.clone(), FrameServer::default_workers());
+    let rate = s.sequence_rate();
+    let drag = EdgeDrag::Trim { clip, edge: filmcraft_edit::Edge::Out, mode: filmcraft_edit::TrimMode::Regular, linked: true };
+    let scale = 0.4;
+    let target = Target::SequencePlan(seq, filmcraft_render::plan::DeviceCaps::ALL);
+    let mut revisions: std::collections::HashMap<i64, u64> = Default::default();
+    let mut asked: Vec<FrameKey> = Vec::new();
+    let (mut off, mut cost, mut shown, mut gaps) = (Vec::new(), Vec::new(), None, Vec::new());
+    let (start, mut next) = (Instant::now(), Instant::now());
+    let (mut pictures, mut near, mut last) = (0usize, 0usize, Instant::now());
+    let gop0 = filmcraft_codecs::gop_stats();
+    while start.elapsed().as_secs_f64() < secs {
+        let phase = (start.elapsed().as_secs_f64() / 1.5) % 2.0;
+        let frames = -((1.0 - (phase - 1.0).abs()) * 120.0) as i64;
+        let t0 = Instant::now();
+        let Ok(p) = preview(s, drag, rate.tick_of(frames)) else { break };
+        cost.push(ms(t0.elapsed()));
+        let revision = *revisions.entry(frames).or_insert_with(|| filmcraft_engine::next_stamp(s.revision));
+        let key = FrameKey { target, frame: rate.frame_at(p.time), size: 400, revision, draft: true };
+        server.request_following(key, p.time, scale, &p.project);
+        // half a second on, as the edge moves
+        let to = frames + if phase < 1.0 { -40 } else { 40 };
+        if let Ok(p) = preview(s, drag, rate.tick_of(to)) {
+            let revision = *revisions.entry(to).or_insert_with(|| filmcraft_engine::next_stamp(s.revision));
+            server.request_ahead(FrameKey { frame: rate.frame_at(p.time), revision, ..key }, p.time, scale, &p.project);
+        }
+        asked.retain(|k| *k != key);
+        asked.push(key);
+        if let Some(k) = asked.iter().rev().take(64).find(|k| server.get_plan(k).is_some()) {
+            if shown != Some(*k) {
+                (shown, pictures) = (Some(*k), pictures + 1);
+                near += usize::from(server.is_near(k));
+                gaps.push(ms(last.elapsed()));
+                last = Instant::now();
+            }
+            off.push((k.frame - key.frame).abs() as f64);
+        }
+        next += Duration::from_secs_f64(1.0 / 60.0);
+        if let Some(wait) = next.checked_duration_since(Instant::now()) {
+            std::thread::sleep(wait);
+        }
+    }
+    let st = server.stats();
+    let rate_shown = pictures as f64 / start.elapsed().as_secs_f64();
+    let gop = filmcraft_codecs::gop_stats() - gop0;
+    let near_off = gop.near_off as f64 / gop.near.max(1) as f64;
+    eprintln!(
+        "  as GPU plans: {rate_shown:.1} pictures/s ({near} of {pictures} from frames nearby, {near_off:.1} away); decoded {} seeks {} in {:.0} ms; gap p95 {:.0} max {:.0} ms; off by p50 {:.0} p95 {:.0} frames; preview p50 {:.2} p95 {:.2} ms; jobs {} cancelled {}",
+        gop.decoded,
+        gop.seeks,
+        gop.decode_ns as f64 / 1e6,
+        pct(&gaps, 0.95),
+        pct(&gaps, 1.0),
+        pct(&off, 0.5),
+        pct(&off, 0.95),
+        pct(&cost, 0.5),
+        pct(&cost, 0.95),
+        st.jobs,
+        st.cancelled
+    );
+    json!({
+        "pictures_per_s": rate_shown, "pictures": pictures, "near": near, "near_off_frames": near_off, "decoded": gop.decoded, "seeks": gop.seeks, "decode_ms": gop.decode_ns as f64 / 1e6, "gap_p95_ms": pct(&gaps, 0.95), "gap_max_ms": pct(&gaps, 1.0),
+        "off_p50_frames": pct(&off, 0.5), "off_p95_frames": pct(&off, 0.95), "preview_p50_ms": pct(&cost, 0.5), "preview_p95_ms": pct(&cost, 0.95),
+    })
+}
+
+/// VixL: the whole app while the end of a clip on V1 is dragged in the Timeline, back and forth
+/// over about two seconds of a `vixl-1440` / `vixl-ffa` edit, the pointer moving on every pass of a
+/// 60 Hz UI: how many pictures a second the Program monitor shows of the edge, how far (frames of
+/// the sequence) they are from where it is, and what a UI pass costs.
+pub fn ui_trim(o: &Opts) -> Vec<Value> {
+    let gpu = o.gpu && Display::new(true).gpu_available();
+    let mut rows = Vec::new();
+    for name in ["vixl-1440", "vixl-ffa"].into_iter().filter(|n| o.wants(n)) {
+        let Some((s, seq)) = playback::scenario_session(name) else {
+            eprintln!("ui-trim: {name} skipped (fixtures unavailable)");
+            continue;
+        };
+        let Some((clip, secs_long)) =
+            s.project.sequence(seq).and_then(|q| q.video_tracks.first()).and_then(|t| t.items.first()).map(|c| (c.id.0, c.duration.seconds()))
+        else {
+            continue;
+        };
+        let rate = s.sequence_rate();
+        let secs = if o.quick { 3.0 } else { 6.0 };
+        let plans = trim_plans(&s, seq, filmcraft_project::ClipId(clip), secs);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut app = filmcraft_ui_egui::FilmcraftApp::new(s).with_control(rx);
+        let mut b = egui_kittest::Harness::builder().with_size(egui::vec2(1920.0, 1080.0)).with_max_steps(100_000).with_accessibility_check(false);
+        if gpu {
+            b = b.wgpu();
+        }
+        let harness = b.build_eframe(move |cc| {
+            filmcraft_ui_egui::framework::install_headless(&cc.egui_ctx);
+            if let Some(rs) = cc.wgpu_render_state.clone() {
+                app.set_wgpu(rs);
+            }
+            app
+        });
+        let mut ui = Ui { harness, tx };
+        let settle = |ui: &mut Ui, millis: u64| {
+            let t = Instant::now();
+            while t.elapsed() < Duration::from_millis(millis) {
+                ui.frame();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        settle(&mut ui, 1500);
+        let at = ui.call("ui.timeline.locate", json!({"clip": clip, "edge": "out"}));
+        let top = ui.call("ui.elements", json!({"prefix": format!("timeline.clip.{clip}")}));
+        let y = top["result"][0]["rect"][1].as_f64().unwrap_or(0.0) as f32 + 8.0;
+        let edge = egui::pos2(at["result"]["x"].as_f64().unwrap_or(0.0) as f32 - 1.0, y);
+        let left = ui.call("ui.timeline.locate", json!({"clip": clip, "edge": "in"}));
+        // points a second
+        let zoom = (edge.x - left["result"]["x"].as_f64().unwrap_or(0.0) as f32) / secs_long as f32;
+        let send = |ui: &mut Ui, e: egui::Event| ui.harness.input_mut().events.push(e);
+        let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        send(&mut ui, egui::Event::PointerMoved(edge));
+        ui.frame();
+        send(&mut ui, button(edge, true));
+        ui.frame();
+        let (mut upd, mut off, mut shown) = (Vec::new(), Vec::new(), Vec::new());
+        let period = Duration::from_secs_f64(1.0 / 60.0);
+        let (start, mut next) = (Instant::now(), Instant::now());
+        let mut last = edge;
+        while start.elapsed().as_secs_f64() < secs {
+            // two seconds of the edit to the left and back, in 1.5 s each way
+            let phase = (start.elapsed().as_secs_f64() / 1.5) % 2.0;
+            last = edge - egui::vec2((1.0 - (phase - 1.0).abs()) as f32 * 2.0 * zoom, 0.0);
+            send(&mut ui, egui::Event::PointerMoved(last));
+            let t0 = Instant::now();
+            ui.frame();
+            upd.push(ms(t0.elapsed()));
+            let app = ui.harness.state();
+            if let (Some(t), Some(k)) = (app.tl.trim.as_ref(), app.program_picture()) {
+                off.push((k.frame - rate.frame_at(t.time)).abs() as f64);
+                if shown.last() != Some(&(k.frame, k.revision)) {
+                    shown.push((k.frame, k.revision));
+                }
+            }
+            next += period;
+            if let Some(wait) = next.checked_duration_since(Instant::now()) {
+                std::thread::sleep(wait);
+            }
+        }
+        let rate_shown = shown.len() as f64 / start.elapsed().as_secs_f64();
+        // the edge at rest: how long until its exact picture shows
+        let rest = Instant::now();
+        while rest.elapsed() < Duration::from_secs(8) {
+            ui.frame();
+            let app = ui.harness.state();
+            if app.tl.trim.as_ref().is_some_and(|t| app.program_picture().is_some_and(|k| (k.frame, k.revision) == (rate.frame_at(t.time), t.revision))) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(4));
+        }
+        let rest = ms(rest.elapsed());
+        send(&mut ui, button(last, false));
+        ui.frame();
+        let stats = ui.call("perf.stats", json!({}));
+        eprintln!(
+            "ui-trim {name}: {rate_shown:.1} pictures/s; off by p50 {:.0} p95 {:.0} frames; at rest exact after {rest:.0} ms; update p50 {:.2} p95 {:.2} ms; frames {}",
+            pct(&off, 0.5),
+            pct(&off, 0.95),
+            pct(&upd, 0.5),
+            pct(&upd, 0.95),
+            stats["result"]["frames"],
+        );
+        rows.push(json!({
+            "scenario": name, "gpu": gpu, "pictures_per_s": rate_shown,
+            "off_p50_frames": pct(&off, 0.5), "off_p95_frames": pct(&off, 0.95), "rest_ms": rest,
+            "update_p50_ms": pct(&upd, 0.5), "update_p95_ms": pct(&upd, 0.95), "plans": plans, "load": load_avg(),
+        }));
+    }
+    rows
+}
+
 // ------------------------------------------------------------------------------------ export
 
 /// Export throughput of a 1080p H.264 sequence (clip with AAC audio) to H.264 + AAC and ProRes.

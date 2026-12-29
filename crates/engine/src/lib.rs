@@ -1338,8 +1338,9 @@ impl Session {
     {
         let seq_id = self.state.active_sequence.ok_or(EngineError::NoSequence)?;
         let media = self.media.clone();
+        // the project as it is before the edit, which `p` is a copy of ([`Session::edited`])
+        let project_snapshot = self.project.clone();
         Ok(move |p: &mut Project, st: &mut EditorState| {
-            let project_snapshot = std::sync::Arc::new(p.clone());
             let snap = project_snapshot.clone();
             let durations = move |id: ItemId| -> Option<Tick> { media_duration(&project_snapshot, &media, id) };
             let starts = move |id: ItemId| media_start(&snap, id);

@@ -17,6 +17,7 @@ use web_time::Instant;
 
 use filmcraft_engine::previews::PreviewStore;
 use filmcraft_engine::{MediaPool, Services};
+use filmcraft_media::cancel::Moving;
 use filmcraft_project::{ItemId, Project};
 use filmcraft_time::Tick;
 
@@ -150,9 +151,105 @@ struct Job {
     prio: u32,
     /// The picture slot it is for ([`FrameServer::request_in_view`]).
     view: u32,
+    /// VixL: it follows the pointer ([`FrameServer::request_following`]).
+    follow: Option<Follow>,
+}
+
+/// VixL: what a job for a picture that follows the pointer is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Follow {
+    /// The picture, at once: with source frames near the right ones where those take decoding.
+    Show,
+    /// The right source frames, for the next time: its picture is dropped.
+    Fetch,
+}
+
+impl Shared {
+    /// Whether what a job for `key` would make is there: its image or plan (VixL: unless the job
+    /// follows the pointer and that one was made of frames nearby), or the source frames.
+    fn has(&self, key: &FrameKey, follow: Option<Follow>) -> bool {
+        if follow == Some(Follow::Fetch) {
+            return self.fetched.lock().unwrap_or_else(PoisonError::into_inner).contains(key);
+        }
+        let there = |near: bool| !(near && follow.is_some());
+        self.done.lock().unwrap_or_else(PoisonError::into_inner).map.get(key).is_some_and(|(.., near)| there(*near))
+            || self.plans.lock().unwrap_or_else(PoisonError::into_inner).map.get(key).is_some_and(|(p, ..)| there(p.near))
+    }
+
+    /// Queue `job` (`q` is this one's queue). A new frame on screen for its view replaces the one
+    /// asked for before: scrubbing asks for one per refresh, and without this the oldest position
+    /// would decode first (or keep a decoder busy seeking to it) while the newest waits.
+    ///
+    /// A job already running for the same frame at an older revision (a value being dragged asks
+    /// for a new revision per refresh) is left to finish: it needs the same source frames, so it
+    /// holds no decoder back, and when frames take longer than a refresh, cancelling each one for
+    /// the next would show nothing until the mouse rests. (VixL: [`Follow`]'s leave the oldest.)
+    fn enqueue(&self, q: &mut VecDeque<Job>, job: Job) {
+        if job.prio == 0 || job.follow.is_some() {
+            let waiting = q.len();
+            q.retain(|j| !((j.prio == 0 || j.follow.is_some()) && !j.prefetch && same_view((&job.key, job.view), (&j.key, j.view))));
+            self.stats.lock().unwrap_or_else(PoisonError::into_inner).replaced += waiting.saturating_sub(q.len()) as u64;
+            // (jobs join the list as they start: the oldest is first)
+            let mut left = match job.follow {
+                Some(Follow::Show) => 2,
+                Some(Follow::Fetch) => 1,
+                None => 0,
+            };
+            for (k, c, prefetch, v) in self.in_flight.lock().unwrap_or_else(PoisonError::into_inner).iter() {
+                if !prefetch && same_view((&job.key, job.view), (k, *v)) && k.frame != job.key.frame && !c.load(Ordering::Relaxed) {
+                    if left > 0 {
+                        left -= 1;
+                    } else {
+                        c.store(true, Ordering::Relaxed);
+                    }
+                }
+            }
+        }
+        q.push_back(job);
+    }
+
+    /// VixL: the picture `job` showed at once is made of frames near the right ones: fetch those.
+    fn fetch_for(&self, job: &Job) {
+        let key = fetch_key(job.key);
+        if job.cancel.load(Ordering::Relaxed) || self.has(&key, Some(Follow::Fetch)) {
+            return;
+        }
+        let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.in_flight.lock().unwrap_or_else(PoisonError::into_inner).iter().any(|(k, c, _, v)| *k == key && fetches(*v) && !c.load(Ordering::Relaxed)) {
+            return;
+        }
+        let fetch = Job {
+            key,
+            queued: Instant::now(),
+            cancel: Default::default(),
+            prefetch: false,
+            catch_up: job.catch_up,
+            time: job.time,
+            scale: job.scale,
+            project: job.project.clone(),
+            prio: 1,
+            view: FETCH_VIEW,
+            follow: Some(Follow::Fetch),
+        };
+        self.enqueue(&mut q, fetch);
+        drop(q);
+        self.cv.notify_one();
+    }
+
+    /// VixL: the source frames for `key` are there ([`Follow::Fetch`]).
+    fn note_fetched(&self, key: FrameKey) {
+        const MAX: usize = 1024;
+        let mut fetched = self.fetched.lock().unwrap_or_else(PoisonError::into_inner);
+        if fetched.len() >= MAX {
+            fetched.clear();
+        }
+        fetched.insert(key);
+    }
 }
 
 struct Shared {
+    /// VixL: the pictures whose source frames were fetched ([`Follow::Fetch`]).
+    fetched: Mutex<std::collections::HashSet<FrameKey>>,
     queue: Mutex<VecDeque<Job>>,
     cv: Condvar,
     done: Mutex<Cache>,
@@ -397,6 +494,8 @@ impl filmcraft_render::SourceProvider for JobProvider {
 
 /// A GPU frame plan with its layers' texel conversions already done (off the UI thread).
 pub struct GpuPlan {
+    /// VixL: made of source frames near the right ones ([`Follow::Show`]).
+    near: bool,
     pub plan: filmcraft_render::plan::FramePlan,
     pub prepared: filmcraft_gpu::PreparedPlan,
 }
@@ -452,21 +551,23 @@ impl PlanCache {
 }
 
 struct Cache {
-    map: HashMap<FrameKey, (Arc<Rgba>, u64)>,
+    /// The image, when it was used last, and (VixL) whether it was made of source frames near the
+    /// right ones ([`Follow::Show`]).
+    map: HashMap<FrameKey, (Arc<Rgba>, u64, bool)>,
     bytes: usize,
     budget: usize,
     clock: u64,
 }
 
 impl Cache {
-    fn insert(&mut self, k: FrameKey, v: Arc<Rgba>) {
+    fn insert(&mut self, k: FrameKey, v: Arc<Rgba>, near: bool) {
         self.clock += 1;
         self.bytes += v.px.len();
-        if let Some((old, _)) = self.map.insert(k, (v, self.clock)) {
+        if let Some((old, ..)) = self.map.insert(k, (v, self.clock, near)) {
             self.bytes -= old.px.len();
         }
         if self.bytes > self.budget {
-            let mut all: Vec<(u64, FrameKey, usize)> = self.map.iter().map(|(k, (v, s))| (*s, *k, v.px.len())).collect();
+            let mut all: Vec<(u64, FrameKey, usize)> = self.map.iter().map(|(k, (v, s, _))| (*s, *k, v.px.len())).collect();
             all.sort_unstable_by_key(|x| x.0);
             for (_, k, b) in all {
                 if self.bytes <= self.budget * 8 / 10 {
@@ -497,6 +598,8 @@ struct FrameRequest<'a> {
     catch_up: Option<Tick>,
     /// The picture it is for ([`FrameServer::request_in_view`]); 0 for everything else.
     view: u32,
+    /// VixL: it follows the pointer ([`FrameServer::request_following`]).
+    follow: Option<Follow>,
 }
 
 /// Frames queued ahead of the playhead while playing (and how far ahead a queued job may be
@@ -655,10 +758,10 @@ impl FrameServer {
         let mut c = self.shared.done.lock().unwrap_or_else(PoisonError::into_inner);
         c.budget = bytes.max(16 << 20);
         if c.bytes > c.budget
-            && let Some((k, v)) = c.map.iter().next().map(|(k, (v, _))| (*k, v.clone()))
+            && let Some((k, v)) = c.map.iter().next().map(|(k, (v, ..))| (*k, v.clone()))
         {
             // re-inserting an entry runs the eviction pass
-            c.insert(k, v);
+            c.insert(k, v, false);
         }
     }
 
@@ -670,6 +773,7 @@ impl FrameServer {
 
     pub fn new(pool: Arc<MediaPool>, services: Arc<dyn Services>, previews: Arc<PreviewStore>, workers: usize) -> Self {
         let shared = Arc::new(Shared {
+            fetched: Mutex::default(),
             queue: Mutex::new(VecDeque::new()),
             cv: Condvar::new(),
             done: Mutex::new(Cache { map: HashMap::new(), bytes: 0, budget: 768 << 20, clock: 0 }),
@@ -758,7 +862,7 @@ impl FrameServer {
         let mut c = self.shared.done.lock().unwrap_or_else(PoisonError::into_inner);
         c.clock += 1;
         let clock = c.clock;
-        c.map.get_mut(k).map(|(v, s)| {
+        c.map.get_mut(k).map(|(v, s, _)| {
             *s = clock;
             v.clone()
         })
@@ -774,6 +878,13 @@ impl FrameServer {
             Target::SequencePlan(..) => self.shared.plans.lock().unwrap_or_else(PoisonError::into_inner).map.contains_key(k),
             _ => self.shared.done.lock().unwrap_or_else(PoisonError::into_inner).map.contains_key(k),
         }
+    }
+
+    /// VixL: whether the picture of `k` was made of source frames near the right ones
+    /// ([`Self::request_following`]).
+    pub fn is_near(&self, k: &FrameKey) -> bool {
+        self.shared.plans.lock().unwrap_or_else(PoisonError::into_inner).map.get(k).is_some_and(|(p, ..)| p.near)
+            || self.shared.done.lock().unwrap_or_else(PoisonError::into_inner).map.get(k).is_some_and(|(.., near)| *near)
     }
 
     /// Nearest cached plan at or before `frame`.
@@ -811,7 +922,44 @@ impl FrameServer {
     /// non-reference pictures, while nearby frames stay decoded (and cached) for scrubbing back.
     pub fn request(&self, key: FrameKey, time: Tick, scale: f32, project: &Arc<Project>, prio: u32) {
         let late = (prio == 0).then(|| Tick::from_seconds_f64(SCRUB_KEEP_S));
-        self.request_job(FrameRequest { key, time, scale, project, priority: prio, prefetch: false, catch_up: late, view: 0 });
+        self.request_job(FrameRequest { key, time, scale, project, priority: prio, prefetch: false, catch_up: late, view: 0, follow: None });
+    }
+
+    /// VixL: [`FrameServer::request`] at `prio` 0 for a picture that follows the pointer, asked for
+    /// at a new place on every refresh, and in between at a reduced size
+    /// ([`filmcraft_media::cancel::with_moving`]).
+    ///
+    /// Decoding for each place would show nothing until the pointer rests, so the picture is made
+    /// of the nearest source frames there are, and a second job then fetches the right ones: the
+    /// picture moves on every refresh, and becomes exact as fast as the source decodes. Asked for
+    /// again, a picture made so is made anew. Of the jobs running, the oldest two finish, to stand
+    /// in for the newest, and those for the places between are dropped.
+    pub fn request_following(&self, key: FrameKey, time: Tick, scale: f32, project: &Arc<Project>) {
+        self.request_follow(key, time, scale, project, Follow::Show, FOLLOW_VIEW);
+    }
+
+    /// VixL: fetch the source frames of a picture that the pointer of
+    /// [`FrameServer::request_following`] will need soon if it moves on as it does: moving back in
+    /// a long-GOP stream, the frames before a keyframe take decoding all of its GOP.
+    pub fn request_ahead(&self, key: FrameKey, time: Tick, scale: f32, project: &Arc<Project>) {
+        self.request_follow(fetch_key(key), time, scale, project, Follow::Fetch, AHEAD_VIEW);
+    }
+
+    fn request_follow(&self, key: FrameKey, time: Tick, scale: f32, project: &Arc<Project>, follow: Follow, view: u32) {
+        let priority = u32::from(follow == Follow::Fetch);
+        let catch_up = Some(Tick::from_seconds_f64(SCRUB_KEEP_S));
+        self.request_job(FrameRequest { key, time, scale, project, priority, prefetch: false, catch_up, view, follow: Some(follow) });
+    }
+
+    /// VixL: the pointer let go or rests: the jobs of [`FrameServer::request_following`] and
+    /// [`FrameServer::request_ahead`] are not wanted any more.
+    pub fn stop_following(&self) {
+        self.shared.queue.lock().unwrap_or_else(PoisonError::into_inner).retain(|j| j.follow.is_none());
+        for (_, c, _, view) in self.shared.in_flight.lock().unwrap_or_else(PoisonError::into_inner).iter() {
+            if [FOLLOW_VIEW, FETCH_VIEW, AHEAD_VIEW].contains(view) {
+                c.store(true, Ordering::Relaxed);
+            }
+        }
     }
 
     /// [`FrameServer::request`] at `prio` 0 for one of several pictures of the same target and
@@ -821,29 +969,33 @@ impl FrameServer {
     /// frames (one item, one size), don't cancel each other's decode on every refresh while each
     /// still drops the positions a trim or a slip drag has left behind.
     pub fn request_in_view(&self, key: FrameKey, time: Tick, scale: f32, project: &Arc<Project>, view: u32) {
-        let view = view.min(SHARED_VIEW - 1);
+        let view = view.min(AHEAD_VIEW - 1);
         let catch_up = Some(Tick::from_seconds_f64(SCRUB_KEEP_S));
-        self.request_job(FrameRequest { key, time, scale, project, priority: 0, prefetch: false, catch_up, view });
+        self.request_job(FrameRequest { key, time, scale, project, priority: 0, prefetch: false, catch_up, view, follow: None });
     }
 
     fn request_job(&self, request: FrameRequest<'_>) {
-        let FrameRequest { key, time, scale, project, priority: prio, prefetch, catch_up, view } = request;
+        let FrameRequest { key, time, scale, project, priority: prio, prefetch, catch_up, view, follow } = request;
         let hit = || self.shared.stats.lock().unwrap_or_else(PoisonError::into_inner).request_hits += 1;
-        if self.shared.done.lock().unwrap_or_else(PoisonError::into_inner).map.contains_key(&key)
-            || self.shared.plans.lock().unwrap_or_else(PoisonError::into_inner).map.contains_key(&key)
-        {
+        if self.shared.has(&key, follow) {
             hit();
             return;
         }
+        let fetch = follow == Some(Follow::Fetch);
         // Another view asking for the same frame shares the job, which then belongs to neither:
         // the first view moving on must not cancel a frame the other still shows.
         let share = |v: &mut u32| {
-            if *v != view {
+            if *v != view && follow.is_none() {
                 *v = SHARED_VIEW;
             }
         };
-        if let Some((_, _, running_prefetch, v)) =
-            self.shared.in_flight.lock().unwrap_or_else(PoisonError::into_inner).iter_mut().find(|(k, c, ..)| *k == key && !c.load(Ordering::Relaxed))
+        if let Some((_, _, running_prefetch, v)) = self
+            .shared
+            .in_flight
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter_mut()
+            .find(|(k, c, _, v)| *k == key && fetches(*v) == fetch && !c.load(Ordering::Relaxed))
         {
             // as for a queued job: a frame on screen that playback was prefetching is no longer
             // only prefetch, so stopping playback must not cancel it
@@ -853,7 +1005,7 @@ impl FrameServer {
             return;
         }
         let mut q = self.shared.queue.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(j) = q.iter_mut().find(|j| j.key == key) {
+        if let Some(j) = q.iter_mut().find(|j| j.key == key && fetches(j.view) == fetch) {
             share(&mut j.view);
             j.prio = j.prio.min(prio);
             j.prefetch &= prefetch;
@@ -867,25 +1019,9 @@ impl FrameServer {
             return;
         }
         self.shared.stats.lock().unwrap_or_else(PoisonError::into_inner).request_misses += 1;
-        if prio == 0 {
-            // A new frame on screen for this view replaces the one asked for before: scrubbing
-            // asks for one per refresh, and without this the oldest position would decode
-            // first (or keep a decoder busy seeking to it) while the newest waits.
-            //
-            // A job already running for the same frame at an older revision (a value being
-            // dragged asks for a new revision per refresh) is left to finish: it needs the same
-            // source frames, so it holds no decoder back, and when frames take longer than a
-            // refresh, cancelling each one for the next would show nothing until the mouse rests.
-            let waiting = q.len();
-            q.retain(|j| !(j.prio == 0 && !j.prefetch && same_view((&key, view), (&j.key, j.view))));
-            self.shared.stats.lock().unwrap_or_else(PoisonError::into_inner).replaced += waiting.saturating_sub(q.len()) as u64;
-            for (k, c, prefetch, v) in self.shared.in_flight.lock().unwrap_or_else(PoisonError::into_inner).iter() {
-                if !prefetch && same_view((&key, view), (k, *v)) && k.frame != key.frame {
-                    c.store(true, Ordering::Relaxed);
-                }
-            }
-        }
-        q.push_back(Job { key, queued: Instant::now(), cancel: Default::default(), prefetch, catch_up, time, scale, project: project.clone(), prio, view });
+        let job =
+            Job { key, queued: Instant::now(), cancel: Default::default(), prefetch, catch_up, time, scale, project: project.clone(), prio, view, follow };
+        self.shared.enqueue(&mut q, job);
         drop(q);
         self.shared.cv.notify_one();
     }
@@ -913,6 +1049,7 @@ impl FrameServer {
                 prefetch: false,
                 catch_up: (!preroll && dir > 0).then_some(Tick::ZERO),
                 view: 0,
+                follow: None,
             });
         }
         // During preroll the clock has not started: only the frames that gate start, not a
@@ -944,6 +1081,7 @@ impl FrameServer {
                     prefetch: true,
                     catch_up: late,
                     view: 0,
+                    follow: None,
                 });
             }
         }
@@ -1286,39 +1424,20 @@ fn run_job(sh: &Shared, job: &Job, pool: &Arc<MediaPool>, services: &Arc<dyn Ser
     // A job whose media bytes were still loading (web) rendered with missing layers: like a
     // cancelled one, its result is not cached (the caller retries it).
     let _ = filmcraft_media::pending::take();
-    let mut loading = false;
-    let preview = filmcraft_media::cancel::with_cancel(&job.cancel, || {
+    let near = Arc::new(AtomicBool::new(false));
+    let moving = job.follow.map(|f| Moving { shrink: moving_shrink(job.scale), near: (f == Follow::Show).then(|| near.clone()) });
+    let (preview, loading) = filmcraft_media::cancel::with_cancel(&job.cancel, || {
         filmcraft_media::cancel::with_catch_up(job.catch_up, || {
             filmcraft_media::cancel::with_draft(job.key.draft, || {
-                filmcraft_media::cancel::with_background(is_background(job), || {
-                    if let Target::SequencePlan(seq, caps) = job.key.target {
-                        let (plan, pv) = plan_job(job, seq, caps, pool, services, previews);
-                        loading = filmcraft_media::pending::take();
-                        if !job.cancel.load(Ordering::Relaxed) && !loading {
-                            // Convert texels for upload here, not on the UI thread when the frame is shown.
-                            let prepared = filmcraft_gpu::prepare_with(&plan, sh.raw16.load(Ordering::Relaxed));
-                            let finished = GpuPlan { plan, prepared };
-                            if job.prefetch {
-                                sh.plan_bytes.store(finished.bytes(), Ordering::Relaxed);
-                            }
-                            sh.plans.lock().unwrap_or_else(PoisonError::into_inner).insert(job.key, finished);
-                        }
-                        pv
-                    } else {
-                        let (img, pv) = render_job(job, pool, services, previews);
-                        loading = filmcraft_media::pending::take();
-                        if !job.cancel.load(Ordering::Relaxed) && !loading {
-                            if job.prefetch {
-                                sh.image_bytes.store(img.px.len(), Ordering::Relaxed);
-                            }
-                            sh.done.lock().unwrap_or_else(PoisonError::into_inner).insert(job.key, Arc::new(img));
-                        }
-                        pv
-                    }
+                filmcraft_media::cancel::with_moving(moving, || {
+                    filmcraft_media::cancel::with_background(is_background(job), || make_picture(sh, job, pool, services, previews, &near))
                 })
             })
         })
     });
+    if near.load(Ordering::Relaxed) {
+        sh.fetch_for(job);
+    }
     let cancelled = job.cancel.load(Ordering::Relaxed);
     sh.in_flight.lock().unwrap_or_else(PoisonError::into_inner).retain(|(k, c, ..)| !(*k == job.key && Arc::ptr_eq(c, &job.cancel)));
     if job.prefetch {
@@ -1419,6 +1538,40 @@ fn plan_job(
 }
 
 /// Render a job to RGBA8; the flag says whether it came from a render preview.
+/// Make the picture of `job` and keep it, unless it was cancelled meanwhile; `near` says whether it
+/// was made of source frames near the right ones. Returns whether a rendered preview served it and
+/// whether its media is still loading.
+fn make_picture(sh: &Shared, job: &Job, pool: &Arc<MediaPool>, services: &Arc<dyn Services>, previews: &PreviewStore, near: &AtomicBool) -> (bool, bool) {
+    let wanted = |loading: bool| !job.cancel.load(Ordering::Relaxed) && !loading;
+    if let Target::SequencePlan(seq, caps) = job.key.target {
+        let (plan, preview) = plan_job(job, seq, caps, pool, services, previews);
+        let loading = filmcraft_media::pending::take();
+        if wanted(loading) && job.follow == Some(Follow::Fetch) {
+            sh.note_fetched(job.key);
+        } else if wanted(loading) {
+            // Convert texels for upload here, not on the UI thread when the frame is shown.
+            let prepared = filmcraft_gpu::prepare_with(&plan, sh.raw16.load(Ordering::Relaxed));
+            let finished = GpuPlan { near: near.load(Ordering::Relaxed), plan, prepared };
+            if job.prefetch {
+                sh.plan_bytes.store(finished.bytes(), Ordering::Relaxed);
+            }
+            sh.plans.lock().unwrap_or_else(PoisonError::into_inner).insert(job.key, finished);
+        }
+        return (preview, loading);
+    }
+    let (img, preview) = render_job(job, pool, services, previews);
+    let loading = filmcraft_media::pending::take();
+    if wanted(loading) && job.follow == Some(Follow::Fetch) {
+        sh.note_fetched(job.key);
+    } else if wanted(loading) {
+        if job.prefetch {
+            sh.image_bytes.store(img.px.len(), Ordering::Relaxed);
+        }
+        sh.done.lock().unwrap_or_else(PoisonError::into_inner).insert(job.key, Arc::new(img), near.load(Ordering::Relaxed));
+    }
+    (preview, loading)
+}
+
 fn render_job(job: &Job, pool: &Arc<MediaPool>, services: &Arc<dyn Services>, previews: &PreviewStore) -> (Rgba, bool) {
     if let Target::Sequence(seq) | Target::SequencePlan(seq, _) = job.key.target
         && let Some(f) = preview_frame(job, seq, pool, previews)
@@ -1464,6 +1617,44 @@ fn render_job(job: &Job, pool: &Arc<MediaPool>, services: &Arc<dyn Services>, pr
 /// The view of a job asked for in more than one view: no view's newer frame replaces it.
 const SHARED_VIEW: u32 = u32::MAX;
 
+/// VixL: the view of a picture that follows the pointer ([`FrameServer::request_following`]).
+const FOLLOW_VIEW: u32 = SHARED_VIEW - 1;
+
+/// VixL: the views of the jobs that fetch its source frames, and those ahead of it
+/// ([`FrameServer::request_ahead`]).
+const FETCH_VIEW: u32 = SHARED_VIEW - 2;
+const AHEAD_VIEW: u32 = SHARED_VIEW - 3;
+
+/// Whether the jobs of `view` are [`Follow::Fetch`]'s.
+fn fetches(view: u32) -> bool {
+    view == FETCH_VIEW || view == AHEAD_VIEW
+}
+
+/// VixL: the key of the job that fetches the source frames of `key`: a plan of the sequence takes
+/// no compositing.
+fn fetch_key(key: FrameKey) -> FrameKey {
+    let target = match key.target {
+        Target::Sequence(q) | Target::SequenceLive(q) | Target::SequencePlan(q, _) => Target::SequencePlan(q, filmcraft_render::plan::DeviceCaps::ALL),
+        t => t,
+    };
+    FrameKey { target, ..key }
+}
+
+/// VixL: the most a picture that follows the pointer is rendered at, of its sequence's size: with
+/// the decoded frames halved, whole GOPs of them fit in memory.
+pub const MOVING_SCALE: f32 = 0.5;
+
+/// VixL: how many times smaller than decoded the frames of such a picture at `scale` may be.
+fn moving_shrink(scale: f32) -> usize {
+    if scale <= MOVING_SCALE / 2.0 {
+        4
+    } else if scale <= MOVING_SCALE {
+        2
+    } else {
+        1
+    }
+}
+
 /// Whether two foreground requests are for the same picture on screen, so the newer replaces the
 /// older: the same view ([`FrameServer::request_in_view`]), target and size.
 fn same_view(a: (&FrameKey, u32), b: (&FrameKey, u32)) -> bool {
@@ -1508,6 +1699,46 @@ mod tests {
         assert!(!running.load(Ordering::Relaxed), "the incoming picture's request cancelled the outgoing one's decode");
         fs.request_in_view(key(119), Tick::ZERO, 1.0, &s.project, 1);
         assert!(running.load(Ordering::Relaxed), "a newer frame in its own view replaces it");
+    }
+
+    /// VixL: with every running job cancelled for the newest, one that takes longer than a refresh
+    /// never finished, and the picture stood still until the pointer rested.
+    #[test]
+    fn a_picture_following_the_pointer_lets_the_oldest_jobs_finish() {
+        use super::{FOLLOW_VIEW, FrameServer};
+        use filmcraft_time::Tick;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let s = filmcraft_engine::Session::default();
+        let fs = FrameServer::new(s.media.clone(), s.services.clone(), s.previews.clone(), 1);
+        let key = |frame| FrameKey { target: Target::Item(ItemId(1)), frame, size: 500, revision: frame as u64, draft: true };
+        // stand-in entries no worker owns
+        let running: Vec<Arc<AtomicBool>> = (0..5).map(|_| Arc::default()).collect();
+        for (frame, c) in running.iter().enumerate() {
+            fs.shared.in_flight.lock().unwrap().push((key(frame as i64), c.clone(), false, if frame == 0 { 0 } else { FOLLOW_VIEW }));
+        }
+        let cancelled = || running.iter().map(|c| c.load(Ordering::Relaxed)).collect::<Vec<_>>();
+        fs.request_following(key(9), Tick::ZERO, 0.5, &s.project);
+        assert_eq!(cancelled(), [false, false, false, true, true], "the oldest two finish; another picture's is left alone");
+        fs.stop_following();
+        assert_eq!(cancelled(), [false, true, true, true, true], "the pointer let go");
+    }
+
+    /// VixL: a picture made of source frames near the right ones shows, but is not the answer.
+    #[test]
+    fn a_picture_of_frames_nearby_is_made_again() {
+        use super::{Follow, FrameServer, Rgba};
+        use std::sync::Arc;
+
+        let s = filmcraft_engine::Session::default();
+        let fs = FrameServer::new(s.media.clone(), s.services.clone(), s.previews.clone(), 1);
+        let key = FrameKey { target: Target::Item(ItemId(1)), frame: 3, size: 500, revision: 0, draft: true };
+        let keep = |near| fs.shared.done.lock().unwrap().insert(key, Arc::new(Rgba { w: 1, h: 1, px: vec![0; 4] }), near);
+        keep(true);
+        assert!(fs.is_ready(&key) && fs.is_near(&key) && !fs.shared.has(&key, Some(Follow::Show)));
+        keep(false);
+        assert!(!fs.is_near(&key) && fs.shared.has(&key, Some(Follow::Show)));
     }
 
     #[test]
@@ -1832,6 +2063,7 @@ mod tests {
             project: Arc::new(filmcraft_project::Project::new("Frames")),
             prio: 0,
             view: 0,
+            follow: None,
         };
         // what `Drop` sets before it cancels the jobs in flight
         server.shared.stop.store(true, Ordering::Relaxed);

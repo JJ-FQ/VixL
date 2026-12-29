@@ -39,6 +39,10 @@ pub struct GopStats {
     /// Pictures decoders output (hardware and software; [`crate::hw::hw_stats`] counts the
     /// hardware ones).
     pub frames: u64,
+    /// VixL: requests of a picture that follows the pointer answered with a frame nearby, and how
+    /// many samples from the wanted one those were, in all.
+    pub near: u64,
+    pub near_off: u64,
 }
 
 impl GopStats {
@@ -63,6 +67,8 @@ static DECODE_NS: AtomicU64 = AtomicU64::new(0);
 static SKIPPED: AtomicU64 = AtomicU64::new(0);
 static DRAFT: AtomicU64 = AtomicU64::new(0);
 static FRAMES: AtomicU64 = AtomicU64::new(0);
+static NEAR: AtomicU64 = AtomicU64::new(0);
+static NEAR_OFF: AtomicU64 = AtomicU64::new(0);
 
 /// Count pictures a decoder call output.
 fn count_frames<T>(out: &[T]) {
@@ -89,6 +95,8 @@ pub fn gop_stats() -> GopStats {
         skipped: SKIPPED.load(Ordering::Relaxed),
         draft: DRAFT.load(Ordering::Relaxed),
         frames: FRAMES.load(Ordering::Relaxed),
+        near: NEAR.load(Ordering::Relaxed),
+        near_off: NEAR_OFF.load(Ordering::Relaxed),
     }
 }
 
@@ -105,6 +113,8 @@ impl std::ops::Sub for GopStats {
             skipped: self.skipped - o.skipped,
             draft: self.draft - o.draft,
             frames: self.frames - o.frames,
+            near: self.near - o.near,
+            near_off: self.near_off - o.near_off,
         }
     }
 }
@@ -186,6 +196,19 @@ fn decode_start(s: &dyn VideoSamples, i: usize) -> usize {
     }
     key
 }
+
+/// VixL: what a picture that follows the pointer gets ([`GopCache::moving_frame`]).
+enum Moved<'a> {
+    /// A small frame, as decoded (the display rotation still to apply).
+    Small(Arc<VideoFrame>),
+    /// The frame presented at this time is to be decoded, or no picture that follows the pointer
+    /// wants it; with the cache's lock, when it is held already.
+    Decode(Option<MutexGuard<'a, State>>, i64),
+}
+
+/// VixL: a run this few samples before a wanted frame decodes on to it rather than answering with
+/// a frame nearby.
+const SOON: usize = 4;
 
 struct State {
     decoder: Option<Box<dyn VideoDecoder>>,
@@ -454,6 +477,8 @@ struct Pool {
 /// The part of a [`GopCache`] its pool reaches.
 struct Shared {
     state: Mutex<State>,
+    /// VixL: small copies of the frames, while a picture follows the pointer.
+    small: small::Small,
     pool: Arc<Pool>,
 }
 
@@ -462,6 +487,7 @@ impl Drop for Shared {
         let st = self.state.get_mut().unwrap_or_else(PoisonError::into_inner);
         drop(st.release_decoder(&self.pool));
         self.pool.bytes.fetch_sub(st.bytes, Ordering::Relaxed);
+        self.small.clear(&self.pool);
     }
 }
 
@@ -573,6 +599,7 @@ impl Pool {
         let all: Vec<Arc<Shared>> = self.caches.lock().unwrap_or_else(PoisonError::into_inner).iter().filter_map(Weak::upgrade).collect();
         let mut released = Vec::new();
         for c in &all {
+            c.small.clear(self);
             // try-locked: a cache another thread holds is decoding, so it is in use
             if let Some(mut st) = try_state(c) {
                 st.release_frames(self, || true);
@@ -610,6 +637,16 @@ impl Pool {
 /// asked again.
 pub fn release_idle() {
     Pool::global().release_idle();
+}
+
+/// VixL: free the small frames the caches keep for pictures that follow the pointer
+/// ([`filmcraft_media::cancel::with_moving`]), process-wide: the drag they were for is over.
+pub fn release_small() {
+    let pool = Pool::global();
+    let all: Vec<Arc<Shared>> = pool.caches.lock().unwrap_or_else(PoisonError::into_inner).iter().filter_map(Weak::upgrade).collect();
+    for c in &all {
+        c.small.clear(&pool);
+    }
 }
 
 /// Caches that hold a decoder right now, process-wide (`perf.stats`).
@@ -769,6 +806,7 @@ impl GopCache {
                 run_pin: i64::MIN,
                 left: None,
             }),
+            small: small::Small::default(),
             pool: pool.clone(),
         });
         pool.register(&shared);
@@ -904,6 +942,7 @@ impl GopCache {
             st.out_max = st.out_max.max(d.pts);
             let pts = d.pts;
             let t = self.store(st, pts, d.frame, d.draft);
+            self.keep_small(&t);
             if pts <= want_pts && nearest.as_ref().is_none_or(|n| pts > n.pts) {
                 nearest = Some(t);
             }
@@ -930,7 +969,11 @@ impl GopCache {
     /// ([`VideoDecoder::set_draft`]); its draft frames are cached for draft requests only, and an
     /// exact request for one re-decodes it.
     pub fn frame_late(&self, s: &dyn VideoSamples, target: i64, late_before: Option<i64>) -> crate::Result<Arc<VideoFrame>> {
-        let r = self.frame_late_locked(s, target, late_before).map(|t| self.finished(t));
+        let (lock, target) = match self.moving_frame(s, target, late_before)? {
+            Moved::Small(f) => return Ok(if self.rotation == 0 { f } else { Arc::new(f.rotated(self.rotation)) }),
+            Moved::Decode(lock, target) => (lock, target),
+        };
+        let r = self.frame_late_locked(lock, s, target, late_before).map(|t| self.finished(t));
         self.after_request();
         r
     }
@@ -949,7 +992,11 @@ impl GopCache {
     /// folds them into the layer's placement for free, where turning a 4K frame on the CPU at
     /// every frame of playback is too slow (#3467).
     pub fn frame_late_unturned(&self, s: &dyn VideoSamples, target: i64, late_before: Option<i64>) -> crate::Result<(Arc<VideoFrame>, u8)> {
-        let r = self.frame_late_locked(s, target, late_before).map(|t| {
+        let (lock, target) = match self.moving_frame(s, target, late_before)? {
+            Moved::Small(f) => return Ok((f, self.rotation)),
+            Moved::Decode(lock, target) => (lock, target),
+        };
+        let r = self.frame_late_locked(lock, s, target, late_before).map(|t| {
             // shortcut: a clean aperture is still cut and turned on the CPU; rare outside camera files
             if !t.raw || self.crop.is_some() { (self.finished(t), 0) } else { (t.frame, self.rotation) }
         });
@@ -957,9 +1004,76 @@ impl GopCache {
         r
     }
 
+    /// VixL: the answer for a picture that follows the pointer ([`small`]): the small copy of the
+    /// frame presented at `target`; while that one would take decoding and the picture allows it
+    /// ([`filmcraft_media::cancel::Moving::near`]), the nearest there is, or to decode, the first of
+    /// its GOP; else the cache's lock, to decode it with. The lock is waited for a moment at a
+    /// time: another request may decode the frame meanwhile, or this one may no longer be wanted.
+    /// (A clean aperture is measured on the full frame, so such a source keeps no small ones.)
+    fn moving_frame(&self, s: &dyn VideoSamples, target: i64, late_before: Option<i64>) -> crate::Result<Moved<'_>> {
+        let hint = filmcraft_media::cancel::moving().filter(|_| self.crop.is_none() && !DecodingGuard::active(self as *const Self as usize));
+        let Some(moving) = hint else { return Ok(Moved::Decode(None, target)) };
+        let Some(i) = s.sample_at(target.max(0)).or_else(|| s.count().checked_sub(1)) else { return Ok(Moved::Decode(None, target)) };
+        let (want_pts, key) = (s.pts(i), decode_start(s, i));
+        let window = late_before.map_or(i64::MAX, |late| target.saturating_sub(late).max(0));
+        let range = want_pts.saturating_sub(window).min(s.pts(key)).min(want_pts)..=want_pts.saturating_add(window);
+        let small = &self.shared.small;
+        loop {
+            if let Some(f) = small.get(want_pts, moving.shrink, moving.near.is_some()) {
+                HITS.fetch_add(1, Ordering::Relaxed);
+                // the cache's own frames stay around the pointer too, for the sharp picture where it rests
+                if moving.near.is_some()
+                    && let Some(mut st) = try_state(&self.shared)
+                {
+                    st.pin = want_pts;
+                    st.last_used = Instant::now();
+                }
+                return Ok(Moved::Small(f));
+            }
+            let lock = try_state(&self.shared);
+            // here already, or a few pictures on
+            let soon = lock.as_ref().is_some_and(|st| {
+                st.cached(want_pts, true).is_some() || (run_continues(st.run_at(), key, i, want_pts, s.count()) && i.saturating_sub(st.next) <= SOON)
+            });
+            if !soon && let Some(near) = &moving.near {
+                if let Some((at, f)) = small.nearest(want_pts, range.clone(), moving.shrink) {
+                    NEAR.fetch_add(1, Ordering::Relaxed);
+                    NEAR_OFF.fetch_add(s.sample_at(at).map_or(0, |k| k.abs_diff(i)) as u64, Ordering::Relaxed);
+                    near.store(true, Ordering::Relaxed);
+                    return Ok(Moved::Small(f));
+                }
+                if lock.is_some() && key < i {
+                    near.store(true, Ordering::Relaxed);
+                    return Ok(Moved::Decode(lock, s.pts(key)));
+                }
+            }
+            if lock.is_some() || cfg!(target_arch = "wasm32") {
+                return Ok(Moved::Decode(lock, target));
+            }
+            if filmcraft_media::cancel::cancelled() {
+                return Err(CodecError::Cancelled);
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// VixL: keep a small copy of the decoded frame `t` while a picture follows the pointer
+    /// ([`small`]), made on another thread: the decoder goes on meanwhile.
+    fn keep_small(&self, t: &Taken) {
+        let Some(moving) = filmcraft_media::cancel::moving().filter(|_| self.crop.is_none()) else { return };
+        let (shared, pts, frame) = (self.shared.clone(), t.pts, t.frame.clone());
+        let keep = move || shared.small.keep(pts, &frame, moving.shrink, &shared.pool);
+        if cfg!(target_arch = "wasm32") {
+            keep();
+        } else {
+            rayon::spawn(keep);
+        }
+    }
+
     /// The cached or decoded frame for [`Self::frame_late`] and [`Self::frame_late_unturned`], raw
-    /// when it still waits for [`Self::finish`]. The cache's lock is released when this returns.
-    fn frame_late_locked(&self, s: &dyn VideoSamples, target: i64, late_before: Option<i64>) -> crate::Result<Taken> {
+    /// when it still waits for [`Self::finish`]. `lock` is the cache's, if the caller has it
+    /// already; it is released when this returns.
+    fn frame_late_locked(&self, lock: Option<MutexGuard<'_, State>>, s: &dyn VideoSamples, target: i64, late_before: Option<i64>) -> crate::Result<Taken> {
         let n = s.count();
         let i = s.sample_at(target.max(0)).or_else(|| (n > 0).then(|| n - 1)).ok_or_else(|| CodecError::Decode("empty track".into()))?;
         let want_pts = s.pts(i);
@@ -972,7 +1086,7 @@ impl GopCache {
         // after the guard on every return path: dropping a decoder can block (a hardware session
         // waits for its frames in flight) and must not hold this cache's lock.
         let mut released: Vec<Box<dyn VideoDecoder>> = Vec::new();
-        let mut st = self.shared.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut st = lock.unwrap_or_else(|| self.shared.state.lock().unwrap_or_else(PoisonError::into_inner));
         let _decoding = DecodingGuard::enter(me);
         st.last_used = Instant::now();
         st.pin = want_pts;
@@ -1223,5 +1337,6 @@ impl GopCache {
     }
 }
 
+mod small;
 #[cfg(test)]
 mod tests;

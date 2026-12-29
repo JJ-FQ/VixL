@@ -98,6 +98,42 @@ fn a_dragged_edge_shows_its_lengths_and_the_picture_there() {
     assert!(d.label("timeline.dragLength").is_none() && d.label("program.trimPreview").is_none());
 }
 
+/// While the edge moves its pictures are reduced ones; where it rests the monitor's own follows.
+#[test]
+fn an_edge_at_rest_shows_the_monitors_own_picture() {
+    let (mut d, c) = Driver::fixture();
+    d.shows_the_playhead();
+    let own = d.app().program_picture().unwrap();
+    d.pull_out_edge(c, 60.0);
+    let trim = d.app().tl.trim.clone().expect("a preview");
+    let frame = d.app().session.sequence_rate().frame_at(trim.time);
+    let until = Instant::now() + Duration::from_secs(60);
+    loop {
+        d.shows(frame, trim.revision);
+        let shown = d.app().program_picture().unwrap();
+        if (shown.size, shown.draft) == (own.size, own.draft) {
+            break;
+        }
+        assert!(Instant::now() < until, "still {shown:?}, not at {}", own.size);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// A position the edge comes back to has its picture still.
+#[test]
+fn an_edge_that_comes_back_finds_its_picture() {
+    let (mut d, c) = Driver::fixture();
+    let end = d.pull_out_edge(c, 60.0);
+    let revision = |d: &mut Driver| d.app().tl.trim.as_ref().map(|s| s.revision).expect("a preview");
+    let first = revision(&mut d);
+    d.send(egui::Event::PointerMoved(end - egui::vec2(40.0, 0.0)));
+    d.frames(2);
+    assert_ne!(revision(&mut d), first);
+    d.send(egui::Event::PointerMoved(end));
+    d.frames(2);
+    assert_eq!(revision(&mut d), first);
+}
+
 #[test]
 fn the_picture_stays_at_the_playhead_when_turned_off() {
     let (mut d, c) = Driver::fixture();

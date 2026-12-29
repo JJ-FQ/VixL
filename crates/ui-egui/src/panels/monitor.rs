@@ -88,6 +88,9 @@ fn draw_picture(app: &mut FilmcraftApp, ui: &mut egui::Ui, which: Which, mv: &cr
     // Draft decoding (opt-in): only while playing at 1/2 resolution or lower.
     let draft = crate::frames::draft_playback(playing, scale, app.session.prefs.playback.draft_decode);
     let key = FrameKey { target, frame, size: size_key, revision: rev, draft };
+    // VixL: while the edge moves, a reduced picture that is there in time
+    let follow = trim.as_ref().filter(|s| s.moving() && !app.frames.is_ready(&key));
+    let key = follow.map_or(key, |s| follow_edge(app, key, rate, scale, s));
     let project = trim.as_ref().map_or_else(|| app.session.project.clone(), |s| s.project.clone());
     let speed = if which == Which::Program { app.playback.speed } else { app.source_playback.clock.speed };
     // while playing, which way: frames on the other side of the playhead are not due yet
@@ -98,7 +101,9 @@ fn draw_picture(app: &mut FilmcraftApp, ui: &mut egui::Ui, which: Which, mv: &cr
         if preroll {
             app.playback.preroll_ready = app.frames.preroll_ready(key, app.playback.speed, rate.frame_at(duration) - 1);
         }
-    } else {
+    } else if follow.is_none() {
+        // an edge that rests: its own picture has the decoders to itself
+        rest(app, trim.is_some());
         app.frames.request(key, rate.tick_of(frame), scale, &project, 0);
     }
     let asked = asked_before(app, prefix, key, playing);
@@ -135,7 +140,7 @@ fn draw_picture(app: &mut FilmcraftApp, ui: &mut egui::Ui, which: Which, mv: &cr
     if which == Which::Program {
         app.program_shown = on_screen;
     }
-    if !playing && !exact {
+    if !playing && (!exact || follow.is_some()) {
         app.monitor_inexact = true;
     }
     if playing {
@@ -188,13 +193,7 @@ fn draw_picture(app: &mut FilmcraftApp, ui: &mut egui::Ui, which: Which, mv: &cr
         monitor_view::compare_bar(app, ui, bar, rate, drop_frame, time_display);
     }
     if mv.safe_margins {
-        for (f, c) in [(0.9, Color32::from_white_alpha(120)), (0.8, Color32::from_white_alpha(90))] {
-            let r = Rect::from_center_size(pic.center(), pic.size() * f);
-            ui.painter().rect_stroke(r, 0.0, Stroke::new(1.0, c), StrokeKind::Middle);
-        }
-        let c = pic.center();
-        ui.painter().line_segment([c - vec2(8.0, 0.0), c + vec2(8.0, 0.0)], Stroke::new(1.0, Color32::from_white_alpha(120)));
-        ui.painter().line_segment([c - vec2(0.0, 8.0), c + vec2(0.0, 8.0)], Stroke::new(1.0, Color32::from_white_alpha(120)));
+        safe_margins(ui, pic);
     }
     if display != DisplayMode::Composite && !compare {
         let label = match display {
@@ -209,6 +208,38 @@ fn draw_picture(app: &mut FilmcraftApp, ui: &mut egui::Ui, which: Which, mv: &cr
         };
         ui.painter().text(pos2(video_area.max.x - 8.0, video_area.min.y + 6.0), Align2::RIGHT_TOP, label, Tokens::ui(10.0), t.text_dim);
     }
+}
+
+/// The title- and action-safe frames and the centre cross over the picture at `pic`.
+fn safe_margins(ui: &egui::Ui, pic: Rect) {
+    for (f, c) in [(0.9, Color32::from_white_alpha(120)), (0.8, Color32::from_white_alpha(90))] {
+        let r = Rect::from_center_size(pic.center(), pic.size() * f);
+        ui.painter().rect_stroke(r, 0.0, Stroke::new(1.0, c), StrokeKind::Middle);
+    }
+    let c = pic.center();
+    ui.painter().line_segment([c - vec2(8.0, 0.0), c + vec2(8.0, 0.0)], Stroke::new(1.0, Color32::from_white_alpha(120)));
+    ui.painter().line_segment([c - vec2(0.0, 8.0), c + vec2(0.0, 8.0)], Stroke::new(1.0, Color32::from_white_alpha(120)));
+}
+
+/// VixL: a dragged edge that rests asks for no more reduced pictures.
+fn rest(app: &FilmcraftApp, dragged: bool) {
+    if dragged {
+        app.frames.stop_following();
+    }
+}
+
+/// VixL: ask for the picture at a moving edge `s` instead of the monitor's own (`key`, at `scale`):
+/// a draft at a reduced size, and the source frames of one where the edge is heading. Returns the
+/// frame asked for.
+fn follow_edge(app: &FilmcraftApp, key: FrameKey, rate: filmcraft_time::FrameRate, scale: f32, s: &crate::panels::trim_drag::Shown) -> FrameKey {
+    let scale = scale.min(crate::frames::MOVING_SCALE);
+    let key = FrameKey { size: (scale * 1000.0) as u32, draft: true, ..key };
+    app.frames.request_following(key, rate.tick_of(key.frame), scale, &s.project);
+    if let Some(to) = &s.ahead {
+        let ahead = FrameKey { frame: rate.frame_at(to.time), revision: to.revision, ..key };
+        app.frames.request_ahead(ahead, rate.tick_of(ahead.frame), scale, &to.project);
+    }
+    key
 }
 
 /// What is worked with on the Program monitor's picture: the armed eyedropper, or the handles of

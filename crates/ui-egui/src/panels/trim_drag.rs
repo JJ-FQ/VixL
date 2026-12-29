@@ -5,19 +5,25 @@
 //!
 //! The picture is a frame of the project with the edit made ([`filmcraft_engine::trim_preview`]),
 //! worked out once per position of the edge ([`follow`], kept in `TlState::trim`) under a revision
-//! of its own, and asked for like the frame under a scrubbed playhead: the newest position replaces
-//! the ones the pointer has left, and the last one ready stands in until it is. The project itself
-//! is not touched before the release.
+//! of its own, and asked for as it moves ([`crate::frames::FrameServer::request_following`]): the
+//! newest position replaces the ones the pointer has left, and the last one ready stands in until
+//! it is. While the edge moves its pictures are made at a reduced size, and the one it is heading
+//! for is asked for ahead; where it rests the monitor's own follows. A position it comes back to in
+//! the same drag has its picture still ([`Visited`]). The project itself is not touched before the
+//! release.
 //!
 //! Automation ids: `timeline.dragLength`, `program.trimPreview`.
 
+use std::collections::HashMap;
 use std::sync::Arc;
+
+use web_time::{Duration, Instant};
 
 use egui::{Align2, Color32, Painter, Pos2, Rect, Stroke, StrokeKind, pos2, vec2};
 use filmcraft_edit::Edge;
 use filmcraft_engine::trim_preview::{self, EdgeDrag};
 use filmcraft_project::{Project, Sequence};
-use filmcraft_time::{Tick, format_time};
+use filmcraft_time::{FrameRate, Tick, format_time};
 
 use crate::FilmcraftApp;
 use crate::panels::timeline::Drag;
@@ -33,6 +39,62 @@ pub struct Shown {
     pub revision: u64,
     pub time: Tick,
     pub edge: Edge,
+    /// When the edge got here.
+    since: Instant,
+    /// Where it is heading, if it moves on as it does.
+    pub ahead: Option<Ahead>,
+}
+
+/// A position the edge will be at soon.
+#[derive(Clone, Debug)]
+pub struct Ahead {
+    pub project: Arc<Project>,
+    pub revision: u64,
+    pub time: Tick,
+}
+
+/// An edge that has not moved for this long rests: its picture is made as the paused monitor's.
+const REST: Duration = Duration::from_millis(150);
+
+/// How far ahead of a moving edge a picture is asked for, in seconds at the speed it moves: longer
+/// than decoding a group of pictures takes.
+const AHEAD_S: f64 = 0.5;
+
+/// The least and the most of that, in frames.
+const AHEAD_FRAMES: (f64, f64) = (15.0, 120.0);
+
+/// How long after a drag its decoded frames are kept for the next one.
+const KEEP: Duration = Duration::from_secs(10);
+
+impl Shown {
+    /// Whether the edge is on the move.
+    pub fn moving(&self) -> bool {
+        self.since.elapsed() < REST
+    }
+}
+
+/// Most positions of one drag remembered ([`Visited`]).
+const MAX_VISITED: usize = 4096;
+
+/// The revisions the positions of one drag were worked out under.
+#[derive(Clone, Debug, Default)]
+pub struct Visited {
+    /// The drag, and the project revision it changes.
+    of: Option<(EdgeDrag, u64)>,
+    revisions: HashMap<Tick, u64>,
+    /// When the last drag ended, while frames are kept for the next.
+    ended: Option<Instant>,
+}
+
+impl Visited {
+    /// The revision for `drag` at `delta` of a project at `revision`: the one it had before, or a
+    /// new one no project has.
+    fn revision(&mut self, drag: EdgeDrag, delta: Tick, revision: u64) -> u64 {
+        if self.of != Some((drag, revision)) || self.revisions.len() >= MAX_VISITED {
+            *self = Self { of: Some((drag, revision)), ..Self::default() };
+        }
+        *self.revisions.entry(delta).or_insert_with(|| filmcraft_engine::next_stamp(revision))
+    }
 }
 
 /// The drag of a clip's edge that `d` is, and how far it has got. (A remix only changes sound.)
@@ -49,19 +111,54 @@ fn edge_drag(d: &Drag) -> Option<(EdgeDrag, Tick, Edge)> {
 pub fn follow(app: &mut FilmcraftApp, ctx: &egui::Context) {
     let drag = app.tl.drag.as_ref().and_then(edge_drag).filter(|_| app.ui.program.composite_trim && !app.playback.playing);
     let Some((drag, delta, edge)) = drag else {
-        app.tl.trim = None;
+        ended(app, ctx);
         return;
     };
+    app.tl.trim_visited.ended = None;
     let of = (drag, delta, app.session.revision);
     if app.tl.trim.as_ref().is_some_and(|s| s.of == of) {
         return;
     }
     // an edge that cannot move there keeps the last picture; the release says why
     if let Ok(p) = trim_preview::preview(&app.session, drag, delta) {
-        let revision = filmcraft_engine::next_stamp(app.session.revision);
-        app.tl.trim = Some(Shown { of, project: p.project, revision, time: p.time, edge });
+        let revision = app.tl.trim_visited.revision(drag, delta, app.session.revision);
+        let since = Instant::now();
+        let ahead = app.tl.trim.as_ref().filter(|s| s.of.0 == drag).and_then(|s| heading(s, delta, since, app.session.sequence_rate())).and_then(|to| {
+            let p = trim_preview::preview(&app.session, drag, to).ok()?;
+            let revision = app.tl.trim_visited.revision(drag, to, app.session.revision);
+            Some(Ahead { project: p.project, revision, time: p.time })
+        });
+        app.tl.trim = Some(Shown { of, project: p.project, revision, time: p.time, edge, since, ahead });
         // the Program monitor may have been drawn already
         ctx.request_repaint();
+        // the sharp picture, if the edge rests here
+        ctx.request_repaint_after(REST);
+    }
+}
+
+/// How far the drag will have got [`AHEAD_S`] from `now`, if the edge moves on as it did from `s`
+/// to `delta`. None when it rested before.
+fn heading(s: &Shown, delta: Tick, now: Instant, rate: FrameRate) -> Option<Tick> {
+    let took = now.saturating_duration_since(s.since).max(Duration::from_millis(4));
+    if took > REST {
+        return None;
+    }
+    let frame = rate.frame_duration().0.max(1) as f64;
+    let moved = (delta - s.of.1).0 as f64 / frame;
+    let frames = (moved.abs() / took.as_secs_f64() * AHEAD_S).clamp(AHEAD_FRAMES.0, AHEAD_FRAMES.1);
+    Some(delta + rate.tick_of(frames.copysign(moved) as i64))
+}
+
+/// No edge is dragged: drop the last drag's picture and the jobs for it, and after a while the
+/// frames decoded for it.
+fn ended(app: &mut FilmcraftApp, ctx: &egui::Context) {
+    if app.tl.trim.take().is_some() {
+        app.frames.stop_following();
+        app.tl.trim_visited.ended = Some(Instant::now());
+        ctx.request_repaint_after(KEEP);
+    } else if app.tl.trim_visited.ended.is_some_and(|at| at.elapsed() >= KEEP) {
+        app.tl.trim_visited = Visited::default();
+        filmcraft_codecs::release_small();
     }
 }
 

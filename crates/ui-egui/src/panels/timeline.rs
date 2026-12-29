@@ -94,6 +94,7 @@ pub struct TlState {
     pub drag: Option<Drag>,
     /// VixL: what the Program monitor shows during a drag of a clip's edge.
     pub trim: Option<super::trim_drag::Shown>,
+    pub trim_visited: super::trim_drag::Visited,
     /// What the primary button went down on in the Timeline (#259); see [`Pressed`].
     pub pressed: Option<Pressed>,
     /// A drag or press aborted with Escape; ignores release until the button comes up (#580).

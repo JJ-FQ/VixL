@@ -17,8 +17,15 @@
 //! [`with_background`] marks work nobody waits on interactively (thumbnails of the Project panel,
 //! the Media Browser and the timeline): sources should not keep expensive state, such as a
 //! frame-threaded 4K decoder, for it once it is done.
+//!
+//! VixL: [`with_moving`] marks a picture that follows the pointer (a clip's edge being dragged),
+//! asked for at a new place, in either direction, on every refresh: a source may answer with a
+//! smaller frame, or at once with one nearby, and should keep what it decodes on the way for the
+//! places around it.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use craft_media_source::cancel as shared;
 use filmcraft_time::Tick;
@@ -29,6 +36,35 @@ thread_local! {
     static CATCH_UP: Cell<Option<Tick>> = const { Cell::new(None) };
     static DRAFT: Cell<bool> = const { Cell::new(false) };
     static BACKGROUND: Cell<bool> = const { Cell::new(false) };
+    static MOVING: RefCell<Option<Moving>> = const { RefCell::new(None) };
+}
+
+/// VixL: what a picture that follows the pointer asks of a source ([`with_moving`]).
+#[derive(Clone, Debug)]
+pub struct Moving {
+    /// A frame this many times smaller in each direction will do (a power of two).
+    pub shrink: usize,
+    /// The picture is shown for a moment only: rather than decoding for it, a source answers with
+    /// a frame near the wanted one that it has, and says so here. None: the wanted frame itself, to
+    /// have it ready.
+    pub near: Option<Arc<AtomicBool>>,
+}
+
+/// VixL: run `f` with the hint `moving` (restoring the previous one after, however `f` ends).
+pub fn with_moving<R>(moving: Option<Moving>, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<Moving>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            MOVING.with(|c| c.replace(self.0.take()));
+        }
+    }
+    let _restore = Restore(MOVING.with(|c| c.replace(moving)));
+    f()
+}
+
+/// VixL: the hint of the work running on this thread (None: its picture stands still).
+pub fn moving() -> Option<Moving> {
+    MOVING.with(|c| c.borrow().clone())
 }
 
 /// Run `f` as background work when `on` (restoring the previous hint after): a thumbnail, not a
@@ -84,19 +120,21 @@ pub fn catch_up() -> Option<Tick> {
 }
 
 /// The hints of the work running on this thread ([`with_cancel`], [`with_catch_up`],
-/// [`with_draft`], [`with_background`]), to carry them to another thread doing part of that work.
+/// [`with_draft`], [`with_background`], [`with_moving`]), to carry them to another thread doing
+/// part of that work.
 #[derive(Clone, Default)]
 pub struct Context {
     cancel: shared::Context,
     catch_up: Option<Tick>,
     draft: bool,
     background: bool,
+    moving: Option<Moving>,
 }
 
 impl Context {
     /// This thread's hints.
     pub fn current() -> Self {
-        Context { cancel: shared::Context::current(), catch_up: catch_up(), draft: draft(), background: background() }
+        Context { cancel: shared::Context::current(), catch_up: catch_up(), draft: draft(), background: background(), moving: moving() }
     }
 
     /// Run `f` with these hints, restoring this thread's however `f` ends (a pool thread must
@@ -119,28 +157,31 @@ impl Context {
             draft: DRAFT.with(|c| c.replace(self.draft)),
             background: BACKGROUND.with(|c| c.replace(self.background)),
         };
-        self.cancel.run(f)
+        let Self { cancel, moving, .. } = self;
+        with_moving(moving, || cancel.run(f))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::Ordering;
 
     #[test]
     fn context_carries_the_hints_to_another_thread_and_restores_its_own() {
         let flag = Arc::new(AtomicBool::new(true));
-        let ctx = with_cancel(&flag, || with_draft(true, || with_background(true, || with_catch_up(Some(Tick(5)), Context::current))));
+        let hint = Some(Moving { shrink: 2, near: None });
+        let ctx =
+            with_cancel(&flag, || with_draft(true, || with_background(true, || with_moving(hint.clone(), || with_catch_up(Some(Tick(5)), Context::current)))));
+        assert!(moving().is_none());
         std::thread::scope(|s| {
             s.spawn(|| {
-                let seen = with_draft(false, || ctx.clone().run(|| (cancelled(), draft(), background(), catch_up())));
-                assert_eq!(seen, (true, true, true, Some(Tick(5))));
+                let seen = with_draft(false, || ctx.clone().run(|| (cancelled(), draft(), background(), catch_up(), moving().map(|m| m.shrink))));
+                assert_eq!(seen, (true, true, true, Some(Tick(5)), Some(2)));
                 // a panic inside leaves this thread's own hints in place
                 let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ctx.clone().run(|| panic!("job"))));
                 assert!(r.is_err());
-                assert_eq!((cancelled(), draft(), background(), catch_up()), (false, false, false, None));
+                assert_eq!((cancelled(), draft(), background(), catch_up(), moving().is_some()), (false, false, false, None, false));
             });
         });
     }

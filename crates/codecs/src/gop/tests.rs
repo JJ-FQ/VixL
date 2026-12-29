@@ -14,6 +14,7 @@ fn open_gop_sync_walks_a_long_chain_of_leading_pictures_without_recursing() {
 use super::*;
 use crate::video::DecodedFrame;
 use std::collections::VecDeque;
+use std::sync::atomic::AtomicBool;
 
 /// `n` samples, a sync sample every `gop`, pts = 1000 · index (no reordering).
 struct Samples {
@@ -898,6 +899,66 @@ fn rotation_waits_for_the_frames_requests_take() {
     let plain = GopCache::new(None);
     assert_eq!(index_of(&plain.frame(&s, 5_000).expect("frame")), 5);
     assert!(raw(&plain).is_empty());
+}
+
+/// Frame `i`, asked for as a picture that follows the pointer asks for it: shown at once, or (`near`
+/// None) fetched for later.
+fn moving(c: &GopCache, s: &Samples, i: usize, near: Option<Arc<AtomicBool>>) -> crate::Result<Arc<VideoFrame>> {
+    let hint = filmcraft_media::cancel::Moving { shrink: 2, near };
+    // frames up to ten away will do
+    let t = i as i64 * 1000;
+    filmcraft_media::cancel::with_moving(Some(hint), || c.frame_late(s, t, Some(t - 10_000)))
+}
+
+/// Frame `i` as shown at once, and whether it is only one nearby.
+fn shown(c: &GopCache, s: &Samples, i: usize) -> (usize, bool) {
+    let near = Arc::new(AtomicBool::new(false));
+    let f = moving(c, s, i, Some(near.clone())).expect("frame");
+    (index_of(&f), near.load(Ordering::Relaxed))
+}
+
+/// Wait for the copy of frame `i`, made on another thread.
+fn wait_kept(c: &GopCache, i: i64) {
+    let t0 = std::time::Instant::now();
+    while c.shared.small.get(i * 1000, 2, false).is_none() {
+        assert!(t0.elapsed() < Duration::from_secs(60), "frame {i} was not kept");
+        std::thread::yield_now();
+    }
+}
+
+/// VixL: a clip's edge dragged over a long GOP. While a request decodes the GOP it holds the
+/// cache's lock for as long as that takes: every newer picture waited behind it, and the monitor
+/// stood still.
+#[test]
+fn a_moving_picture_never_waits_for_the_decoder() {
+    let s = samples(300, 250, 0, false);
+    let c = GopCache::new(None);
+    assert_eq!(index_of(&moving(&c, &s, 20, None).expect("frame")), 20);
+    // (of the frames further back only those others need are decoded)
+    (10..=20).for_each(|i| wait_kept(&c, i));
+    let decoding = c.shared.state.lock().unwrap();
+    assert_eq!(shown(&c, &s, 11), (11, false), "a frame on the way was kept");
+    assert_eq!(shown(&c, &s, 60), (20, true), "the nearest one of the GOP stands in");
+    // nor does one the pointer has left
+    let left = Arc::new(AtomicBool::new(true));
+    let r = filmcraft_media::cancel::with_cancel(&left, || moving(&c, &s, 60, None));
+    assert!(matches!(r, Err(CodecError::Cancelled)));
+    drop(decoding);
+}
+
+/// VixL: where nothing nearby is decoded yet, the first picture of the GOP shows, not a still one
+/// until all of it has been decoded.
+#[test]
+fn a_moving_picture_starts_with_the_first_of_its_gop() {
+    let s = samples(300, 100, 0, false);
+    let c = GopCache::new(None);
+    assert_eq!(shown(&c, &s, 280), (200, true));
+    assert!(s.decodes.load(Ordering::Relaxed) < 5);
+    // fetched meanwhile, the right one is there
+    assert_eq!(index_of(&moving(&c, &s, 280, None).expect("frame")), 280);
+    assert_eq!(shown(&c, &s, 280), (280, false));
+    // the frame a running decoder outputs next is worth its sample
+    assert_eq!(shown(&c, &s, 281), (281, false));
 }
 
 /// Samples whose pictures are `w`×`h`: the index in the first pixel, 255 everywhere else.
