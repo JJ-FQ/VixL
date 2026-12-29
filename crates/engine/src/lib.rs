@@ -29,6 +29,7 @@ pub mod graphic_templates;
 pub mod graphics;
 pub mod interchange;
 pub mod keyboard;
+pub mod keyframe_clipboard;
 mod keyframe_move;
 pub mod keyframe_presets;
 mod marker_edit;
@@ -483,6 +484,10 @@ pub struct EditorState {
     /// Paste pastes the last thing copied.
     #[serde(skip)]
     pub effect_clipboard: Option<effect_clipboard::CopiedEffects>,
+    /// VixL: keyframes copied in Effect Controls (`effects.copyKeyframes`), for
+    /// `effects.pasteKeyframes` (and Paste). Like the effects', emptied by any other copy.
+    #[serde(skip)]
+    pub keyframe_clipboard: Option<keyframe_clipboard::CopiedKeyframes>,
     /// Multi-Camera Audio Follows Video: switching a multi-camera clip's angle switches its linked
     /// audio clips too.
     #[serde(default)]

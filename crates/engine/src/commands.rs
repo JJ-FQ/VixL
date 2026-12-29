@@ -201,7 +201,7 @@ pub(crate) fn has_project_selection(s: &Session) -> std::result::Result<(), Stri
 }
 fn has_clipboard(s: &Session) -> std::result::Result<(), String> {
     has_seq(s)?;
-    if s.state.clipboard.is_empty() && s.state.caption_clipboard.is_empty() && s.state.effect_clipboard.is_none() {
+    if s.state.clipboard.is_empty() && s.state.caption_clipboard.is_empty() && s.state.effect_clipboard.is_none() && s.state.keyframe_clipboard.is_none() {
         Err("clipboard is empty".into())
     } else {
         Ok(())
@@ -4389,6 +4389,7 @@ fn build() -> Vec<CommandSpec> {
     v.extend(crate::keyframe_presets::commands());
     v.extend(crate::graphic_groups::commands());
     v.extend(crate::effect_clipboard::commands());
+    v.extend(crate::keyframe_clipboard::commands());
     v.extend(crate::clip_transfer::commands());
     v.extend(crate::presets::commands());
     v.extend(crate::export_tools::commands());
@@ -4721,6 +4722,7 @@ fn set_clipboard(st: &mut crate::EditorState, (clips, markers): Clipboard) {
     st.clipboard_transitions.clear();
     st.caption_clipboard.clear();
     st.effect_clipboard = None;
+    st.keyframe_clipboard = None;
 }
 
 /// Put a Lift or Extract cut on the clipboard; returns how many clips it holds (0 leaves the
@@ -4769,7 +4771,10 @@ pub(crate) fn paste_clipboard(s: &mut Session, insert: bool) -> Result<Value> {
 /// overwriting). Caption clipboards go to the caption track. Pasted clips get fresh ids, links
 /// and groups of their own, are selected, and the playhead moves to their end.
 fn paste(s: &mut Session, insert: bool) -> Result<Value> {
-    // VixL: effects copied in Effect Controls go onto the selected clips
+    // VixL: keyframes and effects copied in Effect Controls go onto the selected clips
+    if s.state.keyframe_clipboard.is_some() {
+        return crate::keyframe_clipboard::paste(s, &json!({}));
+    }
     if s.state.effect_clipboard.is_some() {
         return crate::effect_clipboard::paste(s, &json!({}));
     }

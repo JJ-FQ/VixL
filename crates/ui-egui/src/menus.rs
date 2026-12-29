@@ -250,6 +250,27 @@ fn export_preview_command<'a>(app: &FilmcraftApp, id: &'a str, params: &Value) -
     }
 }
 
+/// VixL: Copy, Cut and Paste where the panel that has the focus copies something of its own: the
+/// layers and groups of the Essential Graphics layer list, and in Effect Controls the selected
+/// keyframes, or else the selected effects. None when they are about the clip.
+fn panel_clipboard(app: &mut FilmcraftApp, ctx: &egui::Context, id: &str, params: &Value) -> Option<Result<Value, String>> {
+    let copied = |app: &mut FilmcraftApp, r: &Result<Value, String>, what: &str| {
+        if r.is_ok() && matches!(id, "edit.copy" | "edit.cut") {
+            crate::clip_share::copied_other(app, ctx, what.into());
+        }
+    };
+    if let Some(r) = crate::panels::graphics::layer_clipboard(app, ctx, id, params) {
+        copied(app, &r, tl!("Graphic layers"));
+        return Some(r);
+    }
+    if let Some(r) = crate::panels::effect_controls::clipboard::command(app, ctx, id, params) {
+        return Some(r);
+    }
+    let r = crate::panels::effect_controls::effect_clipboard(app, ctx, id, params)?;
+    copied(app, &r, tl!("Effects"));
+    Some(r)
+}
+
 /// Execute a UI or engine command by id.
 pub fn invoke_command(app: &mut FilmcraftApp, ctx: &egui::Context, id: &str, mut params: Value) -> Result<Value, String> {
     app.ui.script.sync_project(&app.session.project_instance);
@@ -269,13 +290,7 @@ pub fn invoke_command(app: &mut FilmcraftApp, ctx: &egui::Context, id: &str, mut
     if id == "edit.selectAll" && (crate::panels::graphics::select_all_edited_text(app) || crate::panels::effect_controls::select_all_keyframes(app)) {
         return Ok(Value::Null);
     }
-    // VixL: Copy, Cut and Paste in the Essential Graphics layer list copy its layers and groups,
-    // not the graphic clip
-    if let Some(r) = crate::panels::graphics::layer_clipboard(app, ctx, id, &params) {
-        return r;
-    }
-    // VixL: and in Effect Controls they copy, cut and paste the selected effects, not the clip
-    if let Some(r) = crate::panels::effect_controls::effect_clipboard(app, ctx, id, &params) {
+    if let Some(r) = panel_clipboard(app, ctx, id, &params) {
         return r;
     }
     // Insert / Overwrite of a first clip that doesn't match the empty sequence: the Clip Mismatch
@@ -829,6 +844,7 @@ pub fn invoke_command(app: &mut FilmcraftApp, ctx: &egui::Context, id: &str, mut
     }
     // VixL: the next open project takes the window of one closed
     crate::projects::after_command(app, id, &r);
+    crate::panels::effect_controls::clipboard::after_command(app, id, &r);
     if r.is_ok() {
         let path = save_path.or_else(|| app.session.path.clone());
         if let Some(path) = path {
@@ -991,7 +1007,7 @@ fn text_command(id: &str, mac: bool) -> Option<TextCommand> {
 
 /// Snapshot OS files/image present at Copy/Cut. Many platforms keep a previous file list after
 /// `copy_text`, so Paste would otherwise import those files instead of the clips (#697).
-fn remember_stale_clipboard_media(app: &mut FilmcraftApp) {
+pub(crate) fn remember_stale_clipboard_media(app: &mut FilmcraftApp) {
     app.stale_clipboard_media = app.hooks.clipboard_media.as_mut().and_then(|f| f()).as_ref().map(clipboard_media_key);
 }
 

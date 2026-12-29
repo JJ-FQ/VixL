@@ -47,6 +47,15 @@ pub(crate) fn copied(app: &mut FilmcraftApp, ctx: &egui::Context) {
     app.clip_bundle = Some(bundle);
 }
 
+/// After keyframes, effects or a graphic's layers were copied: they are what Paste pastes now, not
+/// clips or media copied before. `text` goes on the system clipboard, for the same reason as the
+/// clips' text: with nothing it can read there, a window gets no Ctrl+V at all.
+pub(crate) fn copied_other(app: &mut FilmcraftApp, ctx: &egui::Context, text: String) {
+    crate::menus::remember_stale_clipboard_media(app);
+    ctx.copy_text(text);
+    app.clip_bundle = None;
+}
+
 /// Write `bytes` to `path` whole: another window reading it sees the old copy or the new one.
 fn write_whole(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     let tmp = path.with_extension(format!("{}.tmp", std::process::id()));

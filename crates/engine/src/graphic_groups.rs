@@ -333,6 +333,7 @@ fn copy_entries(s: &mut Session, p: &Value) -> Result<Value> {
     let effects = clip_effects(s, clip)?;
     let entries = copied_entries(s, p, clip, &effects, CMD)?;
     s.state.graphic_clipboard = entries.iter().map(|i| effects[*i].clone()).collect();
+    s.state.keyframe_clipboard = None;
     Ok(json!({"copied": entries.len()}))
 }
 
@@ -342,6 +343,7 @@ fn cut_entries(s: &mut Session, p: &Value) -> Result<Value> {
     let effects = clip_effects(s, clip)?;
     let entries = copied_entries(s, p, clip, &effects, CMD)?;
     s.state.graphic_clipboard = entries.iter().map(|i| effects[*i].clone()).collect();
+    s.state.keyframe_clipboard = None;
     remove_entries(s, clip, &entries, "Cut Layers")?;
     Ok(json!({"copied": entries.len()}))
 }

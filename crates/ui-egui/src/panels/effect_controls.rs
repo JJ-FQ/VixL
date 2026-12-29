@@ -15,6 +15,8 @@ use crate::widgets::HotNumberOptions;
 
 #[path = "effect_controls_anchors.rs"]
 mod anchors;
+#[path = "effect_controls_clipboard.rs"]
+pub(crate) mod clipboard;
 #[path = "effect_controls_selection.rs"]
 mod selection;
 pub(crate) use selection::Interaction;
@@ -471,6 +473,8 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
                     }
                 } else if resp.clicked() && !fxresp.clicked() && !rresp.clicked() {
                     actions.push(("effects.select".into(), select_params(bui.input(|i| i.modifiers), clip, idx, &picked, &rows)));
+                    // VixL: what was clicked last is what Copy, Cut and Clear are for
+                    app.ui.keyframe_selection.clear();
                 }
                 let mut save_preset = false;
                 let fx_id = e.effect.clone();
@@ -480,6 +484,14 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
                     if sp.clicked() {
                         save_preset = true;
                         ui.close();
+                    }
+                    if app.session.state.keyframe_clipboard.is_some() {
+                        let r = ui.add_enabled(clipboard::fits(app, clip, idx), egui::Button::new(tl!("Paste Keyframes")));
+                        app.auto.add(&format!("effectControls.effect.{fx_id}.pasteKeyframes"), r.rect, "Paste Keyframes");
+                        if r.clicked() {
+                            actions.push((clipboard::PASTE.into(), json!({"to": (clip.0, idx)})));
+                            ui.close();
+                        }
                     }
                     if !def.intrinsic && ui.button(tl!("Clear")).clicked() {
                         actions.push(("effects.remove".into(), json!({"clip": clip.0, "index": idx})));
@@ -899,14 +911,18 @@ fn view_zoom_bar(app: &mut FilmcraftApp, ui: &mut egui::Ui, bar: Rect, clip: u64
 /// VixL: a right-click anywhere in Effect Controls that nothing else answers (a keyframe, an
 /// effect's header, another menu) opens the keyframe menu for the selected keyframes, as if the
 /// first of them had been right-clicked. Its interpolation rows are checked only when every
-/// selected keyframe shares one.
+/// selected keyframe shares one. With none selected and some copied, it is a menu to paste them.
 fn selection_menu(app: &mut FilmcraftApp, ui: &egui::Ui, bg: &egui::Response, rect: Rect, keys: &Interaction, actions: &mut Vec<(String, Value)>) {
-    let Some(first) = app.ui.keyframe_selection.first().cloned() else { return };
+    let first = app.ui.keyframe_selection.first().cloned();
+    if first.is_none() && app.session.state.keyframe_clipboard.is_none() {
+        return;
+    }
     let here = ui.input(|i| i.pointer.button_clicked(egui::PointerButton::Secondary) && i.pointer.interact_pos().is_some_and(|p| rect.contains(p)));
     let open = here && !egui::Popup::is_any_open(ui.ctx());
     let current = keys.shared_interpolation(&app.ui.keyframe_selection);
-    egui::Popup::context_menu(bg).open_memory(open.then_some(egui::SetOpenCommand::Bool(true))).show(|ui| {
-        keyframe_menu(app, ui, first, current, true, actions);
+    egui::Popup::context_menu(bg).open_memory(open.then_some(egui::SetOpenCommand::Bool(true))).show(|ui| match first {
+        Some(first) => keyframe_menu(app, ui, first, current, true, actions),
+        None => clipboard::menu_rows(app, ui, &[], None, actions),
     });
 }
 
@@ -1171,7 +1187,14 @@ pub(crate) fn param_row(
     let (r, row) = ui.allocate_exact_size(vec2(body.width(), ROW_H), if mask.is_none() { Sense::click() } else { Sense::hover() });
     row_line(ui, r, &lane.rect, &t);
     // clicking one of an effect's properties selects the effect, as clicking its header does
+    // (VixL: and it is what Copy, Cut and Clear are for then, not the keyframes selected before)
     if row.clicked() {
+        actions.push(("effects.select".into(), json!({"clip": clip.0, "effect": idx})));
+        app.ui.keyframe_selection.clear();
+    }
+    // VixL: a right-click there with keyframes copied: Paste in the menu it opens (`selection_menu`)
+    // is for this effect
+    if row.secondary_clicked() && app.session.state.keyframe_clipboard.is_some() {
         actions.push(("effects.select".into(), json!({"clip": clip.0, "effect": idx})));
     }
     let mut x = r.min.x + 26.0;
@@ -1501,9 +1524,8 @@ fn param_value_widget(
 }
 
 /// Shared by the lane diamonds and graph points: commands use media time and preserve the mask.
-/// The rows and their order are Premiere's (Cut, Copy and Paste have no keyframe command yet, and
-/// Select All waits for Clear to act on the whole selection); `current` is the keyframe's
-/// interpolation, the checked row.
+/// The rows and their order are Premiere's (Select All waits for Clear to act on the whole
+/// selection); `current` is the keyframe's interpolation, the checked row.
 fn keyframe_menu(
     app: &mut FilmcraftApp,
     ui: &mut egui::Ui,
@@ -1520,6 +1542,11 @@ fn keyframe_menu(
     // A selected keyframe stands for the whole selection, as when dragging it (#1916).
     let selected = app.ui.keyframe_selection.contains(&target);
     let interpolated = if selected { json!({"keyframes": app.ui.keyframe_selection}) } else { params.clone() };
+    // VixL: Cut and Copy take the whole selection too. Paste on a keyframe is for its effect; in
+    // the selection's menu, for the effects selected
+    let keys = if selected { app.ui.keyframe_selection.clone() } else { vec![target.clone()] };
+    let to = (!whole_selection).then_some((target.clip, target.effect));
+    clipboard::menu_rows(app, ui, &keys, to, actions);
     let response = crate::menus::checked_entry(ui, tl!("Clear"), true, None);
     app.auto.add("effectControls.keyframeMenu.clear", response.rect, "Clear");
     if response.clicked() {
@@ -1884,8 +1911,15 @@ pub(crate) fn clear_selected_keyframes(app: &mut FilmcraftApp) {
 /// selection.
 fn clear_keyframes(app: &mut FilmcraftApp, p: &Value) {
     let keys: Vec<KeyframeRef> = serde_json::from_value(p["keyframes"].clone()).unwrap_or_default();
-    let result = app.session.edit_group(tl!("Clear Keyframes"), |s| {
-        for k in &keys {
+    if let Err(e) = delete_keyframes(app, &keys, tl!("Clear Keyframes")) {
+        app.ui.status = e;
+    }
+}
+
+/// VixL: delete `keys` as one undo step named `label`, and drop them from the selection.
+fn delete_keyframes(app: &mut FilmcraftApp, keys: &[KeyframeRef], label: &str) -> Result<(), String> {
+    let result = app.session.edit_group(label, |s| {
+        for k in keys {
             let mut q = json!({"clip": k.clip, "effect": k.effect, "param": k.param, "mediaTime": k.time.0});
             if let Some(mask) = k.mask {
                 q["mask"] = json!(mask);
@@ -1894,10 +1928,9 @@ fn clear_keyframes(app: &mut FilmcraftApp, p: &Value) {
         }
         Ok(())
     });
-    match result {
-        Ok(()) => app.ui.keyframe_selection.retain(|k| !keys.contains(k)),
-        Err(e) => app.ui.status = e.to_string(),
-    }
+    result.map_err(|e| e.to_string())?;
+    app.ui.keyframe_selection.retain(|k| !keys.contains(k));
+    Ok(())
 }
 
 pub(crate) fn run(app: &mut FilmcraftApp, ctx: &egui::Context, actions: Vec<(String, Value)>) {
@@ -1908,6 +1941,9 @@ pub(crate) fn run(app: &mut FilmcraftApp, ctx: &egui::Context, actions: Vec<(Str
     for (cmd, mut p) in actions {
         if cmd == CLEAR_KEYFRAMES {
             clear_keyframes(app, &p);
+            continue;
+        }
+        if clipboard::run(app, ctx, &cmd, &p) {
             continue;
         }
         if cmd == "effects.setParam" && down {

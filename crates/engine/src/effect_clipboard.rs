@@ -97,7 +97,7 @@ pub(crate) fn reselect(s: &mut Session, left: Vec<EffectSel>) {
 
 /// Select `picked` (the first one leads; none clears the effect selection). A selected effect
 /// replaces the mask selection.
-fn set_selection(s: &mut Session, mut picked: Vec<EffectSel>) {
+pub(crate) fn set_selection(s: &mut Session, mut picked: Vec<EffectSel>) {
     if picked.is_empty() {
         s.state.selected_effect = None;
         s.state.more_effects.clear();
@@ -144,6 +144,7 @@ fn copy(s: &mut Session, p: &Value) -> Result<Value> {
     let n = effects.len();
     s.state.effect_clipboard = Some(CopiedEffects { kind, from: it.clone(), effects });
     // one clipboard: Paste pastes what was copied last
+    s.state.keyframe_clipboard = None;
     s.state.clipboard.clear();
     s.state.clipboard_transitions.clear();
     s.state.clipboard_markers.clear();
